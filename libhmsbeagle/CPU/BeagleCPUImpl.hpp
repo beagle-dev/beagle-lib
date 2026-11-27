@@ -237,6 +237,8 @@ BeagleCPUImpl<BEAGLE_CPU_GENERIC>::~BeagleCPUImpl() {
 
     delete gEigenDecomposition;
 
+    delete gContractPool;
+
     stopThreads();
 
     // allocated also when auto-partitioning ends up disabled
@@ -394,6 +396,16 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::createInstance(int tipCount,
         kFlags |= BEAGLE_FLAG_THREADING_OPENMP;
     else
         kFlags |= BEAGLE_FLAG_THREADING_NONE;
+
+    if ((requirementFlags | preferenceFlags) & BEAGLE_FLAG_PARALLELOPS_CONTRACT) {
+        kFlags |= BEAGLE_FLAG_PARALLELOPS_CONTRACT;
+        const char* minChain = getenv("BEAGLE_CONTRACT_MIN_CHAIN");
+        kContractMinChain = (minChain != NULL ? atoi(minChain) : 8);
+        const char* threads = getenv("BEAGLE_CONTRACT_THREADS");
+        const int threadCount = (threads != NULL ? atoi(threads) : 1);
+        if (threadCount > 1)
+            gContractPool = new beagle::PhasePool(threadCount - 1);
+    }
 
     gEigenDecomposition = createEigenDecomposition(kEigenDecompCount, kStateCount, kCategoryCount, kFlags);
 
@@ -1820,6 +1832,12 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::updatePartials(const int* operations,
     }
 
     BEAGLE_CHECK_INDICES(badOperations(operations, count, false, cumulativeScaleIndex, false, false));
+
+    // the spectral implementation keeps no dense transition matrices for the composite steps to read
+    if ((kFlags & BEAGLE_FLAG_PARALLELOPS_CONTRACT) && (kFlags & BEAGLE_FLAG_SCALING_MANUAL) &&
+        (kFlags & BEAGLE_FLAG_SCALERS_RAW) && !(kFlags & BEAGLE_FLAG_SPECTRAL_REPRESENTATION) &&
+        upPartialsContracted(operations, count, cumulativeScaleIndex) == BEAGLE_SUCCESS)
+        return BEAGLE_SUCCESS;
 
     if (kAutoPartitioningEnabled) {
         autoPartitionPartialsOperations(operations,
@@ -4749,6 +4767,197 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::upPrePartialsByPartitionAsync(const int* 
         gFutures[i].wait();
     }
 
+    return BEAGLE_SUCCESS;
+}
+
+// TEST (BEAGLE_FLAG_PARALLELOPS_CONTRACT): the edge operator e at one category and pattern, as a row-major S x S
+// matrix whose rows are rowStride apart (a transition matrix has T_PAD extra columns)
+BEAGLE_CPU_TEMPLATE
+const REALTYPE* BeagleCPUImpl<BEAGLE_CPU_GENERIC>::contractEdgeMatrix(const beagle::contraction::Edge& e,
+                                                                     int category, int pattern,
+                                                                     int& rowStride) const {
+    if (e.kind == beagle::contraction::EDGE_MATRIX) {
+        rowStride = kTransPaddedStateCount;
+        return gTransitionMatrices[e.index] + category * kMatrixSize;
+    }
+    rowStride = kStateCount;
+    return gComposites[e.index].data() + ((size_t) category * kPatternCount + pattern) * kStateCount * kStateCount;
+}
+
+// out[i] = sum_j E(i, j) L(j) for the child in, at one category and pattern; S = kStateCount, or 0 for any
+BEAGLE_CPU_TEMPLATE
+template <int S>
+inline void BeagleCPUImpl<BEAGLE_CPU_GENERIC>::contractApplyEdge(REALTYPE* out, const beagle::contraction::Input& in,
+                                                                 int category, int pattern) const {
+    const int states = S ? S : kStateCount;
+    int rowStride;
+    const REALTYPE* e = contractEdgeMatrix(in.edge, category, pattern, rowStride);
+    const int* tipStates = gTipStates[in.buffer];
+    if (tipStates != NULL) { // tip states always reach their parent through a transition matrix
+        const int state = tipStates[pattern]; // kStateCount (missing) reads the padding column of 1s
+        for (int i = 0; i < states; i++)
+            out[i] = e[i * rowStride + state];
+        return;
+    }
+    const REALTYPE* partials = gPartials[in.buffer] +
+                               ((size_t) category * kPaddedPatternCount + pattern) * kPartialsPaddedStateCount;
+    for (int i = 0; i < states; i++) {
+        REALTYPE sum = 0;
+        for (int j = 0; j < states; j++)
+            sum += e[i * rowStride + j] * partials[j];
+        out[i] = sum;
+    }
+}
+
+// the steps with a composite edge; S = kStateCount, or 0 for any
+BEAGLE_CPU_TEMPLATE
+template <int S>
+void BeagleCPUImpl<BEAGLE_CPU_GENERIC>::contractCompositeStep(const beagle::contraction::Step& step) {
+    using namespace beagle::contraction;
+    const int states = S ? S : kStateCount;
+    const bool write = (step.scaleMode == SCALE_WRITE);
+    const bool read  = (step.scaleMode == SCALE_READ);
+    REALTYPE* scaleFactors = (step.scaleMode != SCALE_NONE ? gScaleBuffers[step.scaleIndex] : NULL);
+
+    // scratch: two vectors and a row (stack for S > 0)
+    REALTYPE fixed[3 * (S ? S : 1)];
+    std::vector<REALTYPE> dynamic(S ? 0 : 3 * kStateCount);
+    REALTYPE* v0 = S ? fixed : dynamic.data();
+    REALTYPE* v1 = v0 + states;
+    REALTYPE* row = v1 + states;
+
+    if (step.kind == STEP_NODE) {
+        // L = (E_0 L_0) o (E_1 L_1), with at least one composite edge
+        REALTYPE* dest = gPartials[step.dest];
+        for (int l = 0; l < kCategoryCount; l++) {
+            for (int k = 0; k < kPatternCount; k++) {
+                contractApplyEdge<S>(v0, step.child[0], l, k);
+                contractApplyEdge<S>(v1, step.child[1], l, k);
+                REALTYPE* d = dest + ((size_t) l * kPaddedPatternCount + k) * kPartialsPaddedStateCount;
+                const REALTYPE scale = read ? REALTYPE(1.0) / scaleFactors[k] : REALTYPE(1.0);
+                for (int i = 0; i < states; i++)
+                    d[i] = v0[i] * v1[i] * scale;
+                for (int i = states; i < kPartialsPaddedStateCount; i++)
+                    d[i] = 0;
+            }
+        }
+        if (write)
+            rescalePartials(dest, scaleFactors, NULL, 0);
+        return;
+    }
+
+    // STEP_COMPRESS: C(i, y) = sum_j top(i, j) (E_a L_a)(j) below(j, y), per category and pattern
+    REALTYPE* dest = gComposites[step.dest].data();
+    const size_t s2 = (size_t) states * states;
+    for (int k = 0; k < kPatternCount; k++) {
+        REALTYPE max = 0;
+        for (int l = 0; l < kCategoryCount; l++) {
+            contractApplyEdge<S>(v0, step.child[0], l, k);
+            int topStride, belowStride;
+            const REALTYPE* top = contractEdgeMatrix(step.top, l, k, topStride);
+            const REALTYPE* below = contractEdgeMatrix(step.child[1].edge, l, k, belowStride);
+            REALTYPE* c = dest + ((size_t) l * kPatternCount + k) * s2;
+            for (int i = 0; i < states; i++) {
+                for (int j = 0; j < states; j++)
+                    row[j] = top[i * topStride + j] * v0[j];
+                for (int y = 0; y < states; y++)
+                    v1[y] = 0;
+                for (int j = 0; j < states; j++) {
+                    const REALTYPE r = row[j];
+                    const REALTYPE* b = below + j * belowStride;
+                    for (int y = 0; y < states; y++)
+                        v1[y] += r * b[y];
+                }
+                for (int y = 0; y < states; y++) {
+                    c[i * states + y] = v1[y];
+                    if (v1[y] > max)
+                        max = v1[y];
+                }
+            }
+        }
+        REALTYPE scale = REALTYPE(1.0);
+        if (write) {
+            if (max == 0)
+                max = REALTYPE(1.0);
+            scaleFactors[k] = max; // raw scalers (upPartialsContracted's precondition)
+            scale = REALTYPE(1.0) / max;
+        } else if (read) {
+            scale = REALTYPE(1.0) / scaleFactors[k];
+        }
+        if (write || read) {
+            for (int l = 0; l < kCategoryCount; l++) {
+                REALTYPE* c = dest + ((size_t) l * kPatternCount + k) * s2;
+                for (size_t x = 0; x < s2; x++)
+                    c[x] *= scale;
+            }
+        }
+    }
+}
+
+BEAGLE_CPU_TEMPLATE
+void BeagleCPUImpl<BEAGLE_CPU_GENERIC>::contractStep(const beagle::contraction::Step& step) {
+    using namespace beagle::contraction;
+
+    if (step.kind == STEP_NODE && step.child[0].edge.kind == EDGE_MATRIX &&
+        step.child[1].edge.kind == EDGE_MATRIX) {
+        // an operation as given (or one with its scale factors read): the implementation's own kernels
+        const bool write = (step.scaleMode == SCALE_WRITE);
+        const bool read  = (step.scaleMode == SCALE_READ);
+        const int op[BEAGLE_OP_COUNT] = {step.dest, write ? step.scaleIndex : BEAGLE_OP_NONE,
+                                         read ? step.scaleIndex : BEAGLE_OP_NONE,
+                                         step.child[0].buffer, step.child[0].edge.index,
+                                         step.child[1].buffer, step.child[1].edge.index};
+        upPartials(false, op, 1, BEAGLE_OP_NONE, BEAGLE_PARTIALS_BOTTOM);
+    } else if (kStateCount == 4) {
+        contractCompositeStep<4>(step);
+    } else {
+        contractCompositeStep<0>(step);
+    }
+}
+
+BEAGLE_CPU_TEMPLATE
+int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::upPartialsContracted(const int* operations, int count,
+                                                            int cumulativeScaleIndex) {
+    using namespace beagle::contraction;
+    const int numOps = BEAGLE_OP_COUNT;
+
+    if (gContractKey.size() != (size_t) count * numOps ||
+        !std::equal(gContractKey.begin(), gContractKey.end(), operations)) {
+        gContractKey.assign(operations, operations + (size_t) count * numOps);
+        kContractScheduleValid = buildSchedule(operations, count, numOps, kContractMinChain, gContractSchedule);
+    }
+    if (!kContractScheduleValid)
+        return BEAGLE_ERROR_GENERAL;
+
+    if ((int) gComposites.size() < gContractSchedule.compositeSlots)
+        gComposites.resize(gContractSchedule.compositeSlots);
+    for (int slot = 0; slot < gContractSchedule.compositeSlots; slot++)
+        gComposites[slot].resize((size_t) kCategoryCount * kPatternCount * kStateCount * kStateCount);
+
+    const std::vector<Step>& steps = gContractSchedule.steps;
+    for (int p = 0; p < gContractSchedule.phaseCount(); p++) {
+        const int begin = gContractSchedule.phaseStart[p];
+        const int end = gContractSchedule.phaseStart[p + 1];
+        if (gContractPool != NULL) {
+            gContractPool->run(end - begin, [&](int i) { contractStep(steps[begin + i]); });
+        } else {
+            for (int i = begin; i < end; i++)
+                contractStep(steps[i]);
+        }
+    }
+
+    // the cumulative scale buffer, in the order of the operations as given
+    if (cumulativeScaleIndex != BEAGLE_OP_NONE) {
+        REALTYPE* cumulative = gScaleBuffers[cumulativeScaleIndex];
+        for (int op = 0; op < count; op++) {
+            const int writeScalingIndex = operations[op * numOps + 1];
+            if (writeScalingIndex >= 0) {
+                const REALTYPE* factors = gScaleBuffers[writeScalingIndex];
+                for (int k = 0; k < kPatternCount; k++)
+                    cumulative[k] += log(factors[k]);
+            }
+        }
+    }
     return BEAGLE_SUCCESS;
 }
 

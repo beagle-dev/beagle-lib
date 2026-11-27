@@ -50,6 +50,7 @@ public enum BeagleFlag {
     PARALLELOPS_STREAMS(1 << 28, "Operations in updatePartials may be assigned to separate device streams"),
     PARALLELOPS_GRID(1 << 29, "Operations in updatePartials may be folded into single kernel launch (necessary for partitions; typically performs better for problems with fewer pattern sites)"),
     PARALLELOPS_FUSED(1L << 46, "updatePartials makes one kernel launch, with the operation loop inside the kernel"),
+    PARALLELOPS_CONTRACT(1L << 47, "updatePartials reorders its operations by parallel tree contraction"),
 
     PREORDER_TRANSPOSE_MANUAL(1L << 34, "Pre-order transition matrices passed to BEAGLE have been transposed"),
     PREORDER_TRANSPOSE_AUTO(1L << 31, "Automatically transpose pre-order transition matrices"),

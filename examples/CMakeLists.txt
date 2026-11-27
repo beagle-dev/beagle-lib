@@ -308,6 +308,17 @@ if(BUILD_SSE AND BUILD_SPECTRAL)
             set_tests_properties(buffergrowthtest-gpu PROPERTIES ENVIRONMENT BEAGLE_DEBUG_OPENCL_ALIGN=128)
         endif(BEAGLE_DEBUG_MEMORY)
     endif(BUILD_OPENCL OR BUILD_CUDA)
+
+    # TEST BEAGLE_FLAG_PARALLELOPS_CONTRACT: updatePartials by parallel tree contraction against the operations as given
+    add_executable(contractiontest
+            contractiontest/contractiontest.cpp)
+    target_link_libraries(contractiontest
+            hmsbeagle
+            hmsbeagle-cpu
+            hmsbeagle-cpu-sse
+            hmsbeagle-cpu-spectral
+            ${CMAKE_DL_LIBS})
+    add_test(contractiontest contractiontest)
 endif(BUILD_SSE AND BUILD_SPECTRAL)
 
 if(BUILD_TINYGPU)

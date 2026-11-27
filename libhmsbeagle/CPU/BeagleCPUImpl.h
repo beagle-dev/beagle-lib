@@ -26,6 +26,8 @@
 #include "libhmsbeagle/CPU/Precision.h"
 #include "libhmsbeagle/CPU/EigenDecomposition.h"
 #include "libhmsbeagle/CPU/AdjointMethods.h"
+#include "libhmsbeagle/ContractionSchedule.h"
+#include "libhmsbeagle/CPU/PhasePool.h"
 
 #include <vector>
 #include <thread>
@@ -311,6 +313,14 @@ protected:
     int* gAutoPartitionIndices;
     double* gAutoPartitionOutSumLogLikelihoods;
     std::shared_future<void>* gFutures;
+
+    // TEST (BEAGLE_FLAG_PARALLELOPS_CONTRACT): updatePartials by parallel tree contraction (ContractionSchedule.h)
+    std::vector<int> gContractKey;                    // the operation list gContractSchedule was built for
+    beagle::contraction::Schedule gContractSchedule;
+    bool kContractScheduleValid = false;
+    int kContractMinChain = 8;                        // BEAGLE_CONTRACT_MIN_CHAIN (0: levels by height, no compress)
+    std::vector<std::vector<REALTYPE> > gComposites;  // [slot][category][pattern][S x S]
+    beagle::PhasePool* gContractPool = nullptr;       // BEAGLE_CONTRACT_THREADS > 1: workers that share each phase
 
 public:
     virtual ~BeagleCPUImpl();
@@ -810,6 +820,17 @@ protected:
                               int count,
                               int cumulativeScaleIndex,
                               BeaglePartialsType preorderType);
+
+    // TEST (BEAGLE_FLAG_PARALLELOPS_CONTRACT): returns BEAGLE_ERROR_GENERAL, having computed nothing, for a list the
+    // schedule does not reorder (the caller then runs it as given)
+    int upPartialsContracted(const int* operations, int count, int cumulativeScaleIndex);
+    void contractStep(const beagle::contraction::Step& step);
+    template <int S>
+    void contractCompositeStep(const beagle::contraction::Step& step);
+    template <int S>
+    void contractApplyEdge(REALTYPE* out, const beagle::contraction::Input& in, int category, int pattern) const;
+    const REALTYPE* contractEdgeMatrix(const beagle::contraction::Edge& e, int category, int pattern,
+                                       int& rowStride) const;
 
     virtual int upPrePartialsBottom(bool byPartition,
                                     const int* operations,

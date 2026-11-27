@@ -175,6 +175,7 @@ enum BeagleFlags {
     BEAGLE_FLAG_PARALLELOPS_STREAMS = 1 << 28,   /**< Operations in updatePartials may be assigned to separate device streams */
     BEAGLE_FLAG_PARALLELOPS_GRID    = 1 << 29    /**< Operations in updatePartials may be folded into single kernel launch (necessary for partitions; typically performs better for problems with fewer pattern sites) */
     /*  BEAGLE_FLAG_PARALLELOPS_FUSED       (1LL << 46), defined after this enum */
+    /*  BEAGLE_FLAG_PARALLELOPS_CONTRACT    (1LL << 47), defined after this enum */
 
     /*  BEAGLE_FLAG_PREORDER_TRANSPOSE_MANUAL (1LL << 34), defined after this enum */
     /*  BEAGLE_FLAG_PREORDER_TRANSPOSE_AUTO   (1LL << 31), defined after this enum */
@@ -232,6 +233,7 @@ enum BeagleFlags {
 
 #define BEAGLE_FLAG_FRAMEWORK_TINYGPU         (1LL << 45) /**< Use TinyGPU USB4/Thunderbolt eGPU implementation */
 #define BEAGLE_FLAG_PARALLELOPS_FUSED         (1LL << 46) /**< TEST: updatePartials makes one kernel launch, with the operation loop inside the kernel (BUILD_FUSED plugins only) */
+#define BEAGLE_FLAG_PARALLELOPS_CONTRACT      (1LL << 47) /**< TEST: updatePartials reorders its operations by parallel tree contraction (ContractionSchedule.h; CPU, manual scaling with raw scalers; as a preference only) */
 
 
 /**

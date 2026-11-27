@@ -1,0 +1,145 @@
+/*
+ * kernelsContraction.cu
+ *
+ * Copyright 2026 Phylogenetic Likelihood Working Group
+ * This file is part of BEAGLE.
+ * Use of this source code is governed by an MIT-style
+ * license that can be found in the LICENSE file or at
+ * https://opensource.org/licenses/MIT.
+ *
+ * TEST (BEAGLE_FLAG_PARALLELOPS_CONTRACT), not yet in any build: one launch per phase of a contraction schedule
+ * (libhmsbeagle/ContractionSchedule.h). Its steps are independent, so one launch takes all of them, of every kind:
+ *
+ *   node      L = (E_0 L_0) o (E_1 L_1): a rake or an expansion; an edge E is a transition matrix (per category) or
+ *             a composite (per category and pattern), a child L tip states or partials
+ *   compress  C = top diag(E_0 L_0) E_1, the composite S x S operator that replaces a removed node
+ *
+ * A work-item computes one step at one pattern, for every category, so a scale factor (the maximum over the
+ * categories and states of a pattern) is written without a reduction across work-items. The grid is
+ * stepCount * patternCount work-items; records hold element offsets, as the Multi kernels' ptrOffsets do.
+ *
+ * Layouts as the GPU implementation's: partials [category][pattern][state]; a transition matrix [category][S x S]
+ * with entry (parent i, child j) at j * S + i; a composite [category][pattern][S x S] the same way; tip states
+ * [pattern], with STATE_COUNT for a missing state.
+ *
+ * Needs REAL, STATE_COUNT and the KW_ macros (GPUImplDefs.h).
+ */
+
+#define CONTRACT_RECORD_SIZE   16
+#define CONTRACT_KIND           0 // 0 node, 1 compress
+#define CONTRACT_DEST           1 // partials offset (node) or composite offset (compress)
+#define CONTRACT_SCALE_MODE     2 // 0 none, 1 write, 2 read
+#define CONTRACT_SCALE          3 // scale-buffer offset
+#define CONTRACT_CHILD0         4 // 4 fields per child: data offset, 1 if tip states, edge offset, 1 if composite
+#define CONTRACT_CHILD1         8
+#define CONTRACT_TOP           12 // compress: the removed node's edge offset, 1 if composite
+
+// the edge at r[f], r[f + 1] (offset, 1 if composite) for category l and pattern k: entry (i, j) at [j * S + i]
+#define CONTRACT_EDGE_POINTER(r, f, l, k)\
+    ((r)[(f) + 1] ? composites + (r)[f] + ((l) * patternCount + (k)) * (STATE_COUNT * STATE_COUNT)\
+                  : matrices + (r)[f] + (l) * (STATE_COUNT * STATE_COUNT))
+
+// out[i] = sum_j E(i, j) L(j) for the child described at r[f..f+3], category l, pattern k
+#define CONTRACT_APPLY_EDGE(out, r, f, l, k)\
+    {\
+        const KW_GLOBAL_VAR REAL* e = CONTRACT_EDGE_POINTER(r, (f) + 2, l, k);\
+        if (r[(f) + 1]) {\
+            const int s = tipStates[r[f] + (k)];\
+            for (int i = 0; i < STATE_COUNT; i++)\
+                out[i] = (s < STATE_COUNT) ? e[s * STATE_COUNT + i] : (REAL) 1;\
+        } else {\
+            const KW_GLOBAL_VAR REAL* L = partials + r[f] + ((l) * patternCount + (k)) * STATE_COUNT;\
+            REAL x[STATE_COUNT], m[STATE_COUNT * STATE_COUNT];\
+            for (int j = 0; j < STATE_COUNT; j++)\
+                x[j] = L[j];\
+            for (int j = 0; j < STATE_COUNT * STATE_COUNT; j++)\
+                m[j] = e[j];\
+            for (int i = 0; i < STATE_COUNT; i++) {\
+                REAL sum = 0;\
+                for (int j = 0; j < STATE_COUNT; j++)\
+                    sum += m[j * STATE_COUNT + i] * x[j];\
+                out[i] = sum;\
+            }\
+        }\
+    }
+
+KW_GLOBAL_KERNEL void kernelContractPhase(KW_GLOBAL_VAR REAL* KW_RESTRICT partials,
+                                          const KW_GLOBAL_VAR int* KW_RESTRICT tipStates,
+                                          const KW_GLOBAL_VAR REAL* KW_RESTRICT matrices,
+                                          KW_GLOBAL_VAR REAL* KW_RESTRICT composites,
+                                          KW_GLOBAL_VAR REAL* KW_RESTRICT scaleFactors,
+                                          const KW_GLOBAL_VAR int* KW_RESTRICT records,
+                                          int firstStep,
+                                          int stepCount,
+                                          int patternCount,
+                                          int categoryCount) {
+    const int gid = KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0;
+    const int step = gid / patternCount;
+    const int k = gid - step * patternCount;
+    if (step >= stepCount)
+        return;
+    const KW_GLOBAL_VAR int* r = records + (firstStep + step) * CONTRACT_RECORD_SIZE;
+    const int dest = r[CONTRACT_DEST];
+    const int scaleMode = r[CONTRACT_SCALE_MODE];
+    const REAL readScale = (scaleMode == 2) ? (REAL) 1 / scaleFactors[r[CONTRACT_SCALE] + k] : (REAL) 1;
+    REAL v0[STATE_COUNT], v1[STATE_COUNT];
+    REAL max = 0;
+
+    if (r[CONTRACT_KIND] == 0) {
+        KW_GLOBAL_VAR REAL* out = partials + dest + k * STATE_COUNT;
+        for (int l = 0; l < categoryCount; l++) {
+            CONTRACT_APPLY_EDGE(v0, r, CONTRACT_CHILD0, l, k);
+            CONTRACT_APPLY_EDGE(v1, r, CONTRACT_CHILD1, l, k);
+            for (int i = 0; i < STATE_COUNT; i++) {
+                const REAL value = v0[i] * v1[i] * readScale;
+                out[l * patternCount * STATE_COUNT + i] = value;
+                max = (value > max) ? value : max;
+            }
+        }
+        if (scaleMode == 1) {
+            if (max == 0)
+                max = 1;
+            scaleFactors[r[CONTRACT_SCALE] + k] = max;
+            const REAL oneOverMax = (REAL) 1 / max;
+            for (int l = 0; l < categoryCount; l++)
+                for (int i = 0; i < STATE_COUNT; i++)
+                    out[l * patternCount * STATE_COUNT + i] *= oneOverMax;
+        }
+        return;
+    }
+
+    // compress: C(i, y) = sum_j top(i, j) (E_0 L_0)(j) E_1(j, y)
+    for (int l = 0; l < categoryCount; l++) {
+        CONTRACT_APPLY_EDGE(v0, r, CONTRACT_CHILD0, l, k);
+        const KW_GLOBAL_VAR REAL* topE = CONTRACT_EDGE_POINTER(r, CONTRACT_TOP, l, k);
+        const KW_GLOBAL_VAR REAL* belowE = CONTRACT_EDGE_POINTER(r, CONTRACT_CHILD1 + 2, l, k);
+        REAL top[STATE_COUNT * STATE_COUNT], below[STATE_COUNT * STATE_COUNT];
+        for (int x = 0; x < STATE_COUNT * STATE_COUNT; x++) {
+            top[x] = topE[x];
+            below[x] = belowE[x];
+        }
+        KW_GLOBAL_VAR REAL* c = composites + dest + (l * patternCount + k) * (STATE_COUNT * STATE_COUNT);
+        for (int i = 0; i < STATE_COUNT; i++) {
+            for (int j = 0; j < STATE_COUNT; j++)
+                v1[j] = top[j * STATE_COUNT + i] * v0[j] * readScale;
+            for (int y = 0; y < STATE_COUNT; y++) {
+                REAL sum = 0;
+                for (int j = 0; j < STATE_COUNT; j++)
+                    sum += v1[j] * below[y * STATE_COUNT + j];
+                c[y * STATE_COUNT + i] = sum;
+                max = (sum > max) ? sum : max;
+            }
+        }
+    }
+    if (scaleMode == 1) {
+        if (max == 0)
+            max = 1;
+        scaleFactors[r[CONTRACT_SCALE] + k] = max;
+        const REAL oneOverMax = (REAL) 1 / max;
+        for (int l = 0; l < categoryCount; l++) {
+            KW_GLOBAL_VAR REAL* c = composites + dest + (l * patternCount + k) * (STATE_COUNT * STATE_COUNT);
+            for (int x = 0; x < STATE_COUNT * STATE_COUNT; x++)
+                c[x] *= oneOverMax;
+        }
+    }
+}
