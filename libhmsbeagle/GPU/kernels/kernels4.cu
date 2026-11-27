@@ -2655,6 +2655,10 @@ KW_GLOBAL_KERNEL void kernelIntegrateLikelihoodsAutoScaling(KW_GLOBAL_VAR REAL* 
     #include "kernelsFused.cu"
 #endif // CUDA_FUSED
 
+#ifdef CUDA_CONTRACT
+    #include "kernelsContraction.cu"
+#endif // CUDA_CONTRACT
+
 #ifdef CUDA
 } // extern "C"
 #endif //CUDA

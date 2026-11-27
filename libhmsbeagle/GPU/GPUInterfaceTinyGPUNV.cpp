@@ -1044,6 +1044,15 @@ bool NvSupportsFused() {
 #endif
 }
 
+// PLAN-tree-contraction.md: with BUILD_CONTRACT the 4-state modules hold kernelContractPhase
+bool NvSupportsContract() {
+#ifdef BEAGLE_TINYGPU_CONTRACT
+    return true;
+#else
+    return false;
+#endif
+}
+
 // Each handle's launch template: the instance's own programs.
 static void nvLinkTemplates(NVInstance& in, const std::map<std::string, NVDKernel>& templates) {
     for (auto& kv : in.kernels) {

@@ -10,6 +10,9 @@
 #ifdef BEAGLE_TINYGPU_FUSED
 #include "libhmsbeagle/GPU/BeagleGPUFusedImpl.h"
 #endif
+#ifdef BEAGLE_TINYGPU_CONTRACT
+#include "libhmsbeagle/GPU/BeagleGPUContractImpl.h"
+#endif
 #include "libhmsbeagle/GPU/TinyGPUPlugin.h"
 
 namespace beagle {
@@ -64,6 +67,7 @@ TinyGPUPlugin::TinyGPUPlugin() :
     bool anyGPUSupDP  = false;
     bool anyGPUSpectral = false;   // some device has this build's spectral modules (plan decision D9)
     bool anyGPUFused = false;      // ... modules with kernelUpPartialsFused (BUILD_FUSED, TEST)
+    bool anyGPUContract = false;   // ... 4-state modules with kernelContractPhase (BUILD_CONTRACT, TEST)
 
     if (gpu.Initialize() == BEAGLE_SUCCESS) {
         int gpuDeviceCount = gpu.GetDeviceCount();
@@ -108,6 +112,12 @@ TinyGPUPlugin::TinyGPUPlugin() :
                 anyGPUFused = true;
             }
 #endif
+#ifdef BEAGLE_TINYGPU_CONTRACT
+            if (gpu.GetSupportsContract(i)) {   // PLAN-tree-contraction.md
+                resource.supportFlags |= BEAGLE_FLAG_PARALLELOPS_CONTRACT;
+                anyGPUContract = true;
+            }
+#endif
 
             resource.requiredFlags = BEAGLE_FLAG_FRAMEWORK_TINYGPU;
             beagleResources.push_back(resource);
@@ -131,6 +141,13 @@ TinyGPUPlugin::TinyGPUPlugin() :
     if (anyGPUFused)
         beagleFactories.push_back(new TinyGPUImplFactory<tinygpu::BeagleGPUFusedImplFactory>(anyGPUSupDP,
                                                                                  "GPU-SP-DP-TinyGPU-Fused", 0));
+#endif
+#ifdef BEAGLE_TINYGPU_CONTRACT
+    // the TEST contraction implementation, on the standard 4-state modules: its createImpl takes only requests that prefer
+    // or require PARALLELOPS_CONTRACT (PLAN-tree-contraction.md)
+    if (anyGPUContract)
+        beagleFactories.push_back(new TinyGPUImplFactory<tinygpu::BeagleGPUContractImplFactory>(anyGPUSupDP,
+                                                                                 "GPU-SP-DP-TinyGPU-Contract", 0));
 #endif
 }
 

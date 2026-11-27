@@ -7,7 +7,7 @@
  * license that can be found in the LICENSE file or at
  * https://opensource.org/licenses/MIT.
  *
- * TEST (BEAGLE_FLAG_PARALLELOPS_CONTRACT), not yet in any build: one launch per phase of a contraction schedule
+ * TEST (BEAGLE_FLAG_PARALLELOPS_CONTRACT): one launch per phase of a contraction schedule
  * (libhmsbeagle/ContractionSchedule.h). Its steps are independent, so one launch takes all of them, of every kind:
  *
  *   node      L = (E_0 L_0) o (E_1 L_1): a rake or an expansion; an edge E is a transition matrix (per category) or
@@ -16,7 +16,9 @@
  *
  * A work-item computes one step at one pattern, for every category, so a scale factor (the maximum over the
  * categories and states of a pattern) is written without a reduction across work-items. The grid is
- * stepCount * patternCount work-items; records hold element offsets, as the Multi kernels' ptrOffsets do.
+ * stepCount * patternCount work-items in blocks of CONTRACT_BLOCK_SIZE (a constant: the kernel reads no block size);
+ * records hold element offsets, as the Multi kernels' ptrOffsets do. In TinyGPU's 4-state modules under BUILD_CONTRACT
+ * (kernels4.cu, BeagleGPUContractImpl.hpp).
  *
  * Layouts as the GPU implementation's: partials [category][pattern][state]; a transition matrix [category][S x S]
  * with entry (parent i, child j) at j * S + i; a composite [category][pattern][S x S] the same way; tip states
@@ -25,6 +27,7 @@
  * Needs REAL, STATE_COUNT and the KW_ macros (GPUImplDefs.h).
  */
 
+#define CONTRACT_BLOCK_SIZE    64
 #define CONTRACT_RECORD_SIZE   16
 #define CONTRACT_KIND           0 // 0 node, 1 compress
 #define CONTRACT_DEST           1 // partials offset (node) or composite offset (compress)
@@ -73,7 +76,7 @@ KW_GLOBAL_KERNEL void kernelContractPhase(KW_GLOBAL_VAR REAL* KW_RESTRICT partia
                                           int stepCount,
                                           int patternCount,
                                           int categoryCount) {
-    const int gid = KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0;
+    const int gid = KW_GROUP_ID_0 * CONTRACT_BLOCK_SIZE + KW_LOCAL_ID_0;
     const int step = gid / patternCount;
     const int k = gid - step * patternCount;
     if (step >= stepCount)

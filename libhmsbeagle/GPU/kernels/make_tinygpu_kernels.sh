@@ -23,11 +23,14 @@ shift 3
 #   spectral  also the SPEC_ modules (BUILD_SPECTRAL; TODO.md plan step S4.2)
 #   fused     -DCUDA_FUSED in every module, standard and SPEC_: kernelsFused.cu's kernelUpPartialsFused
 #             (BUILD_FUSED; fused-handoff/PLAN-fused-uppartials.md section 6)
-SPECTRAL=; FUSED=
+#   contract  -DCUDA_CONTRACT in the standard 4-state modules (SP_4, DP_4): kernelsContraction.cu's kernelContractPhase
+#             (BUILD_CONTRACT; PLAN-tree-contraction.md)
+SPECTRAL=; FUSED=; CONTRACT=
 for w in "$@"; do
 	case "$w" in
 		spectral) SPECTRAL=spectral ;;
 		fused) FUSED=-DCUDA_FUSED ;;
+		contract) CONTRACT=-DCUDA_CONTRACT ;;
 	esac
 done
 
@@ -53,7 +56,7 @@ echo "#define TINYGPU_KERNELS_STAMP \"$(${NVCC} --version | tail -1 | tr -d '\n'
 # Compile single-precision kernels
 #
 # 	Compile 4-state model
-	${NVCC} -o "${outptx}" --default-stream per-thread -ptx -DCUDA -DFW_TINYGPU ${FUSED} -DSTATE_COUNT=4 \
+	${NVCC} -o "${outptx}" --default-stream per-thread -ptx -DCUDA -DFW_TINYGPU ${FUSED} ${CONTRACT} -DSTATE_COUNT=4 \
 		"${srcdir}/kernels4.cu" ${NVCCFLAGS} -DHAVE_CONFIG_H ${INCLUDE_DIRS} || { rm -f "${outheader}"; exit 1; }
 	echo "#define KERNELS_STRING_SP_4 \"" | sed 's/$/\\n\\/' >> "${outheader}"
 	cat "${outptx}" | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> "${outheader}"
@@ -76,7 +79,7 @@ echo "#define TINYGPU_KERNELS_STAMP \"$(${NVCC} --version | tail -1 | tr -d '\n'
 # Compile double-precision kernels
 #
 # 	Compile 4-state model
-	${NVCC} -o "${outptx}" --default-stream per-thread -ptx -DCUDA -DFW_TINYGPU ${FUSED} -DSTATE_COUNT=4 -DDOUBLE_PRECISION \
+	${NVCC} -o "${outptx}" --default-stream per-thread -ptx -DCUDA -DFW_TINYGPU ${FUSED} ${CONTRACT} -DSTATE_COUNT=4 -DDOUBLE_PRECISION \
 		"${srcdir}/kernels4.cu" ${NVCCFLAGS} -DHAVE_CONFIG_H ${INCLUDE_DIRS} || { rm -f "${outheader}"; exit 1; }
 	echo "#define KERNELS_STRING_DP_4 \"" | sed 's/$/\\n\\/' >> "${outheader}"
 	cat "${outptx}" | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> "${outheader}"

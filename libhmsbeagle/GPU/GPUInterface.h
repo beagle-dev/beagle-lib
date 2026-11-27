@@ -275,6 +275,8 @@ public:
     bool GetSupportsSpectral(int deviceNumber);
     // The build's standard modules hold kernelUpPartialsFused, which a BeagleGPUFusedImpl launches (BUILD_FUSED, TEST)
     bool GetSupportsFused(int deviceNumber);
+    // The build's 4-state modules hold kernelContractPhase, which a BeagleGPUContractImpl launches (BUILD_CONTRACT, TEST)
+    bool GetSupportsContract(int deviceNumber);
 #endif
 
 #ifdef FW_OPENCL

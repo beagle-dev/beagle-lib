@@ -66,6 +66,11 @@ if(BUILD_SPECTRAL)   # the spectral implementation: a second factory in this plu
     target_sources(hmsbeagle-tinygpu PRIVATE ../BeagleGPUSpectralImpl.h ../BeagleGPUSpectralImpl.hpp)
     target_compile_definitions(hmsbeagle-tinygpu PRIVATE BEAGLE_TINYGPU_SPECTRAL)
 endif()
+if(BUILD_CONTRACT)   # the TEST contraction implementation: another factory, on the standard 4-state modules, which then hold
+    # kernelContractPhase (PLAN-tree-contraction.md)
+    target_sources(hmsbeagle-tinygpu PRIVATE ../BeagleGPUContractImpl.h ../BeagleGPUContractImpl.hpp)
+    target_compile_definitions(hmsbeagle-tinygpu PRIVATE BEAGLE_TINYGPU_CONTRACT)
+endif()
 if(BUILD_FUSED)   # the TEST fused implementation: another factory in this plugin, on the standard modules, which then hold
     # kernelUpPartialsFused (fused-handoff/PLAN-fused-uppartials.md section 6)
     target_sources(hmsbeagle-tinygpu PRIVATE ../BeagleGPUFusedImpl.h ../BeagleGPUFusedImpl.hpp)

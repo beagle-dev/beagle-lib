@@ -19,8 +19,21 @@
  *             phases, compress steps, composite slots, and the work relative to the operations as given.
  *   --bench   timing per updatePartials call: as given (1 thread, and BEAGLE's pattern threading), rake-only
  *             levels and contraction, each with 1..T threads (BEAGLE_CONTRACT_THREADS).
+ *   --tinygpu on the TinyGPU resource (a BUILD_CONTRACT build), single precision, scale writes at every node: the
+ *             standard implementation (TinyGPU-Single), and TinyGPU-Single-Contract with minimum chain 0 (one launch per
+ *             level) and --min-chain (one launch per contraction phase), each checked against a CPU double reference
+ *             (root log likelihood; every internal partials buffer normalized per pattern) and timed as fusedbench's
+ *             T_up (K back-to-back calls and one root log likelihood, minus t_sync, per call). --n and --patterns
+ *             repeat; default sweep n 100, 1000, 10000 by P 100, 1000; --shape (repeats) limits the tree shapes.
+ *             --cpu adds BEAGLE's CPU (double, SSE) on one thread and on --threads threads (BEAGLE_FLAG_THREADING_CPP),
+ *             --cpu-only runs only those (no TinyGPU resource needed); --scaling read times calls that read the
+ *             factors a full traversal wrote (BEAST between rescalings), --order level passes the operations in BEAST's
+ *             GPU order (reverse level order, so BEAGLE's multigrid batches them). The trees and data depend only on
+ *             --seed and the loop, so a --cpu-only run reproduces a TinyGPU run's (and contractiongpu's) exactly.
+ *             Exits 77 without a TinyGPU resource.
  *
- * Options: --n N, --patterns P, --categories C, --states S, --threads T, --reps R, --min-chain K (bench), --seed X.
+ * Options: --n N, --patterns P, --categories C, --states S, --threads T, --reps R, --min-chain K (bench, tinygpu),
+ * --seed X.
  */
 
 #include <algorithm>
@@ -44,6 +57,11 @@ struct Options {
     std::string mode = "check";
     int n = 0;
     int patterns = 0;
+    std::vector<int> nList, patternList;   // --n and --patterns, each time they are given (--tinygpu)
+    std::vector<std::string> shapes;       // --shape, each time it is given (--tinygpu; default all four)
+    std::string scaling = "write";         // --scaling write|read (--tinygpu)
+    std::string order = "postorder";       // --order postorder|level (--tinygpu: level = BEAST's GPU order)
+    bool cpu = false, cpuOnly = false;     // --cpu, --cpu-only (--tinygpu)
     int categories = 4;
     int states = 4;
     int threads = 4;
@@ -59,7 +77,7 @@ struct Instance {
 };
 
 Instance create(const Tree& t, int patterns, const Model& m, long long pref, long long req,
-                const char* contractThreads = nullptr, const char* minChain = nullptr) {
+                const char* contractThreads = nullptr, const char* minChain = nullptr, int resource = -1) {
     if (contractThreads)
         setenv("BEAGLE_CONTRACT_THREADS", contractThreads, 1);
     else
@@ -71,7 +89,8 @@ Instance create(const Tree& t, int patterns, const Model& m, long long pref, lon
     BeagleInstanceDetails details;
     Instance in;
     in.id = beagleCreateInstance(t.n, t.n - 1, t.n, m.states, patterns, 1, 2 * t.n - 1, m.categories, t.n,
-                                 NULL, 0, pref, req | BEAGLE_FLAG_FRAMEWORK_CPU, &details);
+                                 resource >= 0 ? &resource : NULL, resource >= 0 ? 1 : 0, pref,
+                                 resource >= 0 ? req : req | BEAGLE_FLAG_FRAMEWORK_CPU, &details);
     if (in.id < 0)
         return in;
     in.impl = details.implName;
@@ -427,18 +446,203 @@ void bench() {
     }
 }
 
+
+// --tinygpu: the standard TinyGPU implementation against the contraction implementation's levels and phases
+int findTinyGPUResource() {
+    BeagleResourceList* list = beagleGetResourceList();
+    for (int i = 0; list != NULL && i < list->length; i++)
+        if (list->list[i].requiredFlags & BEAGLE_FLAG_FRAMEWORK_TINYGPU)
+            return i;
+    return -1;
+}
+
+double rootLogL(const Instance& in, const Tree& t) {
+    return logL(in, t, 1);
+}
+
+double elapsedUs(const std::chrono::steady_clock::time_point& start) {
+    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+}
+
+// BEAST's GPU order (REVERSE_LEVEL_ORDER): the operations by depth from the root, deepest first, post-order within a depth
+std::vector<int> reverseLevelOrder(const Tree& t, const std::vector<int>& nodes) {
+    std::vector<int> depth(2 * t.n - 1, 0), order;
+    t.postOrder(t.root, order);
+    for (auto it = order.rbegin(); it != order.rend(); ++it)   // parents before children
+        if (*it != t.root)
+            depth[*it] = depth[t.parent[*it]] + 1;
+    std::vector<int> out = nodes;
+    std::stable_sort(out.begin(), out.end(), [&](int a, int b) { return depth[a] > depth[b]; });
+    return out;
+}
+
+int tinygpu() {
+    const bool cpuOnly = gOpt.cpuOnly;
+    const bool withCpu = gOpt.cpu || cpuOnly;
+    const int resource = cpuOnly ? -1 : findTinyGPUResource();
+    if (!cpuOnly && resource < 0) {
+        printf("no TinyGPU resource\n");
+        return 77;
+    }
+    const std::vector<int> nList = gOpt.nList.empty() ? std::vector<int>{100, 1000, 10000} : gOpt.nList;
+    const std::vector<int> pList = gOpt.patternList.empty() ? std::vector<int>{100, 1000} : gOpt.patternList;
+    const int C = gOpt.categories, S = 4;
+    const std::string chain = gOpt.minChain;
+    const bool read = (gOpt.scaling == "read");
+    const bool levelOrder = (gOpt.order == "level");
+    const long long pref = BEAGLE_FLAG_PRECISION_SINGLE | BEAGLE_FLAG_SCALING_MANUAL | BEAGLE_FLAG_SCALERS_RAW;
+    const long long req = BEAGLE_FLAG_FRAMEWORK_TINYGPU;
+    const long long cpuPref = BEAGLE_FLAG_PRECISION_DOUBLE | BEAGLE_FLAG_SCALING_MANUAL | BEAGLE_FLAG_SCALERS_RAW |
+                              BEAGLE_FLAG_VECTOR_SSE;
+    printf("%s; S %d, C %d; scale factors: %s; operations in %s. T_up (us): K calls and one root log likelihood, minus "
+           "t_sync, per call; minimum over %d blocks. GPU, single precision: standard = TinyGPU-Single; levels = "
+           "TinyGPU-Single-Contract, minimum chain 0; contract = minimum chain %s. CPU, double precision, SSE: cpu1 = "
+           "one thread; cpuT = BEAGLE_FLAG_THREADING_CPP with beagleSetCPUThreadCount(%d). best cpu = the faster of "
+           "the two. Checked against a CPU double reference.\n\n",
+           cpuOnly ? "CPU only" : (std::string("TinyGPU resource ") + std::to_string(resource) + " (" +
+                                   beagleGetResourceList()->list[resource].name + ")").c_str(),
+           S, C, read ? "written by a full traversal, then read (as between BEAST's rescalings)" :
+                        "written at every node", levelOrder ? "BEAST's GPU order (reverse level order)" : "post-order",
+           gOpt.reps, chain.c_str(), gOpt.threads);
+    printf("%-9s %6s %6s %-4s %6s | %9s %9s | %9s | %6s %9s | %6s %6s %9s | %7s %7s %7s | %7s | %7s %s\n", "shape", "n",
+           "P", "what", "ops", "cpu1", "cpuT", "standard", "levels", "T_up", "phases", "compr", "T_up", "c/std", "c/lvl",
+           "c/cpu", "std/cpu", "t_sync", "check");
+    fflush(stdout);
+    int failures = 0;
+    for (int P : pList) {
+        for (int n : nList) {
+            const std::vector<std::string> shapes = gOpt.shapes.empty() ?
+                std::vector<std::string>{"balanced", "random", "serial", "pectinate"} : gOpt.shapes;
+            for (const std::string& shapeName : shapes) {
+                const char* shape = shapeName.c_str();
+                Tree t = makeTree(shapeName, n);
+                Model m(S, C);
+                std::vector<std::vector<int> > tipStates(n, std::vector<int>(P));
+                for (auto& tip : tipStates)
+                    for (int& s : tip)
+                        s = uniform() < 0.02 ? S : uniformInt(S);
+                std::vector<int> all;
+                t.postOrder(t.root, all);
+                if (levelOrder)
+                    all = reverseLevelOrder(t, all);
+                std::vector<int> nodes(2 * n - 1);
+                for (int v = 0; v < 2 * n - 1; v++)
+                    nodes[v] = v;
+                int deepest = 0, depth = -1;
+                for (int v = 0; v < n; v++) {
+                    const int d = (int) pathToRoot(t, v).size();
+                    if (d > depth) {
+                        depth = d;
+                        deepest = v;
+                    }
+                }
+                const std::vector<int> path = pathToRoot(t, deepest);
+                const std::vector<int> allOps = operationsFor(t, all, 1);
+                const std::vector<int> pathWriteOps = operationsFor(t, path, 1);
+
+                Instance ref = create(t, P, m, cpuPref, 0);
+                setData(ref, tipStates);
+                setMatrices(ref, t, m, nodes);
+                beagleUpdatePartials(ref.id, (const BeagleOperation*) allOps.data(), (int) all.size(), BEAGLE_OP_NONE);
+                const double refLogL = rootLogL(ref, t);
+
+                for (int which = 0; which < 2; which++) {
+                    const std::vector<int>& list = which == 0 ? all : path;
+                    const std::vector<int> ops = operationsFor(t, list, read ? 2 : 1);
+                    const int count = (int) list.size();
+                    beagle::contraction::Schedule levels, contract;
+                    beagle::contraction::buildSchedule(ops.data(), count, BEAGLE_OP_COUNT, 0, levels);
+                    beagle::contraction::buildSchedule(ops.data(), count, BEAGLE_OP_COUNT, atoi(chain.c_str()),
+                                                       contract);
+                    const int K = std::max(1, std::min(20, 2000 / count));
+                    double tUp[5] = {NAN, NAN, NAN, NAN, NAN}, tSyncAll = 0;
+                    std::string verdict = "ok";
+                    for (int v = 0; v < 5; v++) {
+                        const bool gpu = (v < 3);
+                        if ((gpu && cpuOnly) || (!gpu && !withCpu))
+                            continue;
+                        Instance in;
+                        if (gpu) {
+                            const char* minChain = v == 1 ? "0" : chain.c_str();
+                            in = create(t, P, m, pref, req | (v > 0 ? BEAGLE_FLAG_PARALLELOPS_CONTRACT : 0), nullptr,
+                                        v > 0 ? minChain : nullptr, resource);
+                            const char* expected = v == 0 ? "TinyGPU-Single" : "TinyGPU-Single-Contract";
+                            if (in.id < 0 || in.impl != expected) {
+                                verdict = "unavailable(" + std::to_string(v) + ":" + std::to_string(in.id) + ")";
+                                if (in.id >= 0)
+                                    beagleFinalizeInstance(in.id);
+                                failures++;
+                                continue;
+                            }
+                        } else {
+                            in = create(t, P, m, cpuPref | (v == 4 ? BEAGLE_FLAG_THREADING_CPP : 0), 0);
+                            if (in.id >= 0 && v == 4)
+                                beagleSetCPUThreadCount(in.id, gOpt.threads);
+                        }
+                        setData(in, tipStates);
+                        setMatrices(in, t, m, nodes);
+                        // the factors written, then (path) the path recomputed; in read mode the timed calls read them
+                        beagleUpdatePartials(in.id, (const BeagleOperation*) allOps.data(), (int) all.size(),
+                                             BEAGLE_OP_NONE);
+                        if (which == 1)
+                            beagleUpdatePartials(in.id, (const BeagleOperation*) pathWriteOps.data(), count,
+                                                 BEAGLE_OP_NONE);
+                        if (read)
+                            beagleUpdatePartials(in.id, (const BeagleOperation*) ops.data(), count, BEAGLE_OP_NONE);
+                        const double l = rootLogL(in, t);
+                        const double dp = partialsDifference(ref, in, t, P, S, C);
+                        if (!(std::fabs(l - refLogL) <= 2e-5 * std::fabs(refLogL) + 1e-2 && dp < 1e-3)) {
+                            char why[160];
+                            snprintf(why, sizeof(why), "FAIL(%d: logL %.4f vs %.4f, partials %.2e)", v, l, refLogL, dp);
+                            verdict = why;
+                            failures++;
+                        }
+                        double tSync = 1e300, best = 1e300;
+                        for (int r = 0; r < gOpt.reps; r++) {
+                            auto s0 = std::chrono::steady_clock::now();
+                            rootLogL(in, t);
+                            tSync = std::min(tSync, elapsedUs(s0));
+                        }
+                        for (int r = 0; r < gOpt.reps; r++) {
+                            auto s0 = std::chrono::steady_clock::now();
+                            for (int k = 0; k < K; k++)
+                                beagleUpdatePartials(in.id, (const BeagleOperation*) ops.data(), count, BEAGLE_OP_NONE);
+                            rootLogL(in, t);
+                            best = std::min(best, elapsedUs(s0));
+                        }
+                        tUp[v] = (best - tSync) / K;
+                        if (gpu)
+                            tSyncAll = std::max(tSyncAll, tSync);
+                        beagleFinalizeInstance(in.id);
+                    }
+                    const double bestCpu = std::fmin(tUp[3], tUp[4]);
+                    printf("%-9s %6d %6d %-4s %6d | %9.1f %9.1f | %9.1f | %6d %9.1f | %6d %6d %9.1f | %6.2fx %6.2fx "
+                           "%6.2fx | %6.2fx | %7.1f %s\n",
+                           shape, n, P, which == 0 ? "full" : "path", count, tUp[3], tUp[4], tUp[0],
+                           levels.phaseCount(), tUp[1], contract.phaseCount(), contract.compressCount, tUp[2],
+                           tUp[0] / tUp[2], tUp[1] / tUp[2], bestCpu / tUp[2], bestCpu / tUp[0], tSyncAll,
+                           verdict.c_str());
+                    fflush(stdout);
+                }
+                beagleFinalizeInstance(ref.id);
+            }
+        }
+    }
+    printf("%s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
+    return failures ? 1 : 0;
+}
 } // namespace
 
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         auto next = [&]() { return i + 1 < argc ? argv[++i] : (char*) "0"; };
-        if (a == "--check" || a == "--stats" || a == "--bench")
+        if (a == "--check" || a == "--stats" || a == "--bench" || a == "--tinygpu")
             gOpt.mode = a.substr(2);
         else if (a == "--n")
-            gOpt.n = atoi(next());
+            gOpt.nList.push_back(gOpt.n = atoi(next()));
         else if (a == "--patterns")
-            gOpt.patterns = atoi(next());
+            gOpt.patternList.push_back(gOpt.patterns = atoi(next()));
         else if (a == "--categories")
             gOpt.categories = atoi(next());
         else if (a == "--states")
@@ -447,6 +651,16 @@ int main(int argc, char** argv) {
             gOpt.threads = atoi(next());
         else if (a == "--reps")
             gOpt.reps = atoi(next());
+        else if (a == "--shape")
+            gOpt.shapes.push_back(next());
+        else if (a == "--scaling")
+            gOpt.scaling = next();
+        else if (a == "--order")
+            gOpt.order = next();
+        else if (a == "--cpu")
+            gOpt.cpu = true;
+        else if (a == "--cpu-only")
+            gOpt.cpuOnly = true;
         else if (a == "--min-chain")
             gOpt.minChain = next();
         else if (a == "--seed")
@@ -461,6 +675,8 @@ int main(int argc, char** argv) {
         stats();
         return 0;
     }
+    if (gOpt.mode == "tinygpu")
+        return tinygpu();
     if (gOpt.mode == "bench") {
         bench();
         return 0;

@@ -44,6 +44,7 @@ bool       NvOutOfMemory(GPUInterface* self);   // TODO.md plan step M1: ... for
 bool       NvSupportsDouble();   // TODO.md plan step C16: the build's cubins include double precision's
 bool       NvSupportsSpectral();   // TODO.md plan step S3.3: the build's cubins include the spectral modules (SPEC_)
 bool       NvSupportsFused();      // fused-handoff F6: the build's modules hold kernelUpPartialsFused (BUILD_FUSED, TEST)
+bool       NvSupportsContract();   // PLAN-tree-contraction.md: the 4-state modules hold kernelContractPhase (BUILD_CONTRACT, TEST)
 
 // Implemented in GPUInterfaceTinyGPU.cpp: the PCI device ID Initialize's probe read (TODO.md plan decision 16).
 uint16_t   tg_pci_device_id();
