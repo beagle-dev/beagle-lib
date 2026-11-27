@@ -27,7 +27,8 @@
  *             repeat; default sweep n 100, 1000, 10000 by P 100, 1000; --shape (repeats) limits the tree shapes.
  *             --cpu adds BEAGLE's CPU (double, SSE) on one thread and on --threads threads (BEAGLE_FLAG_THREADING_CPP),
  *             --cpu-only runs only those (no TinyGPU resource needed); --fused adds TinyGPU-Single-Fused (one
- *             launch per call; a BUILD_FUSED build); --scaling read times calls that read the
+ *             launch per call; a BUILD_FUSED build); --phased adds the levels and contraction schedules each in one
+ *             launch of kernelContractFused (BEAGLE_CONTRACT_FUSED=1); --scaling read times calls that read the
  *             factors a full traversal wrote (BEAST between rescalings), --order level passes the operations in BEAST's
  *             GPU order (reverse level order, so BEAGLE's multigrid batches them). The trees and data depend only on
  *             --seed and the loop, so a --cpu-only run reproduces a TinyGPU run's (and contractiongpu's) exactly.
@@ -64,6 +65,7 @@ struct Options {
     std::string order = "postorder";       // --order postorder|level (--tinygpu: level = BEAST's GPU order)
     bool cpu = false, cpuOnly = false;     // --cpu, --cpu-only (--tinygpu)
     bool fused = false;                    // --fused (--tinygpu: TinyGPU-Single-Fused, a BUILD_FUSED build)
+    bool phased = false;                   // --phased (--tinygpu: levels and contraction in one launch each)
     int categories = 4;
     int states = 4;
     int threads = 4;
@@ -506,6 +508,11 @@ int tinygpu() {
            S, C, read ? "written by a full traversal, then read (as between BEAST's rescalings)" :
                         "written at every node", levelOrder ? "BEAST's GPU order (reverse level order)" : "post-order",
            gOpt.reps, chain.c_str(), gOpt.threads);
+    if (gOpt.phased)
+        printf("%-9s %6s %6s %-4s %6s | %9s %9s | %9s %9s | %6s %9s %9s | %6s %6s %9s %9s | %7s %7s %7s | %7s %s\n",
+               "shape", "n", "P", "what", "ops", "cpu1", "cpuT", "standard", "fused", "levels", "T_up", "1-launch",
+               "phases", "compr", "T_up", "1-launch", "1L/ph", "1L/fus", "best/cpu", "t_sync", "check");
+    else
     printf("%-9s %6s %6s %-4s %6s | %9s %9s | %9s %9s | %6s %9s | %6s %6s %9s | %7s %7s %7s %7s | %7s %7s | %7s %s\n",
            "shape", "n", "P", "what", "ops", "cpu1", "cpuT", "standard", "fused", "levels", "T_up", "phases", "compr",
            "T_up", "c/std", "c/fus", "c/lvl", "c/cpu", "std/cpu", "fus/cpu", "t_sync", "check");
@@ -557,20 +564,28 @@ int tinygpu() {
                     beagle::contraction::buildSchedule(ops.data(), count, BEAGLE_OP_COUNT, atoi(chain.c_str()),
                                                        contract);
                     const int K = std::max(1, std::min(20, 2000 / count));
-                    // 0 standard, 1 levels, 2 contract, 3 cpu1, 4 cpuT, 5 fused
-                    double tUp[6] = {NAN, NAN, NAN, NAN, NAN, NAN}, tSyncAll = 0;
+                    // 0 standard, 1 levels, 2 contract, 3 cpu1, 4 cpuT, 5 fused, 6 levels in one launch,
+                    // 7 contract in one launch
+                    double tUp[8] = {NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN}, tSyncAll = 0;
                     std::string verdict = "ok";
-                    for (int v = 0; v < 6; v++) {
-                        const bool gpu = (v < 3 || v == 5);
-                        if ((gpu && cpuOnly) || (v == 3 || v == 4 ? !withCpu : false) || (v == 5 && !gOpt.fused))
+                    for (int v = 0; v < 8; v++) {
+                        const bool gpu = (v < 3 || v >= 5);
+                        if ((gpu && cpuOnly) || (v == 3 || v == 4 ? !withCpu : false) || (v == 5 && !gOpt.fused) ||
+                            (v >= 6 && !gOpt.phased))
                             continue;
                         Instance in;
                         if (gpu) {
-                            const char* minChain = v == 1 ? "0" : chain.c_str();
+                            const bool contraction = (v == 1 || v == 2 || v >= 6);
+                            const char* minChain = (v == 1 || v == 6) ? "0" : chain.c_str();
                             const long long extra = v == 5 ? BEAGLE_FLAG_PARALLELOPS_FUSED :
-                                                    (v > 0 ? BEAGLE_FLAG_PARALLELOPS_CONTRACT : 0);
-                            in = create(t, P, m, pref, req | extra, nullptr, (v == 1 || v == 2) ? minChain : nullptr,
+                                                    (contraction ? BEAGLE_FLAG_PARALLELOPS_CONTRACT : 0);
+                            if (v >= 6)
+                                setenv("BEAGLE_CONTRACT_FUSED", "1", 1);
+                            else
+                                unsetenv("BEAGLE_CONTRACT_FUSED");
+                            in = create(t, P, m, pref, req | extra, nullptr, contraction ? minChain : nullptr,
                                         resource);
+                            unsetenv("BEAGLE_CONTRACT_FUSED");
                             const char* expected = v == 0 ? "TinyGPU-Single" :
                                                    (v == 5 ? "TinyGPU-Single-Fused" : "TinyGPU-Single-Contract");
                             if (in.id < 0 || in.impl != expected) {
@@ -622,6 +637,20 @@ int tinygpu() {
                         beagleFinalizeInstance(in.id);
                     }
                     const double bestCpu = std::fmin(tUp[3], tUp[4]);
+                    if (gOpt.phased) {
+                        const double perPhase = std::fmin(tUp[1], tUp[2]), oneLaunch = std::fmin(tUp[6], tUp[7]);
+                        double best = NAN;
+                        for (int v : {0, 1, 2, 5, 6, 7})
+                            best = std::fmin(best, tUp[v]);
+                        printf("%-9s %6d %6d %-4s %6d | %9.1f %9.1f | %9.1f %9.1f | %6d %9.1f %9.1f | %6d %6d %9.1f "
+                               "%9.1f | %6.2fx %6.2fx %6.2fx | %7.1f %s\n",
+                               shape, n, P, which == 0 ? "full" : "path", count, tUp[3], tUp[4], tUp[0], tUp[5],
+                               levels.phaseCount(), tUp[1], tUp[6], contract.phaseCount(), contract.compressCount,
+                               tUp[2], tUp[7], perPhase / oneLaunch, tUp[5] / oneLaunch, bestCpu / best, tSyncAll,
+                               verdict.c_str());
+                        fflush(stdout);
+                        continue;
+                    }
                     printf("%-9s %6d %6d %-4s %6d | %9.1f %9.1f | %9.1f %9.1f | %6d %9.1f | %6d %6d %9.1f | %6.2fx "
                            "%6.2fx %6.2fx %6.2fx | %6.2fx %6.2fx | %7.1f %s\n",
                            shape, n, P, which == 0 ? "full" : "path", count, tUp[3], tUp[4], tUp[0], tUp[5],
@@ -669,6 +698,8 @@ int main(int argc, char** argv) {
             gOpt.cpuOnly = true;
         else if (a == "--fused")
             gOpt.fused = true;
+        else if (a == "--phased")
+            gOpt.phased = true;
         else if (a == "--min-chain")
             gOpt.minChain = next();
         else if (a == "--seed")

@@ -42,7 +42,8 @@ namespace gpu {
  * repeats), encodes each step as a 16-int record of element offsets (kernels/kernelsContraction.cu) and makes one
  * launch of kernelContractPhase per phase. Composite edges live in a pool grown on demand. 4 states, no scaling or
  * manual scaling with raw scalers; any list the schedule does not take runs through the standard implementation.
- * BEAGLE_CONTRACT_MIN_CHAIN (read at creation, default 8; 0 = levels by height only). */
+ * BEAGLE_CONTRACT_MIN_CHAIN (read at creation, default 8; 0 = levels by height only). BEAGLE_CONTRACT_FUSED=1 runs the
+ * whole schedule in one launch of kernelContractFused instead of one launch per phase. */
 BEAGLE_GPU_TEMPLATE
 class BeagleGPUContractImpl : public BeagleGPUImpl<Real> {
 private:
@@ -62,6 +63,16 @@ private:
 
     GPUPtr      dComposites;
     int         kCompositeSlotCapacity;
+
+    // BEAGLE_CONTRACT_FUSED=1: the whole schedule in one launch of kernelContractFused (groups of patterns walk the
+    // phases); BEAGLE_CONTRACT_FUSED_PATTERNS sets the patterns per group (default P / 64, clamped to 2..32)
+    bool        kFusedPhases;
+    int         kPatternsPerGroup;
+    int         kGroupSize;       // BEAGLE_CONTRACT_FUSED_BLOCK: work-items per group (default 128, 32..512)
+    GPUFunction fContractFused;
+    GPUPtr      dPhases;
+    size_t      kPhaseCapacity;
+    std::vector<int> hPhasesUploaded;
 
 public:
     BeagleGPUContractImpl();

@@ -18,7 +18,8 @@
 # through NV_GATE below for its *Spectral kernels; "fused" (BUILD_FUSED;
 # fused-handoff/PLAN-fused-uppartials.md section 6), every module through NV_GATE
 # for kernelUpPartialsFused, which make_tinygpu_kernels.sh compiled into it; "contract" (BUILD_CONTRACT;
-# PLAN-tree-contraction.md), SP_4 and DP_4 through NV_GATE for kernelContractPhase (64 threads).
+# PLAN-tree-contraction.md), SP_4 and DP_4 through NV_GATE for kernelContractPhase (64 threads) and
+# kernelContractFused (at most 512 threads, BEAGLE_CONTRACT_FUSED_BLOCK).
 #
 # Uses absolute paths under the source tree: the ptxas this project uses on
 # macOS is a Docker-exec shim (~/.local/bin/ptxas) that mounts only $HOME and
@@ -97,7 +98,7 @@ for p in $PREFIX_LIST; do
 			[ "$p" != "${p#SPEC_}" ] && gates="Spectral\$=$((s * pbs))"
 			[ "$p" != "${p#SPEC_}" ] && [ $s != 4 ] && gates="${gates} Level\$=$((s * pbs))"
 			[ -n "${FUSED}" ] && gates="${gates} ^kernelUpPartialsFused\$=$([ $s = 4 ] && echo 256 || echo $((s * pbs)))"
-			[ -n "${CONTRACT}" ] && [ $s = 4 ] && [ "$p" = "${p#SPEC_}" ] && gates="${gates} ^kernelContractPhase\$=64"
+			[ -n "${CONTRACT}" ] && [ $s = 4 ] && [ "$p" = "${p#SPEC_}" ] && gates="${gates} ^kernelContractPhase\$=64 ^kernelContractFused\$=512"
 			if [ -n "${gates}" ]; then   # NV_GATE on a second, --verbose run, whose cubin is not kept: on sm_120 --verbose
 				# changes the cubin's bytes, which must equal the daemon's compile_ptx (test_c1_cubins.py). ptxas prints its info
 				# lines on stderr; pipefail in a subshell keeps a ptxas failure

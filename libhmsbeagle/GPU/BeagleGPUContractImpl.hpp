@@ -40,15 +40,17 @@ namespace gpu {
 BEAGLE_GPU_TEMPLATE
 BeagleGPUContractImpl<BEAGLE_GPU_GENERIC>::BeagleGPUContractImpl()
     : fContract(0), kMinChain(8), kScheduleValid(false), dRecords(0), kRecordCapacity(0), dComposites(0),
-      kCompositeSlotCapacity(0) {
+      kCompositeSlotCapacity(0), kFusedPhases(false), kPatternsPerGroup(0), kGroupSize(128), fContractFused(0), dPhases(0),
+      kPhaseCapacity(0) {
 }
 
 BEAGLE_GPU_TEMPLATE
 BeagleGPUContractImpl<BEAGLE_GPU_GENERIC>::~BeagleGPUContractImpl() {
-    if (dRecords || dComposites)
+    if (dRecords || dComposites || dPhases)
         this->gpu->SynchronizeHost();   // the launches reading them have completed
     if (dRecords) this->gpu->FreeMemory(dRecords);
     if (dComposites) this->gpu->FreeMemory(dComposites);
+    if (dPhases) this->gpu->FreeMemory(dPhases);
 }
 
 BEAGLE_GPU_TEMPLATE
@@ -84,6 +86,16 @@ int BeagleGPUContractImpl<BEAGLE_GPU_GENERIC>::createInstance(
     const char* minChain = getenv("BEAGLE_CONTRACT_MIN_CHAIN");
     kMinChain = (minChain != NULL ? atoi(minChain) : 8);
     fContract = this->gpu->GetFunction("kernelContractPhase");
+    const char* fused = getenv("BEAGLE_CONTRACT_FUSED");
+    kFusedPhases = (fused != NULL && atoi(fused) != 0);
+    if (kFusedPhases) {
+        fContractFused = this->gpu->GetFunction("kernelContractFused");
+        const char* perGroup = getenv("BEAGLE_CONTRACT_FUSED_PATTERNS");
+        kPatternsPerGroup = (perGroup != NULL ? atoi(perGroup) : 0);
+        const char* block = getenv("BEAGLE_CONTRACT_FUSED_BLOCK");
+        kGroupSize = (block != NULL ? atoi(block) : 128);   // the eGPU's best of 128, 256 and 512
+        kGroupSize = std::min(512, std::max(32, kGroupSize / 32 * 32));
+    }
 
     BEAGLE_GPU_RETURN_IF_LOST();
     return BEAGLE_SUCCESS;
@@ -167,8 +179,38 @@ int BeagleGPUContractImpl<BEAGLE_GPU_GENERIC>::updatePartials(const int* operati
     GPUPtr partialsOrigin = this->getPartialsOrigin();
     GPUPtr statesOrigin   = this->getStatesOrigin();
     GPUPtr scaleOrigin    = this->getScalingFactorsOriginRaw();
+    if (kFusedPhases) {
+        // the phase table, then one launch: each group of patternsPerGroup patterns walks every phase
+        const std::vector<int>& phases = hSchedule.phaseStart;
+        if (phases.size() > kPhaseCapacity) {
+            if (dPhases) {
+                gpuIf->SynchronizeHost();
+                gpuIf->FreeMemory(dPhases);
+            }
+            kPhaseCapacity = std::max(phases.size(), 2 * kPhaseCapacity);
+            dPhases = gpuIf->AllocateMemory(kPhaseCapacity * sizeof(int));
+            hPhasesUploaded.clear();
+        }
+        if (phases != hPhasesUploaded) {
+            gpuIf->MemcpyHostToDevice(dPhases, phases.data(), phases.size() * sizeof(int));
+            hPhasesUploaded = phases;
+        }
+        int perGroup = kPatternsPerGroup;
+        if (perGroup <= 0)
+            perGroup = std::min(32, std::max(2, patterns / 64));
+        const int groups = (patterns + perGroup - 1) / perGroup;
+        gpuIf->LaunchKernel(fContractFused, Dim3Int(kGroupSize), Dim3Int(groups), 7, 12,
+                            partialsOrigin,
+                            statesOrigin ? statesOrigin : partialsOrigin,
+                            this->getMatricesOrigin(),
+                            dComposites ? dComposites : partialsOrigin,
+                            scaleOrigin ? scaleOrigin : partialsOrigin,
+                            dRecords,
+                            dPhases,
+                            hSchedule.phaseCount(), patterns, categories, perGroup, kGroupSize);
+    }
     const int blockSize = 64;   // CONTRACT_BLOCK_SIZE
-    for (int p = 0; p < hSchedule.phaseCount(); p++) {
+    for (int p = 0; !kFusedPhases && p < hSchedule.phaseCount(); p++) {
         const int first = hSchedule.phaseStart[p];
         const int count = hSchedule.phaseStart[p + 1] - first;
         const size_t items = (size_t) count * patterns;

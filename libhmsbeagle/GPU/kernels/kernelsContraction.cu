@@ -7,8 +7,9 @@
  * license that can be found in the LICENSE file or at
  * https://opensource.org/licenses/MIT.
  *
- * TEST (BEAGLE_FLAG_PARALLELOPS_CONTRACT): one launch per phase of a contraction schedule
- * (libhmsbeagle/ContractionSchedule.h). Its steps are independent, so one launch takes all of them, of every kind:
+ * TEST (BEAGLE_FLAG_PARALLELOPS_CONTRACT): kernelContractPhase makes one launch per phase of a contraction schedule
+ * (libhmsbeagle/ContractionSchedule.h); kernelContractFused walks every phase in one launch, as kernelUpPartialsFused
+ * walks every operation. A phase's steps are independent, so either kernel takes all of them, of every kind:
  *
  *   node      L = (E_0 L_0) o (E_1 L_1): a rake or an expansion; an edge E is a transition matrix (per category) or
  *             a composite (per category and pattern), a child L tip states or partials
@@ -66,22 +67,18 @@
         }\
     }
 
-KW_GLOBAL_KERNEL void kernelContractPhase(KW_GLOBAL_VAR REAL* KW_RESTRICT partials,
-                                          const KW_GLOBAL_VAR int* KW_RESTRICT tipStates,
-                                          const KW_GLOBAL_VAR REAL* KW_RESTRICT matrices,
-                                          KW_GLOBAL_VAR REAL* KW_RESTRICT composites,
-                                          KW_GLOBAL_VAR REAL* KW_RESTRICT scaleFactors,
-                                          const KW_GLOBAL_VAR int* KW_RESTRICT records,
-                                          int firstStep,
-                                          int stepCount,
-                                          int patternCount,
-                                          int categoryCount) {
-    const int gid = KW_GROUP_ID_0 * CONTRACT_BLOCK_SIZE + KW_LOCAL_ID_0;
-    const int step = gid / patternCount;
-    const int k = gid - step * patternCount;
-    if (step >= stepCount)
-        return;
-    const KW_GLOBAL_VAR int* r = records + (firstStep + step) * CONTRACT_RECORD_SIZE;
+// One step (record r) at pattern k, for every category: the work of one work-item of both kernels below. The arrays
+// written here (partials, composites, scaleFactors) are not restrict: kernelContractFused reads them again in later
+// phases of the same launch, so their loads must not go through a non-coherent read-only cache.
+KW_DEVICE_FUNC void contractStepAt(KW_GLOBAL_VAR REAL* partials,
+                                   const KW_GLOBAL_VAR int* tipStates,
+                                   const KW_GLOBAL_VAR REAL* matrices,
+                                   KW_GLOBAL_VAR REAL* composites,
+                                   KW_GLOBAL_VAR REAL* scaleFactors,
+                                   const KW_GLOBAL_VAR int* r,
+                                   int k,
+                                   int patternCount,
+                                   int categoryCount) {
     const int dest = r[CONTRACT_DEST];
     const int scaleMode = r[CONTRACT_SCALE_MODE];
     const REAL readScale = (scaleMode == 2) ? (REAL) 1 / scaleFactors[r[CONTRACT_SCALE] + k] : (REAL) 1;
@@ -144,5 +141,63 @@ KW_GLOBAL_KERNEL void kernelContractPhase(KW_GLOBAL_VAR REAL* KW_RESTRICT partia
             for (int x = 0; x < STATE_COUNT * STATE_COUNT; x++)
                 c[x] *= oneOverMax;
         }
+    }
+}
+
+KW_GLOBAL_KERNEL void kernelContractPhase(KW_GLOBAL_VAR REAL* KW_RESTRICT partials,
+                                          const KW_GLOBAL_VAR int* KW_RESTRICT tipStates,
+                                          const KW_GLOBAL_VAR REAL* KW_RESTRICT matrices,
+                                          KW_GLOBAL_VAR REAL* KW_RESTRICT composites,
+                                          KW_GLOBAL_VAR REAL* KW_RESTRICT scaleFactors,
+                                          const KW_GLOBAL_VAR int* KW_RESTRICT records,
+                                          int firstStep,
+                                          int stepCount,
+                                          int patternCount,
+                                          int categoryCount) {
+    const int gid = KW_GROUP_ID_0 * CONTRACT_BLOCK_SIZE + KW_LOCAL_ID_0;
+    const int step = gid / patternCount;
+    const int k = gid - step * patternCount;
+    if (step >= stepCount)
+        return;
+    contractStepAt(partials, tipStates, matrices, composites, scaleFactors,
+                   records + (firstStep + step) * CONTRACT_RECORD_SIZE, k, patternCount, categoryCount);
+}
+
+#if defined(FW_OPENCL)
+#define CONTRACT_GROUP_FENCE barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE)
+#else
+#define CONTRACT_GROUP_FENCE KW_LOCAL_FENCE   /* __syncthreads(): orders global and shared memory within the block */
+#endif
+
+/* One launch for a whole schedule (BEAGLE_CONTRACT_FUSED): as kernelUpPartialsFused, group g owns a block of
+   patternsPerGroup patterns, every category, and walks the whole call; but it walks the schedule's phases, not the
+   operations. Within a phase the steps are independent, so the group's groupSize work-items (the launch's block size,
+   passed as an argument: the kernel reads no block dimension) spread over its (step, pattern) pairs with no barrier
+   between steps; a group fence closes each phase. Patterns never interact, so no group waits for another. phases[p]
+   is the first step of phase p (phaseCount + 1 entries). */
+KW_GLOBAL_KERNEL void kernelContractFused(KW_GLOBAL_VAR REAL* partials,
+                                          const KW_GLOBAL_VAR int* KW_RESTRICT tipStates,
+                                          const KW_GLOBAL_VAR REAL* KW_RESTRICT matrices,
+                                          KW_GLOBAL_VAR REAL* composites,
+                                          KW_GLOBAL_VAR REAL* scaleFactors,
+                                          const KW_GLOBAL_VAR int* KW_RESTRICT records,
+                                          const KW_GLOBAL_VAR int* KW_RESTRICT phases,
+                                          int phaseCount,
+                                          int patternCount,
+                                          int categoryCount,
+                                          int patternsPerGroup,
+                                          int groupSize) {
+    const int firstPattern = KW_GROUP_ID_0 * patternsPerGroup;
+    for (int p = 0; p < phaseCount; p++) {              /* uniform trip count */
+        const int first = phases[p];
+        const int items = (phases[p + 1] - first) * patternsPerGroup;
+        for (int w = KW_LOCAL_ID_0; w < items; w += groupSize) {
+            const int step = w / patternsPerGroup;
+            const int k = firstPattern + (w - step * patternsPerGroup);
+            if (k < patternCount)
+                contractStepAt(partials, tipStates, matrices, composites, scaleFactors,
+                               records + (first + step) * CONTRACT_RECORD_SIZE, k, patternCount, categoryCount);
+        }
+        CONTRACT_GROUP_FENCE;                           /* this phase's outputs to the group's next phases */
     }
 }

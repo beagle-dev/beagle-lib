@@ -16,6 +16,9 @@
  *   per-op    one launch per operation (the standard GPU path's structure)
  *   levels    one launch per level by height (multigrid's structure; minimum chain 0)
  *   contract  one launch per contraction phase (minimum chain --min-chain, default 8)
+ *   lvl-F, contr-F  the levels and contraction schedules in ONE launch of kernelContractFused (groups of
+ *             --patterns-per-group patterns walk the phases); F gain = the better per-phase time over the better
+ *             one-launch time
  *
  * and reports the minimum wall time per updatePartials over --reps calls (launches queued back to back, one
  * clFinish), for the full post-order traversal and for the path from the deepest tip.
@@ -54,6 +57,8 @@ struct GpuOptions {
     int categories = 4;
     int reps = 10;
     int minChain = 8;
+    int patternsPerGroup = 4;   // kernelContractFused
+    int groupSize = 128;        // kernelContractFused work-items per group
     unsigned seed = 1234;
     std::string kernels = "libhmsbeagle/GPU/kernels/kernelsContraction.cu";
 } gGpu;
@@ -71,7 +76,7 @@ struct Gpu {
     cl_device_id device;
     cl_context context;
     cl_command_queue queue;
-    cl_kernel kernel;
+    cl_kernel kernel, fused;
     std::string name;
 
     void init(const std::string& kernelFile) {
@@ -95,7 +100,8 @@ struct Gpu {
         ss << "#define REAL float\n#define STATE_COUNT " << S << "\n"
            << "#define KW_GLOBAL_KERNEL __kernel\n#define KW_GLOBAL_VAR __global\n#define KW_RESTRICT restrict\n"
            << "#define KW_LOCAL_ID_0 get_local_id(0)\n#define KW_GROUP_ID_0 get_group_id(0)\n"
-           << "#define KW_LOCAL_SIZE_0 get_local_size(0)\n#define KW_DEVICE_FUNC\n"
+           << "#define KW_LOCAL_SIZE_0 get_local_size(0)\n#define KW_DEVICE_FUNC\n#define FW_OPENCL\n"
+           << "#define KW_LOCAL_FENCE barrier(CLK_LOCAL_MEM_FENCE)\n"
            << in.rdbuf();
         const std::string source = ss.str();
         const char* src = source.c_str();
@@ -108,6 +114,8 @@ struct Gpu {
             exit(1);
         }
         kernel = clCreateKernel(program, "kernelContractPhase", &err);
+        CL_CHECK(err);
+        fused = clCreateKernel(program, "kernelContractFused", &err);
         CL_CHECK(err);
     }
 
@@ -302,6 +310,40 @@ double run(Device& d, const Problem& pr, const Plan& plan, int reps) {
     return best;
 }
 
+// the whole plan in one launch of kernelContractFused (groups of patternsPerGroup patterns walk the phases)
+double runFused(Device& d, const Problem& pr, const Plan& plan, int reps, int patternsPerGroup) {
+    run(d, pr, plan, 0);   // sizes the composite and record buffers and uploads the records
+    const int phaseCount = (int) plan.phaseStart.size() - 1;
+    cl_mem phases = d.gpu.buffer(plan.phaseStart.size() * sizeof(int), plan.phaseStart.data());
+    cl_kernel k = d.gpu.fused;
+    CL_CHECK(clSetKernelArg(k, 0, sizeof(cl_mem), &d.partials));
+    CL_CHECK(clSetKernelArg(k, 1, sizeof(cl_mem), &d.states));
+    CL_CHECK(clSetKernelArg(k, 2, sizeof(cl_mem), &d.matrices));
+    CL_CHECK(clSetKernelArg(k, 3, sizeof(cl_mem), &d.composites));
+    CL_CHECK(clSetKernelArg(k, 4, sizeof(cl_mem), &d.scale));
+    CL_CHECK(clSetKernelArg(k, 5, sizeof(cl_mem), &d.records));
+    CL_CHECK(clSetKernelArg(k, 6, sizeof(cl_mem), &phases));
+    CL_CHECK(clSetKernelArg(k, 7, sizeof(int), &phaseCount));
+    CL_CHECK(clSetKernelArg(k, 8, sizeof(int), &pr.P));
+    CL_CHECK(clSetKernelArg(k, 9, sizeof(int), &pr.C));
+    CL_CHECK(clSetKernelArg(k, 10, sizeof(int), &patternsPerGroup));
+    const int groupSize = gGpu.groupSize;
+    CL_CHECK(clSetKernelArg(k, 11, sizeof(int), &groupSize));
+    const size_t local = groupSize;
+    const size_t global = (size_t) ((pr.P + patternsPerGroup - 1) / patternsPerGroup) * local;
+    double best = 1e300;
+    for (int rep = 0; rep <= reps; rep++) {
+        const auto start = std::chrono::steady_clock::now();
+        CL_CHECK(clEnqueueNDRangeKernel(d.gpu.queue, k, 1, NULL, &global, &local, 0, NULL, NULL));
+        CL_CHECK(clFinish(d.gpu.queue));
+        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+        if (rep > 0)
+            best = std::min(best, us);
+    }
+    clReleaseMemObject(phases);
+    return best;
+}
+
 // root log likelihood and the largest normalized-partials difference against the reference
 void verify(Device& d, const Problem& pr, const Model& m, const Reference& ref, const std::vector<int>& nodes,
             double& logL, double& worst) {
@@ -397,24 +439,27 @@ void runTree(Gpu& gpu, const std::string& shape, int n, int P) {
         const Plan plans[3] = {planPerOp(pr, ops, count), planFromSchedule(pr, levels),
                                planFromSchedule(pr, contract)};
         printf("%-9s %6d %6d %-4s %6d |", shape.c_str(), n, P, which == 0 ? "full" : "path", count);
-        double times[3];
+        double times[5];
         bool ok = true;
-        for (int x = 0; x < 3; x++) {
+        for (int x = 0; x < 5; x++) {
             // the path recomputes its nodes from clean siblings that the full traversal left: rerunning it is idempotent
-            times[x] = run(d, pr, plans[x], gGpu.reps);
+            times[x] = x < 3 ? run(d, pr, plans[x], gGpu.reps) : runFused(d, pr, plans[x - 2], gGpu.reps, gGpu.patternsPerGroup);
             double logL, worst;
             verify(d, pr, m, ref, nodes, logL, worst);
             const bool good = std::fabs(logL - ref.logL) <= 2e-5 * std::fabs(ref.logL) + 1e-2 && worst < 1e-3;
             if (!good) {
-                printf(" [FAIL %s: logL %.6f vs %.6f, partials %.2e]", x == 0 ? "per-op" : x == 1 ? "levels" : "contract",
+                printf(" [FAIL %s: logL %.6f vs %.6f, partials %.2e]",
+                       x == 0 ? "per-op" : x == 1 ? "levels" : x == 2 ? "contract" : x == 3 ? "levels-fused" : "contract-fused",
                        logL, ref.logL, worst);
                 gFailures++;
             }
             ok = ok && good;
         }
-        printf(" %7zu %9.1f | %6zu %9.1f | %6zu %6d %9.1f | %6.2fx %6.2fx %s\n", plans[0].phaseStart.size() - 1,
-               times[0], plans[1].phaseStart.size() - 1, times[1], plans[2].phaseStart.size() - 1,
-               contract.compressCount, times[2], times[0] / times[2], times[1] / times[2], ok ? "ok" : "FAIL");
+        printf(" %7zu %9.1f | %6zu %9.1f | %6zu %6d %9.1f | %9.1f %9.1f | %6.2fx %6.2fx %6.2fx %s\n",
+               plans[0].phaseStart.size() - 1, times[0], plans[1].phaseStart.size() - 1, times[1],
+               plans[2].phaseStart.size() - 1, contract.compressCount, times[2], times[3], times[4],
+               times[0] / times[2], times[1] / times[2], std::min(times[1], times[2]) / std::min(times[3], times[4]),
+               ok ? "ok" : "FAIL");
         fflush(stdout);
     }
     clReleaseMemObject(d.partials);
@@ -443,6 +488,10 @@ int main(int argc, char** argv) {
             gGpu.reps = atoi(next());
         else if (a == "--min-chain")
             gGpu.minChain = atoi(next());
+        else if (a == "--patterns-per-group")
+            gGpu.patternsPerGroup = atoi(next());
+        else if (a == "--group-size")
+            gGpu.groupSize = atoi(next());
         else if (a == "--seed")
             gGpu.seed = (unsigned) atoi(next());
         else if (a == "--kernels")
@@ -462,8 +511,9 @@ int main(int argc, char** argv) {
     printf("%s, OpenCL single precision, S %d, C %d, scale writes at every node; minimum wall time (us) per "
            "updatePartials over %d calls; contraction with minimum chain %d. speedup = per-op / contract and "
            "levels / contract.\n\n", gpu.name.c_str(), S, gGpu.categories, gGpu.reps, gGpu.minChain);
-    printf("%-9s %6s %6s %-4s %6s | %7s %9s | %6s %9s | %6s %6s %9s | %7s %7s\n", "shape", "n", "P", "what", "ops",
-           "per-op", "time", "levels", "time", "phases", "compr", "time", "vs op", "vs lvl");
+    printf("%-9s %6s %6s %-4s %6s | %7s %9s | %6s %9s | %6s %6s %9s | %9s %9s | %7s %7s %7s\n", "shape", "n", "P",
+           "what", "ops", "per-op", "time", "levels", "time", "phases", "compr", "time", "lvl-F", "contr-F", "vs op",
+           "vs lvl", "F gain");
     for (int P : gGpu.patterns)
         for (int n : gGpu.n)
             for (const char* shape : {"balanced", "random", "serial", "pectinate"})
