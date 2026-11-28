@@ -12,7 +12,8 @@
 //
 // Covered: the six dense CPU classes (implName asserted), scaling none / MANUAL RAW and LOG (with and without pre-order
 // rescaling) / ALWAYS / AUTO / DYNAMIC, dirty-path second evaluations, shuffled buffer and matrix indices, compact tips
-// with missing states, tiny partials tips, an all-missing column, a zero pattern weight, a rate-0 and a weight-0
+// with missing states (also where every pre-order partial has q[0] = 0, with dense host-set transition matrices),
+// tiny partials tips, an all-missing column, a zero pattern weight, a rate-0 and a weight-0
 // category, reversible and non-reversible Q, degree-2 nodes (also at the root), N = 1 and N = 2, CPU threads, and a deep
 // tree whose unscaled likelihood underflows. Known library bugs are avoided (HESSIAN_PLAN.md section 8): MANUAL-LOG
 // read-only reuse (#5), threaded AUTO (#6), threaded ALWAYS / DYNAMIC log L (#7), DYNAMIC with write = NONE (#8).
@@ -76,6 +77,7 @@ struct Model {
     Vec Q;                 // S x S row-major, Q[i*S+j] = rate i -> j
     Vec rootFreqs;         // root distribution
     Vec evec, ivec, eval;  // BEAGLE eigen system (eval has 2S entries when complexEigen)
+    bool direct = false;   // no eigen system: transition matrices are computed on the host and set densely
 };
 
 void jacobi(Vec& a, int n, Vec& v, Vec& d) {
@@ -157,6 +159,23 @@ Model randomCirculant(Rng& rng, int n) {
     m.rootFreqs.resize(n); sum = 0.0;
     for (auto& p : m.rootFreqs) { p = rng.uniform(0.5, 1.5); sum += p; }
     for (auto& p : m.rootFreqs) p /= sum;
+    return m;
+}
+
+// state 0 is unreachable: nothing moves into it (column 0 of Q is zero off the diagonal) and the root frequency of
+// state 0 is 0, so every pre-order partial has q[0] = 0. A missing compact state then divided 0 by q[0] in the
+// tip-branch gradient (HESSIAN_PLAN.md section 8 #1). States 1..S-1 follow a reversible Q with its stationary root.
+Model unreachableState0(Rng& rng, int n) {
+    const Model base = randomReversible(rng, n - 1);
+    Model m; m.S = n; m.direct = true;
+    m.Q.assign(n * n, 0.0); m.rootFreqs.assign(n, 0.0);
+    double out = 0.0;
+    for (int j = 1; j < n; ++j) { m.Q[j] = rng.uniform(0.1, 0.5); out += m.Q[j]; }
+    m.Q[0] = -out;
+    for (int a = 1; a < n; ++a) {
+        for (int b = 1; b < n; ++b) m.Q[a * n + b] = base.Q[(a - 1) * (n - 1) + (b - 1)];
+        m.rootFreqs[a] = base.rootFreqs[a - 1];
+    }
     return m;
 }
 
@@ -258,6 +277,7 @@ struct ProblemSpec {
     uint64_t seed;
     int degree2;
     bool rootDegree2;
+    bool unreachable0 = false;  // the unreachableState0 model; tips never observe state 0
 };
 
 struct Problem {
@@ -276,7 +296,7 @@ struct Problem {
 Problem makeProblem(const ProblemSpec& ps) {
     Rng rng(ps.seed);
     Problem pr; pr.spec = ps;
-    pr.model = ps.complexModel ? randomCirculant(rng, ps.S) : randomReversible(rng, ps.S);
+    pr.model = ps.unreachable0 ? unreachableState0(rng, ps.S) : ps.complexModel ? randomCirculant(rng, ps.S) : randomReversible(rng, ps.S);
     pr.tree = randomTree(rng, ps.N, ps.caterpillar);
     for (auto& l : pr.tree.length) l *= ps.lengthScale;
     if (ps.degree2 > 0 || ps.rootDegree2) insertDegree2(pr.tree, rng, ps.degree2, ps.rootDegree2);
@@ -303,7 +323,7 @@ Problem makeProblem(const ProblemSpec& ps) {
             if (allMissing >= 0) for (int a = 0; a < ps.S; ++a) pr.tipPartials[n][(size_t) allMissing * ps.S + a] = 1.0;
         } else {
             pr.tipStates[n].resize(ps.C);
-            for (auto& s : pr.tipStates[n]) { s = rng.below(ps.S); if (rng.below(10) == 0) s = ps.S; }
+            for (auto& s : pr.tipStates[n]) { s = ps.unreachable0 ? 1 + rng.below(ps.S - 1) : rng.below(ps.S); if (rng.below(10) == 0) s = ps.S; }
             if (allMissing >= 0) pr.tipStates[n][allMissing] = ps.S;
         }
     }
@@ -729,7 +749,8 @@ std::string setup(Run& x, const Problem& pr, const ImplSpec& is, const RunSpec& 
     if (x.inst < 0) return "";
     x.impl = d.implName;
     if (rs.threads > 1) chk(beagleSetCPUThreadCount(x.inst, rs.threads), "setCPUThreadCount");
-    chk(beagleSetEigenDecomposition(x.inst, 0, pr.model.evec.data(), pr.model.ivec.data(), pr.model.eval.data()), "setEigen");
+    if (!pr.model.direct)
+        chk(beagleSetEigenDecomposition(x.inst, 0, pr.model.evec.data(), pr.model.ivec.data(), pr.model.eval.data()), "setEigen");
     chk(beagleSetStateFrequencies(x.inst, 0, pr.model.rootFreqs.data()), "setFreqs");
     chk(beagleSetCategoryRates(x.inst, pr.rates.data()), "setRates");
     chk(beagleSetCategoryWeights(x.inst, 0, pr.catWeights.data()), "setWeights");
@@ -760,6 +781,17 @@ std::string setup(Run& x, const Problem& pr, const ImplSpec& is, const RunSpec& 
 struct Eval { double logL = 0.0; Vec g, gsq, g2; };
 
 void setMatrices(Run& x, const Vec& lengths, const std::vector<int>& nodes) {
+    if (x.pr->model.direct) { // host expm(r_c Q tau) per category, padded with 1.0
+        const Model& md = x.pr->model; const int S = md.S, K = x.pr->K;
+        std::vector<int> idx; Vec all;
+        for (int n : nodes) {
+            idx.push_back(x.mat[n]);
+            for (int c = 0; c < K; ++c) { Vec A(md.Q); for (auto& v : A) v *= x.pr->rates[c] * lengths[n]; const Vec P = expm(A, S); all.insert(all.end(), P.begin(), P.end()); }
+        }
+        const Vec pad(idx.size(), 1.0);
+        chk(beagleSetTransitionMatrices(x.inst, idx.data(), all.data(), pad.data(), (int) idx.size()), "setTransitionMatrices");
+        return;
+    }
     std::vector<int> idx; Vec bl;
     for (int n : nodes) { idx.push_back(x.mat[n]); bl.push_back(lengths[n]); }
     chk(beagleUpdateTransitionMatrices(x.inst, 0, idx.data(), NULL, NULL, bl.data(), (int) idx.size()), "updateTransitionMatrices");
@@ -1157,6 +1189,29 @@ int main(int argc, char** argv) {
         for (RunSpec rs : modes) {
             if ((rs.mode == M_NONE && !rs.second) || skipMode(is, rs)) continue;
             report("tiny", prob, rs, is, runOne(cx, rs, ps.seed));
+        }
+    }
+
+    // ---- missing compact states where every pre-order partial has q[0] = 0 (state 0 unreachable, §8 #1); dense
+    //      transition matrices set from the host, no eigen system ----
+    for (const ImplSpec& is : impls) for (int K : {1, 3}) for (int tk = 0; tk < 2; ++tk) {
+        ProblemSpec ps{is.S, tk ? 9 : 8, 17, K, false, tk == 1, false, 1.0, 6000u + 17u * is.S + 3u * K + tk, 0, false};
+        ps.unreachable0 = true;
+        const Problem pr = makeProblem(ps);
+        Context cx; cx.pr = &pr; cx.is = is; cx.t0 = pr.tree.length;
+        pickSecond(cx, ps.seed);
+        const HostResult R1_0 = hostReference(pr, cx.t0, pr.nodeOrder), R1_1 = hostReference(pr, cx.t1, pr.nodeOrder);
+        cx.R1_0 = &R1_0; cx.R1_1 = &R1_1;
+        RunSpec base; base.shuffle = (tk == 1); base.rootViaSetPartials = (tk == 1);
+        Context c1 = cx; c1.t0 = cx.t1; c1.R1_0 = &R1_1;
+        const Metrics m0 = runOne(cx, base, ps.seed), m1 = runOne(c1, base, ps.seed + 1);
+        cx.Hscaled0 = &m0.Hnode; cx.Hscaled1 = &m1.Hnode;
+        char prob[64]; snprintf(prob, sizeof prob, "%s S=%d K=%d q0=0", tk ? "cat9" : "rnd8", is.S, K);
+        report("q0zero", prob, base, is, m0);
+        for (RunSpec rs : modes) {
+            if ((rs.mode == M_NONE && !rs.second) || skipMode(is, rs)) continue;
+            rs.shuffle = base.shuffle; rs.rootViaSetPartials = base.rootViaSetPartials;
+            report("q0zero", prob, rs, is, runOne(cx, rs, ps.seed));
         }
     }
 

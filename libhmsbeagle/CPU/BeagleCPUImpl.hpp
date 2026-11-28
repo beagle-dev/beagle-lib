@@ -5595,9 +5595,15 @@ BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeLogDerivativesStates(const int *tipSt
             const int state = tipStates[pattern];
 
             REALTYPE numerator = 0.0;
-            REALTYPE denominator = preOrderPartial[patternIndex * kPartialsPaddedStateCount + (state % kStateCount)];
-            // TODO (state % kStateCount) is not correct; should imply missing character
-            // TODO See calcCrossProductsStates() for possible solution
+            const REALTYPE* pre = preOrderPartial + patternIndex * kPartialsPaddedStateCount;
+            REALTYPE denominator = 0.0;
+            if (state < kStateCount) {
+                denominator = pre[state];
+            } else { // missing character: the tip partial is all ones, so the local likelihood sums the pre-order partial
+                for (int k = 0; k < kStateCount; k++) {
+                    denominator += pre[k];
+                }
+            }
 
             for (int k = 0; k < kStateCount; k++) {
                 numerator += firstDerivMatrix[category * kMatrixSize + k * kTransPaddedStateCount + state] *

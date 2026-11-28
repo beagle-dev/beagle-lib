@@ -1164,7 +1164,8 @@ void BeagleCPU4StateImpl<BEAGLE_CPU_GENERIC>::calcEdgeLogDerivativesStates(const
                     sum02 * preOrderPartial[localPatternOffset + 2] +
                     sum03 * preOrderPartial[localPatternOffset + 3];
 
-            REALTYPE denominator = preOrderPartial[localPatternOffset + (state & 3)];
+            const REALTYPE* pre = preOrderPartial + localPatternOffset;
+            REALTYPE denominator = (state < 4) ? pre[state] : pre[0] + pre[1] + pre[2] + pre[3]; // missing: sum
 
             grandNumeratorDerivTmp[cacheOffset + pattern] += categoryWeights[category] * numerator;
             grandDenominatorDerivTmp[cacheOffset + pattern] += categoryWeights[category] * denominator;
