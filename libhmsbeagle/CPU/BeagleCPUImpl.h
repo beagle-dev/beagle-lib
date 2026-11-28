@@ -315,9 +315,8 @@ protected:
     std::shared_future<void>* gFutures;
 
     // TEST (BEAGLE_FLAG_PARALLELOPS_CONTRACT): updatePartials by parallel tree contraction (ContractionSchedule.h)
-    std::vector<int> gContractKey;                    // the operation list gContractSchedule was built for
+    beagle::contraction::Scheduler gContractScheduler;  // keeps the schedule while the dirty forest keeps its shape
     beagle::contraction::Schedule gContractSchedule;
-    bool kContractScheduleValid = false;
     int kContractMinChain = 8;                        // BEAGLE_CONTRACT_MIN_CHAIN (0: levels by height, no compress)
     std::vector<std::vector<REALTYPE> > gComposites;  // [slot][category][pattern][S x S]
     beagle::PhasePool* gContractPool = nullptr;       // BEAGLE_CONTRACT_THREADS > 1: workers that share each phase

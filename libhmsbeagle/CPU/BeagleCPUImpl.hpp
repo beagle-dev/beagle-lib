@@ -4921,12 +4921,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::upPartialsContracted(const int* operation
     using namespace beagle::contraction;
     const int numOps = BEAGLE_OP_COUNT;
 
-    if (gContractKey.size() != (size_t) count * numOps ||
-        !std::equal(gContractKey.begin(), gContractKey.end(), operations)) {
-        gContractKey.assign(operations, operations + (size_t) count * numOps);
-        kContractScheduleValid = buildSchedule(operations, count, numOps, kContractMinChain, gContractSchedule);
-    }
-    if (!kContractScheduleValid)
+    if (!gContractScheduler.update(operations, count, numOps, kContractMinChain, gContractSchedule))
         return BEAGLE_ERROR_GENERAL;
 
     if ((int) gComposites.size() < gContractSchedule.compositeSlots)

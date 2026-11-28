@@ -39,18 +39,16 @@ namespace gpu {
 
 BEAGLE_GPU_TEMPLATE
 BeagleGPUContractImpl<BEAGLE_GPU_GENERIC>::BeagleGPUContractImpl()
-    : fContract(0), kMinChain(8), kScheduleValid(false), dRecords(0), kRecordCapacity(0), dComposites(0),
-      kCompositeSlotCapacity(0), kFusedPhases(false), kPatternsPerGroup(0), kGroupSize(128), fContractFused(0), dPhases(0),
-      kPhaseCapacity(0) {
+    : fContract(0), kMinChain(8), dRecords(0), kTableCapacity(0), dComposites(0), kCompositeSlotCapacity(0),
+      kFusedPhases(false), kPatternsPerGroup(0), kGroupSize(128), fContractFused(0) {
 }
 
 BEAGLE_GPU_TEMPLATE
 BeagleGPUContractImpl<BEAGLE_GPU_GENERIC>::~BeagleGPUContractImpl() {
-    if (dRecords || dComposites || dPhases)
+    if (dRecords || dComposites)
         this->gpu->SynchronizeHost();   // the launches reading them have completed
     if (dRecords) this->gpu->FreeMemory(dRecords);
     if (dComposites) this->gpu->FreeMemory(dComposites);
-    if (dPhases) this->gpu->FreeMemory(dPhases);
 }
 
 BEAGLE_GPU_TEMPLATE
@@ -109,12 +107,8 @@ int BeagleGPUContractImpl<BEAGLE_GPU_GENERIC>::updatePartials(const int* operati
     using namespace beagle::contraction;
     if (operationCount == 0) return BEAGLE_SUCCESS;
 
-    const size_t keyLength = (size_t) operationCount * BEAGLE_OP_COUNT;
-    if (hKey.size() != keyLength || !std::equal(hKey.begin(), hKey.end(), operations)) {
-        hKey.assign(operations, operations + keyLength);
-        kScheduleValid = buildSchedule(operations, operationCount, BEAGLE_OP_COUNT, kMinChain, hSchedule);
-    }
-    if (!kScheduleValid || (partialsType & BEAGLE_PARTIALS_TOP))   // run as given
+    if ((partialsType & BEAGLE_PARTIALS_TOP) ||
+        !hScheduler.update(operations, operationCount, BEAGLE_OP_COUNT, kMinChain, hSchedule))   // run as given
         return BeagleGPUImpl<Real>::updatePartials(operations, operationCount, cumulativeScalingIndex, partialsType);
 
     GPUInterface* gpuIf = this->gpu;
@@ -136,7 +130,11 @@ int BeagleGPUContractImpl<BEAGLE_GPU_GENERIC>::updatePartials(const int* operati
     const unsigned int matrixStride = this->getMatrixStrideElements();
     const unsigned int scaleSize    = this->getScaleBufferSizeElements();
     const size_t stepCount = hSchedule.steps.size();
-    hRecords.assign(stepCount * kRecordWords, 0);
+    const std::vector<int>& phases = hSchedule.phaseStart;
+    const size_t headWords = kFusedPhases ? (phases.size() + kRecordWords - 1) / kRecordWords * kRecordWords : 0;
+    hTable.assign(headWords + stepCount * kRecordWords, 0);
+    if (kFusedPhases)
+        std::copy(phases.begin(), phases.end(), hTable.begin());
     auto encodeEdge = [&](const Edge& e, int* r) {
         const bool composite = (e.kind == EDGE_COMPOSITE);
         r[0] = (int) (composite ? slotElements * e.index : (size_t) matrixStride * e.index);
@@ -150,7 +148,7 @@ int BeagleGPUContractImpl<BEAGLE_GPU_GENERIC>::updatePartials(const int* operati
     };
     for (size_t i = 0; i < stepCount; i++) {
         const Step& st = hSchedule.steps[i];
-        int* r = &hRecords[i * kRecordWords];
+        int* r = &hTable[headWords + i * kRecordWords];
         r[0] = st.kind;
         r[1] = (int) (st.kind == STEP_NODE ? this->getPartialsOffsetElements(st.dest) : slotElements * st.dest);
         r[2] = st.scaleMode;
@@ -160,41 +158,24 @@ int BeagleGPUContractImpl<BEAGLE_GPU_GENERIC>::updatePartials(const int* operati
         if (st.kind == STEP_COMPRESS)
             encodeEdge(st.top, r + 12);
     }
-    if (stepCount > kRecordCapacity) {
+    if (hTable.size() > kTableCapacity) {
         if (dRecords) {
             gpuIf->SynchronizeHost();
             gpuIf->FreeMemory(dRecords);
         }
-        kRecordCapacity = std::max(stepCount, 2 * kRecordCapacity);
-        dRecords = gpuIf->AllocateMemory(kRecordCapacity * kRecordWords * sizeof(int));
-        hUploaded.clear();
+        kTableCapacity = std::max(hTable.size(), 2 * kTableCapacity);
+        dRecords = gpuIf->AllocateMemory(kTableCapacity * sizeof(int));
     }
-    if (hRecords != hUploaded) {
-        // TinyGPU copies into its staging ring at the call, after the previous launch (NvMemcpyHostToDevice)
-        gpuIf->MemcpyHostToDevice(dRecords, hRecords.data(), hRecords.size() * sizeof(int));
-        hUploaded = hRecords;
-    }
+    // one copy per call, as the fused path's: TinyGPU copies into its staging ring at the call, after the previous launch
+    // (NvMemcpyHostToDevice)
+    gpuIf->MemcpyHostToDevice(dRecords, hTable.data(), hTable.size() * sizeof(int));
 
     // never dereferenced, the partials origin stands in for a missing states or scale pool
     GPUPtr partialsOrigin = this->getPartialsOrigin();
     GPUPtr statesOrigin   = this->getStatesOrigin();
     GPUPtr scaleOrigin    = this->getScalingFactorsOriginRaw();
     if (kFusedPhases) {
-        // the phase table, then one launch: each group of patternsPerGroup patterns walks every phase
-        const std::vector<int>& phases = hSchedule.phaseStart;
-        if (phases.size() > kPhaseCapacity) {
-            if (dPhases) {
-                gpuIf->SynchronizeHost();
-                gpuIf->FreeMemory(dPhases);
-            }
-            kPhaseCapacity = std::max(phases.size(), 2 * kPhaseCapacity);
-            dPhases = gpuIf->AllocateMemory(kPhaseCapacity * sizeof(int));
-            hPhasesUploaded.clear();
-        }
-        if (phases != hPhasesUploaded) {
-            gpuIf->MemcpyHostToDevice(dPhases, phases.data(), phases.size() * sizeof(int));
-            hPhasesUploaded = phases;
-        }
+        // one launch: each group of patternsPerGroup patterns walks every phase (the table's head)
         int perGroup = kPatternsPerGroup;
         if (perGroup <= 0)
             perGroup = std::min(32, std::max(2, patterns / 64));
@@ -205,8 +186,8 @@ int BeagleGPUContractImpl<BEAGLE_GPU_GENERIC>::updatePartials(const int* operati
                             this->getMatricesOrigin(),
                             dComposites ? dComposites : partialsOrigin,
                             scaleOrigin ? scaleOrigin : partialsOrigin,
+                            dRecords + headWords * sizeof(int),
                             dRecords,
-                            dPhases,
                             hSchedule.phaseCount(), patterns, categories, perGroup, kGroupSize);
     }
     const int blockSize = 64;   // CONTRACT_BLOCK_SIZE

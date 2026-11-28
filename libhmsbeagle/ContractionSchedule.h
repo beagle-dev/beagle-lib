@@ -24,7 +24,7 @@
  *
  * Every node still gets exactly one scale factor per pattern (sigma_m for a removed node, written by its compress and
  * read by its expansion), so scale buffers and the cumulative scale buffer mean what they mean for the operations as
- * given. The schedule depends only on the buffer indices of the list, so a backend can cache it.
+ * given. The schedule depends only on the shape of the forest, so Scheduler keeps it between calls.
  *
  * Backend-independent: this header only reads operation lists.
  */
@@ -33,9 +33,8 @@
 #define __BEAGLE_CONTRACTION_SCHEDULE_H__
 
 #include <algorithm>
+#include <cstddef>
 #include <vector>
-#include <unordered_map>
-#include <unordered_set>
 
 namespace beagle {
 namespace contraction {
@@ -86,229 +85,372 @@ struct Schedule {
 };
 
 /*
- * Builds the schedule for count operations of numOps ints each (BEAGLE_OP_COUNT layout: parent, write scale, read
- * scale, child 1, matrix 1, child 2, matrix 2). minChain 0 only rakes (the level schedule by height); otherwise
- * nodes are compressed on chains of at least minChain nodes (1: every chain, as Miller and Reif).
- * Returns false, with s empty, for a list contraction does not reorder: a degree-2 operation, a buffer written twice
- * or read by two operations, a buffer read before an operation of the list writes it, or a scale buffer written twice
- * or both written and read.
+ * Schedules the operation lists of successive updatePartials calls. Construct one per instance and call update on every
+ * call: it validates the list, and rebuilds the schedule only when the shape of the dirty forest differs from the
+ * previous call's (which operation reads which operation's result, in which child slot). BEAST flips the buffers an
+ * operation writes from call to call, which changes every index and not the shape; the steps are bound to the list's
+ * own buffer indices on every call.
+ *
+ * ops holds count operations of numOps ints each (BEAGLE_OP_COUNT layout: parent, write scale, read scale, child 1,
+ * matrix 1, child 2, matrix 2). minChain 0 only rakes (the level schedule by height); otherwise nodes are compressed
+ * on chains of at least minChain nodes (1: every chain, as Miller and Reif).
+ * update returns false, with s empty, for a list contraction does not reorder: a degree-2 operation, a buffer written
+ * twice or read by two operations, a buffer read before an operation of the list writes it, or a scale buffer written
+ * twice or both written and read.
  */
-inline bool buildSchedule(const int* ops, int count, int numOps, int minChain, Schedule& s) {
-    s = Schedule();
-    if (count <= 0)
+class Scheduler {
+public:
+    bool update(const int* ops, int count, int numOps, int minChain, Schedule& s) {
+        if (readList(ops, count, numOps)) {
+            if (fMinChain != minChain || fShape != fLinks) {
+                fShape = fLinks;
+                fMinChain = minChain;
+                fValid = plan(count, minChain);
+                fBuilds++;
+            }
+            if (fValid) {
+                bind(ops, numOps, s);
+                return true;
+            }
+        }
+        s = Schedule();
         return false;
-
-    std::unordered_map<int, int> writer;       // parent buffer -> operation
-    std::unordered_set<int> cleanRead;         // buffers read before any operation of the list wrote them
-    std::unordered_set<int> readOnce;          // dirty buffers already read
-    std::unordered_set<int> scaleWritten, scaleRead;
-
-    std::vector<int> curChild(2 * count, -1);  // dirty child node of each slot, -1 if clean
-    std::vector<int> curParent(count, -1), curSlot(count, -1);
-    std::vector<Edge> edge(count, Edge{EDGE_MATRIX, -1});
-
-    for (int u = 0; u < count; u++) {
-        const int* op = ops + u * numOps;
-        const int parent = op[0];
-        if (op[3] < 0 || op[5] < 0 || parent == op[3] || parent == op[5])
-            return false;
-        for (int k = 0; k < 2; k++) {
-            const int child = op[3 + 2 * k];
-            auto w = writer.find(child);
-            if (w == writer.end()) {
-                cleanRead.insert(child);
-            } else {
-                if (!readOnce.insert(child).second)
-                    return false;
-                const int v = w->second;
-                curChild[2 * u + k] = v;
-                curParent[v] = u;
-                curSlot[v] = k;
-                edge[v] = Edge{EDGE_MATRIX, op[4 + 2 * k]};
-            }
-        }
-        if (cleanRead.count(parent) || !writer.emplace(parent, u).second)
-            return false;
-        if (op[1] >= 0) {
-            if (!scaleWritten.insert(op[1]).second || scaleRead.count(op[1]))
-                return false;
-        } else if (op[2] >= 0) {
-            if (scaleWritten.count(op[2]))
-                return false;
-            scaleRead.insert(op[2]);
-        }
     }
 
-    std::vector<char> done(count, 0), removed(count, 0), selected(count, 0);
-    std::vector<int> pendingCount(count, 0);       // dirty children not yet complete
-    std::vector<std::vector<Step> > expandByRound;
-    std::vector<int> freeSlots, releaseAfterPhase, ready, nextReady, active;
-    int nextSlot = 0;
-    int remaining = count;
+    // how many schedules were built (the other calls re-bound the last one)
+    long builds() const { return fBuilds; }
 
-    for (int u = 0; u < count; u++) {
-        pendingCount[u] = (curChild[2 * u] >= 0) + (curChild[2 * u + 1] >= 0);
-        if (pendingCount[u] == 0)
-            ready.push_back(u);
-        active.push_back(u);
+private:
+    // a buffer or matrix is named by its place in the operation list, which does not change when the buffers flip
+    struct PlanEdge {
+        int kind;       // EdgeKind
+        int op, slot;   // EDGE_MATRIX: the matrix of child slot of operation op; EDGE_COMPOSITE: op is the slot
+    };
+    struct PlanInput {
+        int op, slot;   // slot < 0: the parent buffer of operation op, else the child buffer in slot of op
+        PlanEdge edge;
+    };
+    struct PlanStep {
+        int kind, op;
+        int slot;       // STEP_COMPRESS: the composite slot it writes
+        bool expand;    // STEP_NODE of a removed node: reads the factors its compress wrote
+        PlanInput child[2];
+        PlanEdge top;
+    };
+    struct BufferMark {
+        unsigned written = 0, clean = 0, read = 0;   // epoch of this buffer's last write, clean read and dirty read
+        int op = 0;                                  // the operation that wrote it
+    };
+    struct ScaleMark {
+        unsigned written = 0, read = 0;
+    };
+
+    unsigned fEpoch = 0;
+    std::vector<BufferMark> fBuffers;
+    std::vector<ScaleMark> fScales;
+    std::vector<int> fLinks;    // per operation and child slot: the operation that computes the child, or -1 (clean)
+    std::vector<int> fShape;    // the links fPlan was built for
+    int fMinChain = -1;
+    bool fValid = false;
+    long fBuilds = 0;
+
+    std::vector<PlanStep> fPlan;
+    std::vector<int> fPhaseStart;
+    int fSlots = 0, fCompress = 0, fRounds = 0;
+
+    // working storage, kept between builds
+    std::vector<int> wChild, wParent, wSlot, wPending, wAbove, wBelow, wFree, wRelease, wReady, wNextReady, wActive;
+    std::vector<PlanEdge> wEdge;
+    std::vector<char> wDone, wRemoved, wSelected, wCandidate;
+    std::vector<PlanStep> wExpand;
+    std::vector<int> wExpandStart;
+
+    BufferMark& mark(int buffer) {
+        if (buffer >= (int) fBuffers.size())
+            fBuffers.resize(std::max((size_t) buffer + 1, 2 * fBuffers.size()));
+        return fBuffers[buffer];
     }
 
-    auto inputOf = [&](int u, int k) -> Input {
-        const int v = curChild[2 * u + k];
-        if (v < 0)
-            return Input{ops[u * numOps + 3 + 2 * k], Edge{EDGE_MATRIX, ops[u * numOps + 4 + 2 * k]}};
-        return Input{ops[v * numOps], edge[v]};
-    };
-    auto pending = [&](int u, int k) -> bool {
-        const int v = curChild[2 * u + k];
-        return v >= 0 && !done[v];
-    };
-    auto closePhase = [&](int begin) {
-        if ((int) s.steps.size() > begin) {
-            if (s.phaseStart.empty())
-                s.phaseStart.push_back(begin);
-            s.phaseStart.push_back((int) s.steps.size());
+    // validates the list and fills fLinks
+    bool readList(const int* ops, int count, int numOps) {
+        if (count <= 0)
+            return false;
+        if (++fEpoch == 0) {   // wrapped: the marks of 2^32 calls ago
+            std::fill(fBuffers.begin(), fBuffers.end(), BufferMark());
+            std::fill(fScales.begin(), fScales.end(), ScaleMark());
+            fEpoch = 1;
         }
-    };
-
-    // Phase k holds the compress steps of round k - 1 and the rake steps of round k: a compress reads complete
-    // partials and edges, and writes the edge of a pending node, which no rake of the next round reads.
-    std::vector<char> candidate(count, 0);
-    std::vector<int> above(count, 0), below(count, 0);
-    int begin = 0;
-    while (remaining > 0) {
-        if (ready.empty())
-            return false; // not reached for a valid forest
-
-        // rake: complete every node whose dirty children are complete
-        std::sort(ready.begin(), ready.end());
-        nextReady.clear();
-        for (int u : ready) {
-            const int* op = ops + u * numOps;
-            Step st;
-            st.kind = STEP_NODE;
-            st.op = u;
-            st.dest = op[0];
-            st.scaleMode = op[1] >= 0 ? SCALE_WRITE : (op[2] >= 0 ? SCALE_READ : SCALE_NONE);
-            st.scaleIndex = op[1] >= 0 ? op[1] : op[2];
-            st.child[0] = inputOf(u, 0);
-            st.child[1] = inputOf(u, 1);
-            st.top = Edge{EDGE_MATRIX, -1};
-            s.steps.push_back(st);
-        }
-        for (int u : ready) {
-            done[u] = 1;
-            const int p = curParent[u];
-            if (p >= 0 && --pendingCount[p] == 0)
-                nextReady.push_back(p);
-        }
-        remaining -= (int) ready.size();
-        ready.swap(nextReady);
-        closePhase(begin);
-        begin = (int) s.steps.size();
-
-        if (minChain > 0 && remaining > 0) {
-            // compress: remove alternate nodes of each chain of at least minChain nodes that have one complete and
-            // one pending child, skipping a node whose pending child completes in the next rake anyway. Operations
-            // are in post-order, so a node's current parent has a larger index: going from the last to the first
-            // visits each parent before its child, and from the first to the last each child before its parent.
-            std::vector<Step> expand;
-            size_t kept = 0;
-            for (int u : active)
-                if (!done[u] && !removed[u])
-                    active[kept++] = u;
-            active.resize(kept);
-            for (int x = (int) active.size() - 1; x >= 0; x--) {
-                const int u = active[x];
-                candidate[u] = 0;
-                selected[u] = 0;
-                if (pendingCount[u] != 1 || curParent[u] < 0)
-                    continue;
-                const int c = curChild[2 * u + (pending(u, 0) ? 0 : 1)];
-                if (pendingCount[c] == 0)
-                    continue;
-                candidate[u] = 1;
-                above[u] = candidate[curParent[u]] ? above[curParent[u]] + 1 : 0;
-            }
-            for (int u : active) {
-                if (!candidate[u])
-                    continue;
-                const int c = curChild[2 * u + (pending(u, 0) ? 0 : 1)];
-                below[u] = candidate[c] ? below[c] + 1 : 0;
-            }
-            for (int x = (int) active.size() - 1; x >= 0; x--) {
-                const int u = active[x];
-                if (candidate[u] && above[u] + below[u] + 1 >= minChain && !selected[curParent[u]])
-                    selected[u] = 1;
-            }
-            for (int x = (int) active.size() - 1; x >= 0; x--) {
-                const int m = active[x];
-                if (!selected[m])
-                    continue;
-                const int* op = ops + m * numOps;
-                const int kp = pending(m, 0) ? 0 : 1; // the pending slot
-                const int ka = 1 - kp;                // the complete (or clean) slot
-                const int c = curChild[2 * m + kp];
-                const int p = curParent[m];
-                const int q = curSlot[m];
-
-                int slot;
-                if (!freeSlots.empty()) {
-                    slot = freeSlots.back();
-                    freeSlots.pop_back();
+        fLinks.resize(2 * (size_t) count);
+        for (int u = 0; u < count; u++) {
+            const int* op = ops + (size_t) u * numOps;
+            const int parent = op[0];
+            if (parent < 0 || op[3] < 0 || op[5] < 0 || parent == op[3] || parent == op[5])
+                return false;
+            for (int k = 0; k < 2; k++) {
+                BufferMark& m = mark(op[3 + 2 * k]);
+                if (m.written != fEpoch) {
+                    m.clean = fEpoch;
+                    fLinks[2 * u + k] = -1;
                 } else {
-                    slot = nextSlot++;
+                    if (m.read == fEpoch)
+                        return false;
+                    m.read = fEpoch;
+                    fLinks[2 * u + k] = m.op;
                 }
-
-                Step cs;
-                cs.kind = STEP_COMPRESS;
-                cs.op = m;
-                cs.dest = slot;
-                cs.scaleMode = op[1] >= 0 ? SCALE_WRITE : (op[2] >= 0 ? SCALE_READ : SCALE_NONE);
-                cs.scaleIndex = op[1] >= 0 ? op[1] : op[2];
-                cs.child[0] = inputOf(m, ka);
-                cs.child[1] = inputOf(m, kp);
-                cs.top = edge[m];
-                s.steps.push_back(cs);
-
-                Step es;
-                es.kind = STEP_NODE;
-                es.op = m;
-                es.dest = op[0];
-                es.scaleMode = cs.scaleMode == SCALE_NONE ? SCALE_NONE : SCALE_READ;
-                es.scaleIndex = cs.scaleIndex;
-                es.child[ka] = cs.child[0];
-                es.child[kp] = cs.child[1]; // c with its edge before this removal
-                es.top = Edge{EDGE_MATRIX, -1};
-                expand.push_back(es);
-
-                if (edge[m].kind == EDGE_COMPOSITE)
-                    releaseAfterPhase.push_back(edge[m].index); // read only by this compress of m
-                edge[c] = Edge{EDGE_COMPOSITE, slot};
-                curParent[c] = p;
-                curSlot[c] = q;
-                curChild[2 * p + q] = c;
-                removed[m] = 1;
-                remaining--;
-                s.compressCount++;
             }
-            for (int slot : releaseAfterPhase)
-                freeSlots.push_back(slot); // reused from the next phase on
-            releaseAfterPhase.clear();
-            if (!expand.empty())
-                expandByRound.push_back(expand);
+            BufferMark& m = mark(parent);
+            if (m.clean == fEpoch || m.written == fEpoch)
+                return false;
+            m.written = fEpoch;
+            m.op = u;
+            const int scale = op[1] >= 0 ? op[1] : op[2];
+            if (scale >= 0) {
+                if (scale >= (int) fScales.size())
+                    fScales.resize(std::max((size_t) scale + 1, 2 * fScales.size()));
+                ScaleMark& sm = fScales[scale];
+                if (op[1] >= 0) {
+                    if (sm.written == fEpoch || sm.read == fEpoch)
+                        return false;
+                    sm.written = fEpoch;
+                } else {
+                    if (sm.written == fEpoch)
+                        return false;
+                    sm.read = fEpoch;
+                }
+            }
         }
-        s.rounds++;
+        return true;
     }
-    closePhase(begin);
 
-    for (int r = (int) expandByRound.size() - 1; r >= 0; r--) {
-        const int begin = (int) s.steps.size();
-        s.steps.insert(s.steps.end(), expandByRound[r].begin(), expandByRound[r].end());
-        closePhase(begin);
+    PlanInput inputOf(int u, int k) const {
+        const int v = wChild[2 * u + k];
+        if (v < 0)
+            return PlanInput{u, k, PlanEdge{EDGE_MATRIX, u, k}};
+        return PlanInput{v, -1, wEdge[v]};
     }
-    s.compositeSlots = nextSlot;
-    return true;
+
+    bool pending(int u, int k) const {
+        const int v = wChild[2 * u + k];
+        return v >= 0 && !wDone[v];
+    }
+
+    void closePhase(int begin) {
+        if ((int) fPlan.size() > begin) {
+            if (fPhaseStart.empty())
+                fPhaseStart.push_back(begin);
+            fPhaseStart.push_back((int) fPlan.size());
+        }
+    }
+
+    // the schedule of a forest of count operations with links fShape, as steps over positions in the list
+    bool plan(int count, int minChain) {
+        fPlan.clear();
+        fPhaseStart.clear();
+        fSlots = fCompress = fRounds = 0;
+        wChild = fShape;
+        wParent.assign(count, -1);
+        wSlot.assign(count, -1);
+        wEdge.assign(count, PlanEdge{EDGE_MATRIX, -1, -1});
+        wDone.assign(count, 0);
+        wRemoved.assign(count, 0);
+        wSelected.assign(count, 0);
+        wCandidate.assign(count, 0);
+        wPending.resize(count);   // dirty children not yet complete
+        wAbove.resize(count);
+        wBelow.resize(count);
+        wFree.clear();
+        wRelease.clear();
+        wReady.clear();
+        wActive.clear();
+        wExpand.clear();
+        wExpandStart.assign(1, 0);
+        int remaining = count;
+
+        for (int u = 0; u < count; u++) {
+            for (int k = 0; k < 2; k++) {
+                const int v = wChild[2 * u + k];
+                if (v >= 0) {
+                    wParent[v] = u;
+                    wSlot[v] = k;
+                    wEdge[v] = PlanEdge{EDGE_MATRIX, u, k};
+                }
+            }
+            wPending[u] = (wChild[2 * u] >= 0) + (wChild[2 * u + 1] >= 0);
+            if (wPending[u] == 0)
+                wReady.push_back(u);
+            wActive.push_back(u);
+        }
+
+        // Phase k holds the compress steps of round k - 1 and the rake steps of round k: a compress reads complete
+        // partials and edges, and writes the edge of a pending node, which no rake of the next round reads.
+        int begin = 0;
+        while (remaining > 0) {
+            if (wReady.empty())
+                return false; // not reached for a valid forest
+
+            // rake: complete every node whose dirty children are complete
+            std::sort(wReady.begin(), wReady.end());
+            wNextReady.clear();
+            for (int u : wReady) {
+                PlanStep st;
+                st.kind = STEP_NODE;
+                st.op = u;
+                st.slot = -1;
+                st.expand = false;
+                st.child[0] = inputOf(u, 0);
+                st.child[1] = inputOf(u, 1);
+                st.top = PlanEdge{EDGE_MATRIX, -1, -1};
+                fPlan.push_back(st);
+            }
+            for (int u : wReady) {
+                wDone[u] = 1;
+                const int p = wParent[u];
+                if (p >= 0 && --wPending[p] == 0)
+                    wNextReady.push_back(p);
+            }
+            remaining -= (int) wReady.size();
+            wReady.swap(wNextReady);
+            closePhase(begin);
+            begin = (int) fPlan.size();
+
+            if (minChain > 0 && remaining > 0)
+                compress(minChain, remaining);
+            fRounds++;
+        }
+        closePhase(begin);
+
+        for (int r = (int) wExpandStart.size() - 2; r >= 0; r--) {
+            const int first = (int) fPlan.size();
+            fPlan.insert(fPlan.end(), wExpand.begin() + wExpandStart[r], wExpand.begin() + wExpandStart[r + 1]);
+            closePhase(first);
+        }
+        return true;
+    }
+
+    // compress: remove alternate nodes of each chain of at least minChain nodes that have one complete and one pending
+    // child, skipping a node whose pending child completes in the next rake anyway. Operations are in post-order, so a
+    // node's current parent has a larger index: going from the last to the first visits each parent before its child,
+    // and from the first to the last each child before its parent.
+    void compress(int minChain, int& remaining) {
+        size_t kept = 0;
+        for (int u : wActive)
+            if (!wDone[u] && !wRemoved[u])
+                wActive[kept++] = u;
+        wActive.resize(kept);
+        for (int x = (int) wActive.size() - 1; x >= 0; x--) {
+            const int u = wActive[x];
+            wCandidate[u] = 0;
+            wSelected[u] = 0;
+            if (wPending[u] != 1 || wParent[u] < 0)
+                continue;
+            const int c = wChild[2 * u + (pending(u, 0) ? 0 : 1)];
+            if (wPending[c] == 0)
+                continue;
+            wCandidate[u] = 1;
+            wAbove[u] = wCandidate[wParent[u]] ? wAbove[wParent[u]] + 1 : 0;
+        }
+        for (int u : wActive) {
+            if (!wCandidate[u])
+                continue;
+            const int c = wChild[2 * u + (pending(u, 0) ? 0 : 1)];
+            wBelow[u] = wCandidate[c] ? wBelow[c] + 1 : 0;
+        }
+        for (int x = (int) wActive.size() - 1; x >= 0; x--) {
+            const int u = wActive[x];
+            if (wCandidate[u] && wAbove[u] + wBelow[u] + 1 >= minChain && !wSelected[wParent[u]])
+                wSelected[u] = 1;
+        }
+        for (int x = (int) wActive.size() - 1; x >= 0; x--) {
+            const int m = wActive[x];
+            if (!wSelected[m])
+                continue;
+            const int kp = pending(m, 0) ? 0 : 1; // the pending slot
+            const int ka = 1 - kp;                // the complete (or clean) slot
+            const int c = wChild[2 * m + kp];
+            const int p = wParent[m];
+            const int q = wSlot[m];
+
+            int slot;
+            if (!wFree.empty()) {
+                slot = wFree.back();
+                wFree.pop_back();
+            } else {
+                slot = fSlots++;
+            }
+
+            PlanStep cs;
+            cs.kind = STEP_COMPRESS;
+            cs.op = m;
+            cs.slot = slot;
+            cs.expand = false;
+            cs.child[0] = inputOf(m, ka);
+            cs.child[1] = inputOf(m, kp);
+            cs.top = wEdge[m];
+            fPlan.push_back(cs);
+
+            PlanStep es;
+            es.kind = STEP_NODE;
+            es.op = m;
+            es.slot = -1;
+            es.expand = true;
+            es.child[ka] = cs.child[0];
+            es.child[kp] = cs.child[1]; // c with its edge before this removal
+            es.top = PlanEdge{EDGE_MATRIX, -1, -1};
+            wExpand.push_back(es);
+
+            if (wEdge[m].kind == EDGE_COMPOSITE)
+                wRelease.push_back(wEdge[m].op); // read only by this compress of m
+            wEdge[c] = PlanEdge{EDGE_COMPOSITE, slot, -1};
+            wParent[c] = p;
+            wSlot[c] = q;
+            wChild[2 * p + q] = c;
+            wRemoved[m] = 1;
+            remaining--;
+            fCompress++;
+        }
+        for (int slot : wRelease)
+            wFree.push_back(slot); // reused from the next phase on
+        wRelease.clear();
+        if ((int) wExpand.size() > wExpandStart.back())
+            wExpandStart.push_back((int) wExpand.size());
+    }
+
+    // the plan's steps with the buffers, matrices and scale factors of this list
+    void bind(const int* ops, int numOps, Schedule& s) const {
+        auto edgeOf = [&](const PlanEdge& e) -> Edge {
+            if (e.kind == EDGE_COMPOSITE)
+                return Edge{EDGE_COMPOSITE, e.op};
+            return Edge{EDGE_MATRIX, e.op < 0 ? -1 : ops[(size_t) e.op * numOps + 4 + 2 * e.slot]};
+        };
+        auto inputOfStep = [&](const PlanInput& x) -> Input {
+            const int* op = ops + (size_t) x.op * numOps;
+            return Input{x.slot < 0 ? op[0] : op[3 + 2 * x.slot], edgeOf(x.edge)};
+        };
+        s.phaseStart = fPhaseStart;
+        s.compositeSlots = fSlots;
+        s.compressCount = fCompress;
+        s.rounds = fRounds;
+        s.steps.resize(fPlan.size());
+        for (size_t i = 0; i < fPlan.size(); i++) {
+            const PlanStep& p = fPlan[i];
+            const int* op = ops + (size_t) p.op * numOps;
+            Step& st = s.steps[i];
+            st.kind = p.kind;
+            st.op = p.op;
+            st.dest = p.kind == STEP_COMPRESS ? p.slot : op[0];
+            st.scaleMode = op[1] >= 0 ? (p.expand ? SCALE_READ : SCALE_WRITE) : (op[2] >= 0 ? SCALE_READ : SCALE_NONE);
+            st.scaleIndex = op[1] >= 0 ? op[1] : op[2];
+            st.child[0] = inputOfStep(p.child[0]);
+            st.child[1] = inputOfStep(p.child[1]);
+            st.top = edgeOf(p.top);
+        }
+    }
+};
+
+// one list, scheduled once
+inline bool buildSchedule(const int* ops, int count, int numOps, int minChain, Schedule& s) {
+    Scheduler scheduler;
+    return scheduler.update(ops, count, numOps, minChain, s);
 }
 
 } // namespace contraction

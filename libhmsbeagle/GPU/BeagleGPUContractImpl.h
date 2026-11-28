@@ -38,8 +38,8 @@ namespace gpu {
     namespace opencl {
 #endif
 
-/* updatePartials builds the contraction schedule of its operation list (ContractionSchedule.h; cached while the list
- * repeats), encodes each step as a 16-int record of element offsets (kernels/kernelsContraction.cu) and makes one
+/* updatePartials builds the contraction schedule of its operation list (ContractionSchedule.h, which keeps it while the
+ * shape of the list's forest repeats), encodes each step as a 16-int record of element offsets (kernels/kernelsContraction.cu) and makes one
  * launch of kernelContractPhase per phase. Composite edges live in a pool grown on demand. 4 states, no scaling or
  * manual scaling with raw scalers; any list the schedule does not take runs through the standard implementation.
  * BEAGLE_CONTRACT_MIN_CHAIN (read at creation, default 8; 0 = levels by height only). BEAGLE_CONTRACT_FUSED=1 runs the
@@ -52,14 +52,12 @@ private:
     GPUFunction fContract;
     int         kMinChain;
 
-    std::vector<int>                  hKey;           // the operation list hSchedule was built for
+    beagle::contraction::Scheduler    hScheduler;     // keeps the schedule while the dirty forest keeps its shape
     beagle::contraction::Schedule     hSchedule;
-    bool                              kScheduleValid;
 
-    GPUPtr      dRecords;
-    size_t      kRecordCapacity;   // steps dRecords holds
-    std::vector<int> hRecords;     // this call's records
-    std::vector<int> hUploaded;    // the records dRecords holds (an identical table is not uploaded again)
+    GPUPtr      dRecords;          // the steps, after the phase table (BEAGLE_CONTRACT_FUSED=1)
+    size_t      kTableCapacity;    // ints dRecords holds
+    std::vector<int> hTable;       // this call's phase table, padded to a whole record, then its records
 
     GPUPtr      dComposites;
     int         kCompositeSlotCapacity;
@@ -70,9 +68,6 @@ private:
     int         kPatternsPerGroup;
     int         kGroupSize;       // BEAGLE_CONTRACT_FUSED_BLOCK: work-items per group (default 128, 32..512)
     GPUFunction fContractFused;
-    GPUPtr      dPhases;
-    size_t      kPhaseCapacity;
-    std::vector<int> hPhasesUploaded;
 
 public:
     BeagleGPUContractImpl();
