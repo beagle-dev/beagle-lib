@@ -1017,29 +1017,41 @@ BEAGLE_DLLEXPORT int beagleSetTransitionMatrices(int instance,
  * transition matrix along *that child's own branch*.
  *
  * For beagleUpdatePrePartials_v5() (pre-order), the same six fields are
- * reused with different roles: "child1" names this node's *parent* buffer
- * and the transition matrix to reach it, "child2" names this node's
- * *sibling* buffer and the transition matrix along the *sibling's own
- * branch*. Concretely: child1Partials = index of the parent's own pre-order
- * ("TOP") buffer; child1TransitionMatrix = the transition matrix along the
- * *parent's own branch* (NOT this node's branch) — pass BEAGLE_OP_NONE here
- * ONLY if child1Partials is the literal tree-root prior buffer (no branch
- * above it to propagate through). For every other (deeper) parent, passing
- * BEAGLE_OP_NONE is a silent correctness bug: the library skips propagating
- * the parent's TOP partial through the parent's own branch before combining
- * it with the sibling, producing a plausible-looking but wrong partial (no
- * crash, no NaN) that corrupts any downstream gradient computed from it.
- * child2Partials/child2TransitionMatrix are always the sibling's own buffer
- * and its own branch's transition matrix, with no such special case.
+ * reused with different roles: child1Partials is this node's *parent*
+ * pre-order buffer (or the root prior buffer when the parent is the root),
+ * and child2Partials / child2TransitionMatrix are this node's *sibling*
+ * post-order buffer and the transition matrix along the *sibling's own
+ * branch* (child2Partials = BEAGLE_OP_NONE when there is no sibling).
+ * child1TransitionMatrix depends on partialsType:
  *
- * Example: for a rooted tree ((A,B):C, D) with root R, pre-order buffers
- * built via BEAGLE_PARTIALS_TOP need, among others:
+ * - BEAGLE_PARTIALS_BOTTOM (also beagleUpdatePrePartials() and
+ *   beagleUpdatePrePartialsByPartition(), which take no partialsType): the
+ *   pre-order partial sits at the bottom of this node's branch, so
+ *   child1TransitionMatrix is the transition matrix along *this node's own
+ *   branch*. It is never BEAGLE_OP_NONE, also when the parent is the root.
+ * - BEAGLE_PARTIALS_TOP: the pre-order partial sits at the top of this
+ *   node's branch, so child1TransitionMatrix is the transition matrix along
+ *   the *parent's own branch*. Pass BEAGLE_OP_NONE ONLY when child1Partials
+ *   is the root prior buffer (the parent is the root and has no branch).
+ *   For any deeper parent, BEAGLE_OP_NONE is a silent correctness bug: the
+ *   parent's partial is not propagated through the parent's branch, giving a
+ *   plausible-looking but wrong partial (no crash, no NaN) that corrupts any
+ *   gradient computed from it.
+ *
+ * Example: for a rooted tree ((A,B):C, D) with root R, the pre-order
+ * operations include, with BEAGLE_PARTIALS_BOTTOM:
+ *   { C, ..., R, matrix(C), D, matrix(D) }   // this node's own branch, also below the root
+ *   { A, ..., C, matrix(A), B, matrix(B) }
+ *   { B, ..., C, matrix(B), A, matrix(A) }
+ * and with BEAGLE_PARTIALS_TOP:
  *   { C, ..., R, BEAGLE_OP_NONE, D, matrix(D) }   // C's parent R IS the root
  *   { A, ..., C, matrix(C),      B, matrix(B) }   // A's parent C is NOT the root
- *   { B, ..., C, matrix(C),      A, matrix(A) }   // B's parent C is NOT the root
+ *   { B, ..., C, matrix(C),      A, matrix(A) }
  * (destinationPartials/destinationScaleWrite/destinationScaleRead omitted
- * above for brevity.) See beagleUpdatePrePartials_v5() and, for a worked
- * multi-level example, `examples/hmctest/adjointtest4.cpp`.
+ * above for brevity; "R" is the root prior buffer and C, A, B in the first
+ * two slots are pre-order buffers, D, B, A in the fifth slot post-order
+ * buffers.) See beagleUpdatePrePartials_v5() and, for a worked multi-level
+ * example, `examples/hmctest/adjointtest4.cpp`.
  *
  * Degree-2 (single-child) nodes, e.g. at epoch transition times along a
  * branch: set child2Partials to BEAGLE_OP_NONE (child2TransitionMatrix is
@@ -1060,7 +1072,7 @@ typedef struct {
     int destinationScaleWrite;  /**< index of scaling buffer to write to (if set to BEAGLE_OP_NONE then calculation of new scalers is disabled)  */
     int destinationScaleRead;   /**< index of scaling buffer to read from (if set to BEAGLE_OP_NONE then use of existing scale factors is disabled)  */
     int child1Partials;         /**< index of first child partials buffer (post-order) or parent partials buffer (pre-order) */
-    int child1TransitionMatrix; /**< index of transition matrix of first partials child buffer (post-order) or of the PARENT's own branch (pre-order; BEAGLE_OP_NONE only if child1Partials is the literal root prior — see struct-level doc) */
+    int child1TransitionMatrix; /**< index of transition matrix of first partials child buffer (post-order); pre-order: this node's own branch with BEAGLE_PARTIALS_BOTTOM (never BEAGLE_OP_NONE), the PARENT's own branch with BEAGLE_PARTIALS_TOP (BEAGLE_OP_NONE only if child1Partials is the root prior) — see struct-level doc */
     int child2Partials;         /**< index of second child partials buffer (post-order) or sibling partials buffer (pre-order) */
     int child2TransitionMatrix; /**< index of transition matrix of second partials child buffer (post-order) or of the sibling's own branch (pre-order) */
 } BeagleOperation;
@@ -1099,15 +1111,15 @@ BEAGLE_DLLEXPORT int beagleUpdatePartials(const int instance,
  * ///TODO: consider > 3 degree nodes?
  *
  * IMPORTANT — see the BeagleOperation doc for the full field-reuse contract.
- * Each operation's child1TransitionMatrix (reused here as "the transition
- * matrix to the parent") must be BEAGLE_OP_NONE ONLY when child1Partials is
- * the literal tree-root prior buffer. For any deeper parent (itself a
- * previously-computed pre-order buffer from an earlier operation, in this
- * call or an earlier one), child1TransitionMatrix must be that parent
- * node's own transition-matrix index. Passing BEAGLE_OP_NONE for a
- * non-root parent silently skips propagating the parent's partial through
- * its own branch and produces an incorrect (but not obviously invalid)
- * result with no error return — this is not caught by the implementation.
+ * Each operation's child1TransitionMatrix depends on partialsType. With
+ * BEAGLE_PARTIALS_BOTTOM (and with beagleUpdatePrePartials(), which takes no
+ * partialsType) it is this node's own transition-matrix index, never
+ * BEAGLE_OP_NONE. With BEAGLE_PARTIALS_TOP it is the parent node's own
+ * transition-matrix index, and BEAGLE_OP_NONE ONLY when child1Partials is
+ * the root prior buffer. Passing BEAGLE_OP_NONE for a non-root parent under
+ * TOP silently skips propagating the parent's partial through its own branch
+ * and produces an incorrect (but not obviously invalid) result with no error
+ * return — this is not caught by the implementation.
  *
  * @param instance                  Instance number (input)
  * @param operations                BeagleOperation list specifying operations (input)
