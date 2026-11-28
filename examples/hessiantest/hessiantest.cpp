@@ -8,7 +8,9 @@
 //   R5  the Hessian algorithm (note section 5.3, Algorithms 3-4) run on the host from BEAGLE's STORED post- and
 //       pre-order partials, transition and differential matrices, fetched through the public API only. The rescaling
 //       factor of every node is recovered as rho_k = <p_k, q_k> / <z_c1 o z_c2, q_k>, so no scale buffer is read.
-// Once beagleCalculateEdgeHessian exists, the library result is compared against R5 and R1 here as well.
+// Every run also calls the library's beagleCalculateEdgeHessian and compares it against R5 and R1. The API contract
+// (each error code, outputs untouched after an error, spectral refusal, underflow on a deep ladder without pre-order
+// rescaling) is checked at the end.
 //
 // Covered: the six dense CPU classes (implName asserted), scaling none / MANUAL RAW and LOG (with and without pre-order
 // rescaling) / ALWAYS / AUTO / DYNAMIC, dirty-path second evaluations, shuffled buffer and matrix indices, compact tips
@@ -1010,6 +1012,25 @@ Metrics runOne(const Context& cx, const RunSpec& rs, uint64_t seed) {
     { Vec hd(B), r3(B); for (int b = 0; b < B; ++b) { hd[b] = r5.H[(size_t) b*B+b]; r3[b] = e.g2[b] - e.gsq[b]; } put("diag-R3", relDiff(hd, r3), tol.r3); }
     if (Hscaled) put("scaled-ref", relDiff(mt.Hnode, *Hscaled), tol.scaled);
 
+    // the library: beagleCalculateEdgeHessian on the same inputs (ops in the same scrambled order) against R5 and R1
+    {
+        const int w0 = 0;
+        Vec libH((size_t) B * B, NAN), libG(B, NAN);
+        const int rc = beagleCalculateEdgeHessian(x.inst, posts.data(), pres.data(), qs.data(), &w0, B,
+                                                  ops.data(), (int) ops.size(), libG.data(), libH.data());
+        if (rc != BEAGLE_SUCCESS) {
+            mt.why += "beagleCalculateEdgeHessian rc " + std::to_string(rc);
+        } else {
+            const Vec libNode = toNodeOrderH(pr, x.branches, libH), libGNode = toNodeOrderV(pr, x.branches, libG);
+            double lsym = 0.0;
+            for (int i = 0; i < B; ++i) for (int j = 0; j < B; ++j) if (!(libH[(size_t) i*B+j] == libH[(size_t) j*B+i])) lsym = INFINITY;
+            mt.err["lib-sym"] = lsym;
+            put("lib-R5", relDiff(libNode, mt.Hnode), tol.scaled);
+            put("libgrad-BEAGLE", R1 ? relDiffScaled(libGNode, bgNode, R1->gAbs) : relDiff(libG, e.g), tol.gradBeagle);
+            if (R1) put("lib-R1", relDiffScaled(libNode, R1->H, R1->HAbs), tol.h1);
+        }
+    }
+
     // R2 and R4 (central differences; these re-evaluate and overwrite the instance state)
     if (tol.r2 >= 0) {
         std::vector<int> cols = cx.r2cols;
@@ -1075,6 +1096,148 @@ void pickSecond(Context& cx, uint64_t seed) {
     cx.t1 = cx.t0;
     cx.changed.assign(nodes.begin(), nodes.begin() + std::min<size_t>(3, nodes.size()));
     for (int n : cx.changed) cx.t1[n] *= rng.uniform(0.6, 1.6);
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------------------------------------------------
+// API contract of beagleCalculateEdgeHessian: every error code, with the outputs untouched after each error
+// ---------------------------------------------------------------------------------------------------------------------
+namespace {
+
+void contractCheck(const char* what, int rc, int expected, const Vec& H, const Vec& G, double sentinel) {
+    ++gRuns;
+    bool untouched = true;
+    if (expected != BEAGLE_SUCCESS && expected != BEAGLE_ERROR_FLOATING_POINT) {
+        for (double v : H) untouched = untouched && v == sentinel;
+        for (double v : G) untouched = untouched && v == sentinel;
+    }
+    const bool ok = (rc == expected) && untouched;
+    if (!ok) ++gFailures;
+    if (!ok || gVerbose)
+        printf("contract %-58s rc %3d (expected %3d)%s%s\n", what, rc, expected, untouched ? "" : "  outputs written",
+               ok ? "" : "  FAIL");
+}
+
+void contractTests(const std::vector<ImplSpec>& impls) {
+    const double sentinel = 12345.0;
+    for (const ImplSpec& is : {impls[0], impls.back()}) { // CPU-Double and a single-precision class
+        const ProblemSpec ps{is.S, 8, 9, 2, true, false, false, 1.0, 8800u + is.S, 0, false};
+        const Problem pr = makeProblem(ps);
+        Run x; RunSpec rs; rs.mode = M_RAW; rs.preScale = true;
+        if (setup(x, pr, is, rs, ps.seed).empty()) { ++gRuns; ++gFailures; printf("contract: no instance\n"); continue; }
+        fullEvaluate(x, pr.tree.length);
+        const Tree& t = pr.tree;
+        const int B = (int) x.branches.size(), w0 = 0;
+        std::vector<int> posts, pres, qs(B, x.kQ);
+        for (int n : x.branches) { posts.push_back(x.buf[n]); pres.push_back(x.preBuf[n]); }
+        const std::vector<BeagleOperation> ops0 = x.lastPre;
+        auto call = [&](const char* what, int expected, std::vector<int> p, std::vector<int> q, std::vector<int> d,
+                        std::vector<BeagleOperation> ops, int count, int opCount, int weights = 0,
+                        bool nullOut = false, bool nullIn = false) {
+            Vec H((size_t) B * B, sentinel), G(B, sentinel);
+            const int wi = weights;
+            const int rc = beagleCalculateEdgeHessian(x.inst, nullIn ? NULL : p.data(), q.data(), d.data(), &wi, count,
+                                                      ops.data(), opCount, G.data(), nullOut ? NULL : H.data());
+            char label[96]; snprintf(label, sizeof label, "%s: %s", x.impl.c_str(), what);
+            contractCheck(label, rc, expected, H, G, sentinel);
+        };
+        auto opOfNode = [&](int n) { for (size_t o = 0; o < ops0.size(); ++o) if (ops0[o].destinationPartials == x.preBuf[n]) return (int) o; return -1; };
+
+        call("valid", BEAGLE_SUCCESS, posts, pres, qs, ops0, B, B);
+        {   Vec H((size_t) B * B, sentinel); // gradient output may be NULL
+            const int rc = beagleCalculateEdgeHessian(x.inst, posts.data(), pres.data(), qs.data(), &w0, B, ops0.data(), B, NULL, H.data());
+            contractCheck((x.impl + ": NULL gradient output").c_str(), rc, BEAGLE_SUCCESS, H, {}, sentinel); }
+        call("NULL Hessian output", BEAGLE_ERROR_GENERAL, posts, pres, qs, ops0, B, B, 0, true);
+        call("NULL input array", BEAGLE_ERROR_GENERAL, posts, pres, qs, ops0, B, B, 0, false, true);
+        call("count = 0", BEAGLE_ERROR_OUT_OF_RANGE, posts, pres, qs, ops0, 0, 0);
+        call("operationCount != count", BEAGLE_ERROR_OUT_OF_RANGE, posts, pres, qs, ops0, B, B - 1);
+        { auto p = posts; p[0] = 1 << 20; call("post index out of range", BEAGLE_ERROR_OUT_OF_RANGE, p, pres, qs, ops0, B, B); }
+        { auto d = qs; d[1] = -1; call("derivative matrix index out of range", BEAGLE_ERROR_OUT_OF_RANGE, posts, pres, d, ops0, B, B); }
+        call("category weights index out of range", BEAGLE_ERROR_OUT_OF_RANGE, posts, pres, qs, ops0, B, B, 7);
+        { auto q = pres; q[1] = q[0]; call("duplicate pre buffer", BEAGLE_ERROR_OUT_OF_RANGE, posts, q, qs, ops0, B, B); }
+        { auto p = posts; p[1] = p[0]; call("duplicate post buffer", BEAGLE_ERROR_OUT_OF_RANGE, p, pres, qs, ops0, B, B); }
+        { auto o = ops0; o[0].destinationPartials = x.buf[t.root];
+          call("op destination in no pre array", BEAGLE_ERROR_OUT_OF_RANGE, posts, pres, qs, o, B, B); }
+        { auto o = ops0; o[opOfNode(t.children[t.root][0])].child1Partials = x.buf[t.root]; // a second root prior
+          call("two root buffers", BEAGLE_ERROR_OUT_OF_RANGE, posts, pres, qs, o, B, B); }
+        {   // the root's child names a descendant's pre buffer as its parent: a cycle, and no root
+            int rc0 = t.children[t.root][0]; int deep = rc0; while (!t.children[deep].empty()) deep = t.children[deep][0];
+            auto o = ops0; for (int c : t.children[t.root]) o[opOfNode(c)].child1Partials = x.preBuf[deep];
+            call("cycle (root prior is a pre buffer)", BEAGLE_ERROR_OUT_OF_RANGE, posts, pres, qs, o, B, B); }
+        {   // a node with three children: move a grandchild under an internal node that already has two
+            int k = -1; for (int n : t.postInternal) if (n != t.root && t.children[n].size() == 2) { k = n; break; }
+            int other = -1; for (int n : pr.nodeOrder) if (n != k && t.parent[n] != k && t.parent[n] != -1 && n != t.parent[k]) { bool under = false; for (int p = t.parent[n]; p != -1; p = t.parent[p]) under = under || p == k; if (!under && n != k) { other = n; break; } }
+            auto o = ops0; o[opOfNode(other)].child1Partials = x.preBuf[k];
+            call("node with three children", BEAGLE_ERROR_OUT_OF_RANGE, posts, pres, qs, o, B, B); }
+        {   auto o = ops0; const int a = opOfNode(t.children[t.root][0]); o[a].child2Partials = x.buf[t.children[t.root][0]];
+            call("sibling post buffer mismatch", BEAGLE_ERROR_OUT_OF_RANGE, posts, pres, qs, o, B, B); }
+        {   auto o = ops0; const int a = opOfNode(t.children[t.root][0]); o[a].child2TransitionMatrix = x.mat[t.children[t.root][0]];
+            call("sibling P mismatch", BEAGLE_ERROR_OUT_OF_RANGE, posts, pres, qs, o, B, B); }
+        {   // TOP: child1TransitionMatrix is the parent's own branch, NONE below the root
+            auto o = ops0;
+            for (auto& op : o) {
+                int n = -1; for (int v = 0; v < t.M; ++v) if (x.preBuf[v] == op.destinationPartials) n = v;
+                const int par = t.parent[n];
+                op.child1TransitionMatrix = (par == t.root) ? BEAGLE_OP_NONE : x.mat[par];
+            }
+            call("TOP operation list", BEAGLE_ERROR_OUT_OF_RANGE, posts, pres, qs, o, B, B); }
+        {   // stale post-order partials: one branch's matrix changes after the traversals
+            int c = -1; for (int n : t.postInternal) if (n != t.root) { c = t.children[n][0]; break; }
+            const double len = pr.tree.length[c] * 1.7; const int mi = x.mat[c];
+            beagleUpdateTransitionMatrices(x.inst, 0, &mi, NULL, NULL, &len, 1);
+            call("stale post-order partials (P changed)", BEAGLE_ERROR_GENERAL, posts, pres, qs, ops0, B, B);
+            fullEvaluate(x, pr.tree.length);
+        }
+        beagleFinalizeInstance(x.inst);
+    }
+
+    // spectral instances refuse without writing
+    {
+        const ProblemSpec ps{5, 8, 9, 2, false, false, false, 1.0, 8900u, 0, false};
+        const Problem pr = makeProblem(ps);
+        const int N = pr.tree.N, M = pr.tree.M, B = (int) pr.nodeOrder.size();
+        BeagleInstanceDetails d;
+        const int inst = beagleCreateInstance(N, 2 * M, N, 5, pr.C, 1, M + 2, pr.K, 0, NULL, 0, BEAGLE_FLAG_SPECTRAL_REPRESENTATION,
+                                              BEAGLE_FLAG_PROCESSOR_CPU | BEAGLE_FLAG_PRECISION_DOUBLE | BEAGLE_FLAG_SPECTRAL_REPRESENTATION, &d);
+        if (inst >= 0) {
+            std::vector<int> idx(B); std::iota(idx.begin(), idx.end(), 0);
+            std::vector<BeagleOperation> ops(B, BeagleOperation{0, -1, -1, 0, 0, -1, -1});
+            Vec H((size_t) B * B, sentinel), G(B, sentinel); const int w0 = 0;
+            const int rc = beagleCalculateEdgeHessian(inst, idx.data(), idx.data(), idx.data(), &w0, B, ops.data(), B, G.data(), H.data());
+            contractCheck((std::string(d.implName) + ": spectral refuses").c_str(), rc, BEAGLE_ERROR_NO_IMPLEMENTATION, H, G, sentinel);
+            beagleFinalizeInstance(inst);
+        }
+    }
+
+    // a deep ladder: with only post-order rescaling the local likelihoods underflow (FLOATING_POINT, outputs written);
+    // with pre-order rescaling too, the Hessian is finite and its diagonal and gradient match R3 and BEAGLE's gradient
+    {
+        const ImplSpec is = impls[0];
+        const ProblemSpec ps{4, 600, 2, 1, false, true, false, 0.25, 9100u, 0, false};
+        const Problem pr = makeProblem(ps);
+        for (int preScale = 0; preScale < 2; ++preScale) {
+            Run x; RunSpec rs; rs.mode = M_RAW; rs.preScale = preScale == 1;
+            if (setup(x, pr, is, rs, ps.seed).empty()) { ++gRuns; ++gFailures; continue; }
+            const Eval e = fullEvaluate(x, pr.tree.length);
+            const int B = (int) x.branches.size(), w0 = 0;
+            std::vector<int> posts, pres, qs(B, x.kQ);
+            for (int n : x.branches) { posts.push_back(x.buf[n]); pres.push_back(x.preBuf[n]); }
+            Vec H((size_t) B * B, sentinel), G(B, sentinel);
+            const int rc = beagleCalculateEdgeHessian(x.inst, posts.data(), pres.data(), qs.data(), &w0, B,
+                                                      x.lastPre.data(), (int) x.lastPre.size(), G.data(), H.data());
+            if (!preScale) {
+                contractCheck("ladder 600 tips, pre-order unscaled: underflow", rc, BEAGLE_ERROR_FLOATING_POINT, H, G, sentinel);
+            } else {
+                Vec hd(B), r3(B); for (int b = 0; b < B; ++b) { hd[b] = H[(size_t) b * B + b]; r3[b] = e.g2[b] - e.gsq[b]; }
+                const double eDiag = relDiff(hd, r3), eGrad = relDiff(G, e.g);
+                const bool ok = eDiag <= 1e-9 && eGrad <= 1e-11;
+                contractCheck("ladder 600 tips, pre-order rescaled", ok ? rc : -999, BEAGLE_SUCCESS, H, G, sentinel);
+                if (gVerbose || !ok) printf("  ladder diag-R3 %.2g grad %.2g\n", eDiag, eGrad);
+            }
+            beagleFinalizeInstance(x.inst);
+        }
+    }
 }
 
 } // namespace
@@ -1264,6 +1427,8 @@ int main(int argc, char** argv) {
             report("deep", "rnd400 S=20 K=2 x6", rs, is, m, {{"no-rescaling", m.rescaled > 0}});
         }
     }
+
+    contractTests(impls);
 
     printf("\nworst error / tolerance per class (<= 1 passes; 0 for sym means bitwise symmetric):\n%-22s", "class");
     std::set<std::string> metrics; for (const auto& kv : gWorst) metrics.insert(kv.first.substr(kv.first.find('|') + 1));

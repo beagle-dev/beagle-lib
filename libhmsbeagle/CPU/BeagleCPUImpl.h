@@ -64,6 +64,17 @@ struct None {};
 
 struct WithRotation {};
 
+// The tree of one beagleCalculateEdgeHessian call (BeagleCPUImpl.hpp). Slots are the branches in DFS post-order,
+// children taken in the order of their pre-order operations, so the subtree of slot x is the slot range [begin[x], x]
+// and the subtree of a first child precedes that of its sibling.
+struct HessianTopology {
+    int m = 0;                          // branches = slots
+    int rootPre = -1;                   // root prior buffer (the child1Partials that is never a destination)
+    std::vector<int> rootChildren;      // slots of the root's children (one at a degree-2 root)
+    std::vector<int> branch, post, pre, P, Q, begin, child1, child2;  // per slot; child = -1 if none
+    std::vector<char> compact;          // per slot: the post buffer holds compact tip states
+};
+
 BEAGLE_CPU_TEMPLATE
 class BeagleCPUImpl : public BeagleImpl {
 
@@ -601,6 +612,16 @@ public:
                                  double *outDerivatives,
                                  double *outSumDerivatives,
                                  double *outSumSquaredDerivatives);
+
+    int calculateEdgeHessian(const int* postBufferIndices,
+                             const int* preBufferIndices,
+                             const int* derivativeMatrixIndices,
+                             const int* categoryWeightsIndices,
+                             int count,
+                             const BeagleOperation* preOrderOperations,
+                             int operationCount,
+                             double* outSumDerivatives,
+                             double* outHessian);
 
     int calculateCrossProducts(const int *postBufferIndices,
                                const int *preBufferIndices,
@@ -1388,6 +1409,14 @@ protected:
                             int partialAdjointBufferBase,
                             int matrixAdjointBufferBase,
                             REALTYPE* popSizeGradOut);
+
+    // beagleCalculateEdgeHessian (BeagleCPUImpl.hpp): the tree from the pre-order operations, with every index and
+    // buffer checked (BEAGLE_SUCCESS or BEAGLE_ERROR_OUT_OF_RANGE; writes only t), then the Hessian itself
+    int buildHessianTopology(const int* postBufferIndices, const int* preBufferIndices,
+                             const int* derivativeMatrixIndices, int count,
+                             const BeagleOperation* operations, HessianTopology& t) const;
+    int calcEdgeHessian(const HessianTopology& t, const double* categoryWeights,
+                        double* outSumDerivatives, double* outHessian);
 
 private:
 

@@ -72,6 +72,7 @@
 #include <cfloat>
 #include <algorithm>
 #include <climits>
+#include <limits>
 #include <cstdint>
 #include <chrono>
 
@@ -3796,6 +3797,437 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calculateCrossProducts(const int *postBuf
             count,
             outSumDerivatives,
             outSumSquaredDerivatives);
+}
+
+/*
+ * beagleCalculateEdgeHessian on the dense CPU implementations: the Hessian of log L with respect to every branch
+ * length, from the stored post-order partials p_k, BOTTOM pre-order partials q_k, transition matrices P_k and
+ * differential matrices Q_k, in one extra post-order sweep.
+ *
+ * Per pattern and rate category, with z_c = P_c p_c, u_c = Q_c p_c, s_k = Q_k^T q_k and l_k = <p_k, q_k>
+ * (<.,.> sums over states and over categories with the category weights):
+ *   - the derivative vectors zdot_{c,i} = d z_c / d tau_i for i in the subtree of c are seeded at c as P_c u_c and
+ *     lifted through every later branch: pdot_{k,i} = rho_k zdot_{c1,i} o z_c2, then zdot_{k,i} = P_k pdot_{k,i};
+ *   - case 2, i under child c1 and j under child c2 of k:  sum_s omega_s <zdot_{c1,i} o zdot_{c2,j}, q_k> / l'_k;
+ *   - case 1, k a strict ancestor of i:                     sum_s omega_s <pdot_{k,i}, s_k> / l_k;
+ *   - diagonal:  sum_s omega_s <u_i, s_i> / l_i;   gradient g_i = <u_i, q_i> / l_i;
+ *   - H = A + A^T + diag - sum_s omega_s g g^T.
+ * The stored partials may be rescaled (any scaling mode). rho_k = l_k / l'_k, with l'_k = <z_c1 o z_c2, q_k>, is
+ * the inverse of node k's own post-order scale factor, so no scale buffer is read, and every ratio takes its
+ * numerator and denominator from the same node, so post- and pre-order rescaling cancel.
+ *
+ * One pattern at a time, in plain loops, on the calling thread.
+ */
+
+BEAGLE_CPU_TEMPLATE
+int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calculateEdgeHessian(const int* postBufferIndices,
+                                                             const int* preBufferIndices,
+                                                             const int* derivativeMatrixIndices,
+                                                             const int* categoryWeightsIndices,
+                                                             int count,
+                                                             const BeagleOperation* preOrderOperations,
+                                                             int operationCount,
+                                                             double* outSumDerivatives,
+                                                             double* outHessian) {
+    if (denseMatricesOnDemand())
+        return BEAGLE_ERROR_NO_IMPLEMENTATION;
+    if (postBufferIndices == NULL || preBufferIndices == NULL || derivativeMatrixIndices == NULL ||
+        categoryWeightsIndices == NULL || preOrderOperations == NULL || outHessian == NULL)
+        return BEAGLE_ERROR_GENERAL;
+    if (count < 1 || operationCount != count)
+        return BEAGLE_ERROR_OUT_OF_RANGE;
+    const int weightsIndex = categoryWeightsIndices[0];
+    if (weightsIndex < 0 || weightsIndex >= kEigenDecompCount || gCategoryWeights[weightsIndex] == NULL)
+        return BEAGLE_ERROR_OUT_OF_RANGE;
+
+    HessianTopology t;
+    const int rc = buildHessianTopology(postBufferIndices, preBufferIndices, derivativeMatrixIndices, count,
+                                        preOrderOperations, t);
+    if (rc != BEAGLE_SUCCESS)
+        return rc;
+
+    std::vector<double> categoryWeights(kCategoryCount);
+    for (int c = 0; c < kCategoryCount; c++)
+        categoryWeights[c] = (double) gCategoryWeights[weightsIndex][c];
+
+    return calcEdgeHessian(t, categoryWeights.data(), outSumDerivatives, outHessian);
+}
+
+BEAGLE_CPU_TEMPLATE
+int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::buildHessianTopology(const int* postBufferIndices,
+                                                             const int* preBufferIndices,
+                                                             const int* derivativeMatrixIndices,
+                                                             int count,
+                                                             const BeagleOperation* ops,
+                                                             HessianTopology& t) const {
+    const int OOR = BEAGLE_ERROR_OUT_OF_RANGE;
+    auto badBuffer = [this](int b) { return b < 0 || b >= kBufferCount; };
+    auto badMatrix = [this](int x) { return x < 0 || x >= kMatrixCount; };
+
+    // indices
+    for (int b = 0; b < count; b++) {
+        if (badBuffer(postBufferIndices[b]) || badBuffer(preBufferIndices[b]) || badMatrix(derivativeMatrixIndices[b]))
+            return OOR;
+    }
+    for (int o = 0; o < count; o++) {
+        const BeagleOperation& op = ops[o];
+        if (badBuffer(op.destinationPartials) || badBuffer(op.child1Partials) || badMatrix(op.child1TransitionMatrix))
+            return OOR;
+        if (op.child2Partials != BEAGLE_OP_NONE && (badBuffer(op.child2Partials) || badMatrix(op.child2TransitionMatrix)))
+            return OOR;
+    }
+
+    // branch of each pre and post buffer (both unique), operation of each branch
+    std::vector<int> branchOfPre(kBufferCount, -1), branchOfPost(kBufferCount, -1);
+    for (int b = 0; b < count; b++) {
+        if (branchOfPre[preBufferIndices[b]] != -1 || branchOfPost[postBufferIndices[b]] != -1)
+            return OOR;
+        branchOfPre[preBufferIndices[b]] = b;
+        branchOfPost[postBufferIndices[b]] = b;
+    }
+    std::vector<int> opOf(count, -1);
+    for (int o = 0; o < count; o++) {
+        const int b = branchOfPre[ops[o].destinationPartials];
+        if (b == -1 || opOf[b] != -1)
+            return OOR;
+        opOf[b] = o;
+    }
+
+    // children of each branch (and of the root) in operation order
+    std::vector<std::vector<int> > kids(count);
+    std::vector<int> rootKids;
+    int rootPre = -1;
+    for (int o = 0; o < count; o++) {
+        const int b = branchOfPre[ops[o].destinationPartials];
+        const int parentPre = ops[o].child1Partials;
+        if (branchOfPre[parentPre] != -1) {
+            kids[branchOfPre[parentPre]].push_back(b);
+        } else {
+            if (rootPre != -1 && rootPre != parentPre)
+                return OOR; // more than one root
+            rootPre = parentPre;
+            rootKids.push_back(b);
+        }
+    }
+    if (rootPre == -1 || gPartials[rootPre] == NULL)
+        return OOR;
+    // one child: no sibling; two: each names the other's post buffer and the matrix of the other's own branch
+    auto kidsOk = [&](const std::vector<int>& ch) {
+        if (ch.size() == 1)
+            return ops[opOf[ch[0]]].child2Partials == BEAGLE_OP_NONE;
+        if (ch.size() != 2)
+            return false;
+        for (int x = 0; x < 2; x++) {
+            const BeagleOperation& op = ops[opOf[ch[x]]];
+            const int sib = ch[1 - x];
+            if (op.child2Partials != postBufferIndices[sib] ||
+                op.child2TransitionMatrix != ops[opOf[sib]].child1TransitionMatrix)
+                return false;
+        }
+        return true;
+    };
+    if (!kidsOk(rootKids))
+        return OOR;
+    for (int b = 0; b < count; b++) {
+        if (!kids[b].empty() && !kidsOk(kids[b]))
+            return OOR;
+    }
+
+    // slots: iterative DFS post-order from the root's children (stack-safe on deep trees)
+    std::vector<int> slotOf(count, -1), branchOfSlot, begin;
+    branchOfSlot.reserve(count);
+    begin.reserve(count);
+    struct Frame { int b; size_t next; int begin; };
+    std::vector<Frame> stack;
+    for (size_t r = 0; r < rootKids.size(); r++) {
+        stack.push_back({rootKids[r], 0, (int) branchOfSlot.size()});
+        while (!stack.empty()) {
+            Frame& f = stack.back();
+            if (f.next < kids[f.b].size()) {
+                const int c = kids[f.b][f.next++];
+                if (slotOf[c] != -1 || (int) stack.size() > count)
+                    return OOR; // a cycle
+                stack.push_back({c, 0, (int) branchOfSlot.size()});
+            } else {
+                slotOf[f.b] = (int) branchOfSlot.size();
+                begin.push_back(f.begin);
+                branchOfSlot.push_back(f.b);
+                stack.pop_back();
+            }
+        }
+    }
+    if ((int) branchOfSlot.size() != count)
+        return OOR; // branches not reachable from the root
+
+    const int m = count;
+    t.m = m;
+    t.rootPre = rootPre;
+    t.rootChildren.clear();
+    for (size_t r = 0; r < rootKids.size(); r++)
+        t.rootChildren.push_back(slotOf[rootKids[r]]);
+    t.branch = branchOfSlot;
+    t.begin = begin;
+    t.post.resize(m); t.pre.resize(m); t.P.resize(m); t.Q.resize(m);
+    t.child1.assign(m, -1); t.child2.assign(m, -1); t.compact.assign(m, 0);
+    for (int x = 0; x < m; x++) {
+        const int b = branchOfSlot[x];
+        t.post[x] = postBufferIndices[b];
+        t.pre[x] = preBufferIndices[b];
+        t.P[x] = ops[opOf[b]].child1TransitionMatrix;
+        t.Q[x] = derivativeMatrixIndices[b];
+        if (!kids[b].empty()) t.child1[x] = slotOf[kids[b][0]];
+        if (kids[b].size() == 2) t.child2[x] = slotOf[kids[b][1]];
+        t.compact[x] = (gTipStates[t.post[x]] != NULL); // checked first, as upPartials does
+        // internal nodes hold partials; every buffer read must be set
+        if (t.child1[x] != -1 && (t.compact[x] || gPartials[t.post[x]] == NULL))
+            return OOR;
+        if (!t.compact[x] && gPartials[t.post[x]] == NULL)
+            return OOR;
+        if (gPartials[t.pre[x]] == NULL || gTransitionMatrices[t.P[x]] == NULL || gTransitionMatrices[t.Q[x]] == NULL)
+            return OOR;
+    }
+    return BEAGLE_SUCCESS;
+}
+
+BEAGLE_CPU_TEMPLATE
+int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessian(const HessianTopology& t,
+                                                        const double* catW,
+                                                        double* outSumDerivatives,
+                                                        double* outHessian) {
+    const int m = t.m, S = kStateCount, K = kCategoryCount;
+    const int SP = kPartialsPaddedStateCount, ST = kTransPaddedStateCount;
+    const size_t PP = (size_t) kPaddedPatternCount;
+    const double minNormal = (double) std::numeric_limits<REALTYPE>::min();
+    const double residualTolerance = (sizeof(REALTYPE) == sizeof(double)) ? 1e-8 : 1e-4;
+    const size_t L = (size_t) K * S;                  // one pattern's vector: category-major, then state
+
+    // accumulators: A holds case 1 and case 2 above the diagonal ([i][j], i < j) and sum omega g g^T on and below it
+    std::vector<double> A((size_t) m * m, 0.0), D(m, 0.0), grad(m, 0.0);
+    // per pattern: zdot (or pdot) of every slot, s of the internal slots, gradient and diagonal ratios
+    std::vector<double> zdot((size_t) m * L), sk((size_t) m * L), g(m), h(m);
+    std::vector<double> z1(L), z2(L), u(L), pz(L), tmp(S);
+    bool floatingPoint = false;
+
+    auto bad = [minNormal](double x) { return !(x >= minNormal) || !std::isfinite(x); };
+    auto partial = [&](int buffer, int c, int s) { return gPartials[buffer] + ((size_t) c * PP + s) * SP; };
+    auto matrix = [&](int index, int c) { return gTransitionMatrices[index] + (size_t) c * kMatrixSize; };
+
+    for (int s = 0; s < kPatternCount; s++) {
+        const double omega = gPatternWeights[s];
+        if (omega == 0.0)
+            continue; // contributes exactly 0, even where a local likelihood is 0
+
+        // the per-child part of node k's step: z_c, u_c, s_c / l_c / g_c / h_c of a tip, the seed and the lift
+        auto childStep = [&](int c, double* zc) {
+            const bool compact = t.compact[c];
+            const int y = compact ? gTipStates[t.post[c]][s] : 0;
+            const REALTYPE* qc;
+            for (int cat = 0; cat < K; cat++) {
+                const REALTYPE* Pc = matrix(t.P[c], cat);
+                const REALTYPE* Qc = matrix(t.Q[c], cat);
+                double* zv = zc + (size_t) cat * S;
+                double* uv = u.data() + (size_t) cat * S;
+                if (compact) { // column y; a missing state (y >= S) has an all-ones partial
+                    for (int a = 0; a < S; a++) {
+                        zv[a] = (y < S) ? (double) Pc[a * ST + y] : 1.0;
+                        uv[a] = (y < S) ? (double) Qc[a * ST + y] : 0.0;
+                    }
+                } else {
+                    const REALTYPE* pc = partial(t.post[c], cat, s);
+                    for (int a = 0; a < S; a++) {
+                        double zs = 0.0, us = 0.0;
+                        for (int b = 0; b < S; b++) {
+                            zs += (double) Pc[a * ST + b] * (double) pc[b];
+                            us += (double) Qc[a * ST + b] * (double) pc[b];
+                        }
+                        zv[a] = zs; uv[a] = us;
+                    }
+                }
+            }
+            // s_c = Q_c^T q_c (an internal c computed it at its own step), l_c, g_c, h_c
+            double* sc = sk.data() + (size_t) c * L;
+            if (t.child1[c] == -1) {
+                for (int cat = 0; cat < K; cat++) {
+                    const REALTYPE* Qc = matrix(t.Q[c], cat);
+                    qc = partial(t.pre[c], cat, s);
+                    for (int b = 0; b < S; b++) {
+                        double v = 0.0;
+                        for (int a = 0; a < S; a++) v += (double) Qc[a * ST + b] * (double) qc[a];
+                        sc[(size_t) cat * S + b] = v;
+                    }
+                }
+            }
+            double lc = 0.0, num = 0.0, num2 = 0.0;
+            for (int cat = 0; cat < K; cat++) {
+                qc = partial(t.pre[c], cat, s);
+                const double* uv = u.data() + (size_t) cat * S;
+                const double* sv = sc + (size_t) cat * S;
+                double l = 0.0, gv = 0.0, hv = 0.0;
+                if (compact) {
+                    if (y < S) l = (double) qc[y];
+                    else for (int a = 0; a < S; a++) l += (double) qc[a];
+                } else {
+                    const REALTYPE* pc = partial(t.post[c], cat, s);
+                    for (int a = 0; a < S; a++) l += (double) pc[a] * (double) qc[a];
+                }
+                for (int a = 0; a < S; a++) { gv += uv[a] * (double) qc[a]; hv += uv[a] * sv[a]; }
+                lc += catW[cat] * l; num += catW[cat] * gv; num2 += catW[cat] * hv;
+            }
+            if (bad(lc)) floatingPoint = true;
+            g[c] = num / lc;
+            h[c] = num2 / lc;
+            // zdot_{c,c} = P_c u_c; zdot_{c,i} = P_c pdot_{c,i} for the rest of the subtree of c
+            double* zcc = zdot.data() + (size_t) c * L;
+            for (int cat = 0; cat < K; cat++) {
+                const REALTYPE* Pc = matrix(t.P[c], cat);
+                const double* uv = u.data() + (size_t) cat * S;
+                for (int a = 0; a < S; a++) {
+                    double v = 0.0;
+                    for (int b = 0; b < S; b++) v += (double) Pc[a * ST + b] * uv[b];
+                    zcc[(size_t) cat * S + a] = v;
+                }
+            }
+            for (int i = t.begin[c]; i < c; i++) {
+                double* zi = zdot.data() + (size_t) i * L;
+                for (int cat = 0; cat < K; cat++) {
+                    const REALTYPE* Pc = matrix(t.P[c], cat);
+                    double* v = zi + (size_t) cat * S;
+                    for (int a = 0; a < S; a++) {
+                        double acc = 0.0;
+                        for (int b = 0; b < S; b++) acc += (double) Pc[a * ST + b] * v[b];
+                        tmp[a] = acc;
+                    }
+                    for (int a = 0; a < S; a++) v[a] = tmp[a];
+                }
+            }
+        };
+
+        // node k (slot k, or the root when k < 0) with children c1 and c2 (c2 < 0 at a degree-2 node)
+        auto nodeStep = [&](int k, int c1, int c2) -> int {
+            const int qBuffer = (k >= 0) ? t.pre[k] : t.rootPre;
+            childStep(c1, z1.data());
+            if (c2 >= 0) childStep(c2, z2.data());
+            // the unscaled product z_c1 o z_c2 and l'_k = <z_c1 o z_c2, q_k>
+            for (size_t x = 0; x < L; x++) pz[x] = (c2 >= 0) ? z1[x] * z2[x] : z1[x];
+            double lPrime = 0.0;
+            for (int cat = 0; cat < K; cat++) {
+                const REALTYPE* qk = partial(qBuffer, cat, s);
+                double l = 0.0;
+                for (int a = 0; a < S; a++) l += pz[(size_t) cat * S + a] * (double) qk[a];
+                lPrime += catW[cat] * l;
+            }
+            if (bad(lPrime)) floatingPoint = true;
+            // case 2: A[i][j] += omega <zdot_{c1,i} o zdot_{c2,j}, q_k> / l'_k, with i < j (sub(c1) precedes sub(c2))
+            if (c2 >= 0) {
+                std::vector<double>& X = u; // reuse: u is free once both children are done
+                for (int i = t.begin[c1]; i <= c1; i++) {
+                    const double* zi = zdot.data() + (size_t) i * L;
+                    for (int cat = 0; cat < K; cat++) {
+                        const REALTYPE* qk = partial(qBuffer, cat, s);
+                        for (int a = 0; a < S; a++) // weight formed by division (l'_k may be tiny)
+                            X[(size_t) cat * S + a] = omega * catW[cat] * (double) qk[a] / lPrime * zi[(size_t) cat * S + a];
+                    }
+                    for (int j = t.begin[c2]; j <= c2; j++) {
+                        const double* zj = zdot.data() + (size_t) j * L;
+                        double acc = 0.0;
+                        for (size_t x = 0; x < L; x++) acc += X[x] * zj[x];
+                        A[(size_t) i * m + j] += acc;
+                    }
+                }
+            }
+            if (k < 0)
+                return BEAGLE_SUCCESS; // root: case 2 only
+            // l_k, rho_k = l_k / l'_k, and the consistency of the stored p_k with rho_k (z_c1 o z_c2)
+            double lk = 0.0, maxPz = 0.0, residual = 0.0;
+            for (int cat = 0; cat < K; cat++) {
+                const REALTYPE* pk = partial(t.post[k], cat, s);
+                const REALTYPE* qk = partial(qBuffer, cat, s);
+                double l = 0.0;
+                for (int a = 0; a < S; a++) l += (double) pk[a] * (double) qk[a];
+                lk += catW[cat] * l;
+            }
+            if (bad(lk)) floatingPoint = true;
+            const double rho = lk / lPrime;
+            if (!bad(lk) && !bad(lPrime)) {
+                for (int cat = 0; cat < K; cat++) {
+                    const REALTYPE* pk = partial(t.post[k], cat, s);
+                    for (int a = 0; a < S; a++) {
+                        const double pza = pz[(size_t) cat * S + a];
+                        maxPz = std::max(maxPz, std::fabs(pza));
+                        residual = std::max(residual, std::fabs((double) pk[a] * lPrime - pza * lk));
+                    }
+                }
+                if (!(residual <= residualTolerance * maxPz * lk))
+                    return BEAGLE_ERROR_GENERAL; // the post-order partials were not built from these matrices
+            }
+            // pdot_{k,i} = rho_k zdot_{c1,i} o z_c2 (and symmetrically); degree 2: rho_k zdot_{c1,i}
+            for (int ci = 0; ci < 2; ci++) {
+                const int c = (ci == 0) ? c1 : c2;
+                if (c < 0) continue;
+                const double* other = (c2 < 0) ? NULL : (ci == 0 ? z2.data() : z1.data());
+                for (int i = t.begin[c]; i <= c; i++) {
+                    double* zi = zdot.data() + (size_t) i * L;
+                    for (size_t x = 0; x < L; x++) zi[x] = rho * (other ? zi[x] * other[x] : zi[x]);
+                }
+            }
+            // s_k = Q_k^T q_k, then case 1: A[i][k] += omega <pdot_{k,i}, s_k> / l_k for i below k
+            double* skv = sk.data() + (size_t) k * L;
+            for (int cat = 0; cat < K; cat++) {
+                const REALTYPE* Qk = matrix(t.Q[k], cat);
+                const REALTYPE* qk = partial(qBuffer, cat, s);
+                for (int b = 0; b < S; b++) {
+                    double v = 0.0;
+                    for (int a = 0; a < S; a++) v += (double) Qk[a * ST + b] * (double) qk[a];
+                    skv[(size_t) cat * S + b] = v;
+                }
+            }
+            for (int i = t.begin[k]; i < k; i++) {
+                const double* pi = zdot.data() + (size_t) i * L;
+                double sum = 0.0;
+                for (int cat = 0; cat < K; cat++) {
+                    double d = 0.0;
+                    for (int a = 0; a < S; a++) d += pi[(size_t) cat * S + a] * skv[(size_t) cat * S + a];
+                    sum += catW[cat] * d;
+                }
+                A[(size_t) i * m + k] += omega * sum / lk;
+            }
+            return BEAGLE_SUCCESS;
+        };
+
+        for (int k = 0; k < m; k++) {
+            if (t.child1[k] == -1) continue;
+            const int rc = nodeStep(k, t.child1[k], t.child2[k]);
+            if (rc != BEAGLE_SUCCESS) return rc;
+        }
+        const int rc = nodeStep(-1, t.rootChildren[0], t.rootChildren.size() == 2 ? t.rootChildren[1] : -1);
+        if (rc != BEAGLE_SUCCESS) return rc;
+
+        for (int x = 0; x < m; x++) {
+            grad[x] += omega * g[x];
+            D[x] += omega * h[x];
+            for (int y = 0; y <= x; y++) A[(size_t) x * m + y] += omega * g[x] * g[y];
+        }
+    }
+
+    // H[i][j] = A[i][j] - A[j][i] (i < j: the case sums minus the outer product), mirrored; H[i][i] = D[i] - A[i][i]
+    for (int x = 0; x < m; x++) {
+        const size_t bx = (size_t) t.branch[x];
+        outHessian[bx * m + bx] = D[x] - A[(size_t) x * m + x];
+        for (int y = x + 1; y < m; y++) {
+            const size_t by = (size_t) t.branch[y];
+            const double v = A[(size_t) x * m + y] - A[(size_t) y * m + x];
+            outHessian[bx * m + by] = v;
+            outHessian[by * m + bx] = v;
+        }
+        if (outSumDerivatives != NULL)
+            outSumDerivatives[bx] = grad[x];
+    }
+    for (size_t x = 0; x < (size_t) m * m; x++)
+        if (!std::isfinite(outHessian[x])) floatingPoint = true;
+    if (outSumDerivatives != NULL)
+        for (int x = 0; x < m; x++)
+            if (!std::isfinite(outSumDerivatives[x])) floatingPoint = true;
+    return floatingPoint ? BEAGLE_ERROR_FLOATING_POINT : BEAGLE_SUCCESS;
 }
 
 BEAGLE_CPU_TEMPLATE

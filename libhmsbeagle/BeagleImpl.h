@@ -412,6 +412,20 @@ public:
                                                double* popSizeGradOut,
                                                double* out) = 0;
 
+    // Hessian of log L with respect to every branch (beagleCalculateEdgeHessian). Implementations that do not
+    // override it refuse without writing anything.
+    virtual int calculateEdgeHessian(const int* postBufferIndices,
+                                     const int* preBufferIndices,
+                                     const int* derivativeMatrixIndices,
+                                     const int* categoryWeightsIndices,
+                                     int count,
+                                     const BeagleOperation* preOrderOperations,
+                                     int operationCount,
+                                     double* outSumDerivatives,
+                                     double* outHessian) {
+        return BEAGLE_ERROR_NO_IMPLEMENTATION;
+    }
+
 //protected:
     int resourceNumber;
 };

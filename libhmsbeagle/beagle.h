@@ -1554,6 +1554,55 @@ BEAGLE_DLLEXPORT int beagleCalculateAdjointDerivative(
         double *outSumSquaredDerivatives);
 
 /**
+ * @brief Calculate the Hessian (and gradient) of the log likelihood with respect to every branch
+ *
+ * Computes H[i][j] = d^2 log L / (d tau_i d tau_j) for all branches of one rooted tree, and optionally the gradient,
+ * where for every rate category c P_b^(c) = exp(tau_b A_b^(c)) and derivativeMatrixIndices[b] holds A_b^(c) (for
+ * branch lengths r_c Q; category rates are not applied separately), as written by beagleSetDifferentialMatrix.
+ *
+ * Requires: current post-order partials of every node (any scaling mode); BEAGLE_PARTIALS_BOTTOM pre-order partials
+ * of every non-root node computed with preOrderOperations (pre-order rescaling allowed, and needed on deep trees);
+ * the root prior in the parent buffer of the root's children; category weights at categoryWeightsIndices[0];
+ * pattern weights set. preOrderOperations must be the complete BOTTOM list: one operation per non-root node, in any
+ * order, naming the transition matrices that produced both the post-order and the pre-order partials. Scale buffers
+ * and the operations' scale fields are not read: each node's rescaling is recovered from the stored partials. TOP
+ * operation lists are rejected. Degree-2 nodes (child2Partials = BEAGLE_OP_NONE) are allowed. If a degree-2 node's
+ * two segments share A, or the model is reversible with stationary root frequencies, H is singular. Synchronous;
+ * must not run concurrently with another call on the same instance. Dense CPU implementations only.
+ *
+ * @param instance                 Instance number (input)
+ * @param postBufferIndices        Post-order partials or compact tip-state buffer of each branch's child node (input)
+ * @param preBufferIndices         BOTTOM pre-order partials buffer of each branch's child node (input)
+ * @param derivativeMatrixIndices  Differential matrix A_b of each branch (input)
+ * @param categoryWeightsIndices   Category weights (input; only [0] is used)
+ * @param count                    Number of branches = number of non-root nodes (input)
+ * @param preOrderOperations       The BOTTOM pre-order operations (input, operationCount)
+ * @param operationCount           Number of valid operations; must equal count (input)
+ * @param outSumDerivatives        Gradient d log L / d tau_b, count values in branch order (output, may be NULL)
+ * @param outHessian               count*count values, row-major, symmetric, in branch (input-array) order (output)
+ *
+ * @return BEAGLE_SUCCESS
+ *         BEAGLE_ERROR_GENERAL               NULL argument, or inconsistent inputs (post-order partials not built
+ *                                            from the named matrices)
+ *         BEAGLE_ERROR_OUT_OF_RANGE          count, operationCount, an index, a buffer that is not set, or operations
+ *                                            that do not form one rooted tree
+ *         BEAGLE_ERROR_NO_IMPLEMENTATION     GPU and spectral instances
+ *         BEAGLE_ERROR_OUT_OF_MEMORY
+ *         BEAGLE_ERROR_FLOATING_POINT        a local likelihood underflowed or an output is not finite (outputs written)
+ *         Outputs are written only on BEAGLE_SUCCESS or BEAGLE_ERROR_FLOATING_POINT.
+ */
+BEAGLE_DLLEXPORT int beagleCalculateEdgeHessian(int instance,
+                                                const int* postBufferIndices,
+                                                const int* preBufferIndices,
+                                                const int* derivativeMatrixIndices,
+                                                const int* categoryWeightsIndices,
+                                                int count,
+                                                const BeagleOperation* preOrderOperations,
+                                                int operationCount,
+                                                double* outSumDerivatives,
+                                                double* outHessian);
+
+/**
  * @brief Calculate site log likelihoods and derivatives along an edge
  *
  * This function integrates a list of partials at a parent and child node with respect

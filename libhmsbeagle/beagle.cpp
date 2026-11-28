@@ -2238,6 +2238,39 @@ int beagleCalculateAdjointDerivative(
     return returnValue;
 }
 
+int beagleCalculateEdgeHessian(int instance,
+                               const int* postBufferIndices,
+                               const int* preBufferIndices,
+                               const int* derivativeMatrixIndices,
+                               const int* categoryWeightsIndices,
+                               int count,
+                               const BeagleOperation* preOrderOperations,
+                               int operationCount,
+                               double* outSumDerivatives,
+                               double* outHessian) {
+    DEBUG_START_TIME();
+    try {
+        beagle::BeagleImpl* beagleInstance = beagle::getBeagleInstance(instance);
+        if (beagleInstance == NULL)
+            return BEAGLE_ERROR_UNINITIALIZED_INSTANCE;
+        int returnValue = beagleInstance->calculateEdgeHessian(postBufferIndices, preBufferIndices,
+                                                               derivativeMatrixIndices, categoryWeightsIndices, count,
+                                                               preOrderOperations, operationCount,
+                                                               outSumDerivatives, outHessian);
+        DEBUG_END_TIME();
+        return returnValue;
+    }
+    catch (std::bad_alloc &) {
+        return BEAGLE_ERROR_OUT_OF_MEMORY;
+    }
+    catch (std::out_of_range &) {
+        return BEAGLE_ERROR_OUT_OF_RANGE;
+    }
+    catch (...) {
+        return BEAGLE_ERROR_UNIDENTIFIED_EXCEPTION;
+    }
+}
+
 int beagleCalculateEdgeDerivative(int instance, const int *postBufferIndices, const int *preBufferIndices,
                                   const int rootBufferIndex,
                                   const int *firstDerivativeIndices, const int *secondDerivativeIndices,
