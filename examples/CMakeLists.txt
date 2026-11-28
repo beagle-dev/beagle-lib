@@ -128,6 +128,17 @@ target_link_libraries(prepartialstest
 		${CMAKE_DL_LIBS})
 add_test(prepartialstest prepartialstest)
 
+# oracle references for the branch-length Hessian on the CPU classes (host brute force, finite differences, exact
+# diagonal, and the Hessian algorithm run on the stored buffers); exit 77 = skipped (no CPU instance)
+add_executable(hessiantest hessiantest/hessiantest.cpp)
+target_link_libraries(hessiantest hmsbeagle hmsbeagle-cpu ${CMAKE_DL_LIBS})
+if(BUILD_SSE)
+	target_link_libraries(hessiantest hmsbeagle-cpu-sse)
+	target_compile_definitions(hessiantest PRIVATE HESSIANTEST_HAVE_SSE)
+endif(BUILD_SSE)
+add_test(hessiantest hessiantest)
+set_tests_properties(hessiantest PROPERTIES SKIP_RETURN_CODE 77)
+
 # the 9-integer BASTA _v5 functions and the population-size buffers against the 8-integer BASTA functions on the CPU
 # (and with --gpu, below, on a GPU); written in C, so that it also compiles BastaOperation_v5 as C
 add_executable(bastav5test

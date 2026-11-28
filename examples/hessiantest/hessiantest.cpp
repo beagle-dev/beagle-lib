@@ -1,0 +1,1226 @@
+// hessiantest: oracle tests for the branch-length Hessian of log L on the CPU implementations (HESSIAN_PLAN.md, Phase 0(a)).
+//
+// This phase needs no Hessian API. On today's library it checks that independent references agree:
+//   R1  host brute force by edge substitution (P_i -> Q_i P_i, P_j -> Q_j P_j, i == j: Q_i^2 P_i), host expm;
+//   R2  central differences of beagleCalculateEdgeDerivatives' gradient over branch lengths;
+//   R3  exact diagonal from existing kernels: outSum(r^2 Q^2) - outSumSquared(r Q);
+//   R4  BEAGLE's gradient against central differences of the root log likelihood;
+//   R5  the Hessian algorithm (note section 5.3, Algorithms 3-4) run on the host from BEAGLE's STORED post- and
+//       pre-order partials, transition and differential matrices, fetched through the public API only. The rescaling
+//       factor of every node is recovered as rho_k = <p_k, q_k> / <z_c1 o z_c2, q_k>, so no scale buffer is read.
+// Once beagleCalculateEdgeHessian exists, the library result is compared against R5 and R1 here as well.
+//
+// Covered: the six dense CPU classes (implName asserted), scaling none / MANUAL RAW and LOG (with and without pre-order
+// rescaling) / ALWAYS / AUTO / DYNAMIC, dirty-path second evaluations, shuffled buffer and matrix indices, compact tips
+// with missing states, tiny partials tips, an all-missing column, a zero pattern weight, a rate-0 and a weight-0
+// category, reversible and non-reversible Q, degree-2 nodes (also at the root), N = 1 and N = 2, CPU threads, and a deep
+// tree whose unscaled likelihood underflows. Known library bugs are avoided (HESSIAN_PLAN.md section 8): MANUAL-LOG
+// read-only reuse (#5), threaded AUTO (#6), threaded ALWAYS / DYNAMIC log L (#7), DYNAMIC with write = NONE (#8).
+//
+// Random numbers come from splitmix64, so every platform tests identical data. Every metric is NaN-safe: a non-finite
+// value counts as an infinite error.
+//
+// Usage: hessiantest [-v]     (-v prints every run, not only failures)
+// Exit: 0 pass, 1 failure, 77 no CPU instance could be created (skipped).
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <numeric>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "libhmsbeagle/beagle.h"
+
+namespace {
+
+typedef std::vector<double> Vec;
+const double kPi = 3.14159265358979323846;
+bool gVerbose = false;
+int gBeagleErrors = 0;
+
+int chk(int rc, const char* what) {
+    if (rc < 0) { ++gBeagleErrors; if (gVerbose) fprintf(stderr, "  BEAGLE error %d in %s\n", rc, what); }
+    return rc;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// portable random numbers (splitmix64)
+// ---------------------------------------------------------------------------------------------------------------------
+struct Rng {
+    uint64_t s;
+    explicit Rng(uint64_t seed) : s(seed) {}
+    uint64_t next() {
+        uint64_t z = (s += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    }
+    double uniform(double a, double b) { return a + (b - a) * std::ldexp((double) (next() >> 11), -53); }
+    int below(int n) { return (int) (next() % (uint64_t) n); }
+    template <class T> void shuffle(std::vector<T>& v) {
+        for (int i = (int) v.size() - 1; i > 0; --i) std::swap(v[i], v[below(i + 1)]);
+    }
+};
+
+// ---------------------------------------------------------------------------------------------------------------------
+// models and host linear algebra
+// ---------------------------------------------------------------------------------------------------------------------
+struct Model {
+    int S = 0;
+    bool complexEigen = false;
+    Vec Q;                 // S x S row-major, Q[i*S+j] = rate i -> j
+    Vec rootFreqs;         // root distribution
+    Vec evec, ivec, eval;  // BEAGLE eigen system (eval has 2S entries when complexEigen)
+};
+
+void jacobi(Vec& a, int n, Vec& v, Vec& d) {
+    v.assign(n * n, 0.0);
+    for (int i = 0; i < n; ++i) v[i * n + i] = 1.0;
+    for (int sweep = 0; sweep < 100; ++sweep) {
+        double off = 0.0;
+        for (int p = 0; p < n; ++p) for (int q = p + 1; q < n; ++q) off += a[p * n + q] * a[p * n + q];
+        if (off < 1e-30) break;
+        for (int p = 0; p < n; ++p) for (int q = p + 1; q < n; ++q) {
+            if (std::fabs(a[p * n + q]) < 1e-300) continue;
+            const double theta = (a[q * n + q] - a[p * n + p]) / (2.0 * a[p * n + q]);
+            const double t = (theta >= 0 ? 1.0 : -1.0) / (std::fabs(theta) + std::sqrt(theta * theta + 1.0));
+            const double c = 1.0 / std::sqrt(t * t + 1.0), s = t * c;
+            for (int k = 0; k < n; ++k) { const double x = a[k*n+p], y = a[k*n+q]; a[k*n+p] = c*x - s*y; a[k*n+q] = s*x + c*y; }
+            for (int k = 0; k < n; ++k) { const double x = a[p*n+k], y = a[q*n+k]; a[p*n+k] = c*x - s*y; a[q*n+k] = s*x + c*y; }
+            for (int k = 0; k < n; ++k) { const double x = v[k*n+p], y = v[k*n+q]; v[k*n+p] = c*x - s*y; v[k*n+q] = s*x + c*y; }
+        }
+    }
+    d.resize(n);
+    for (int i = 0; i < n; ++i) d[i] = a[i * n + i];
+}
+
+// reversible Q (GTR-like) with its stationary distribution at the root
+Model randomReversible(Rng& rng, int n) {
+    Model m; m.S = n;
+    Vec pi(n); double sum = 0.0;
+    for (auto& p : pi) { p = rng.uniform(0.5, 1.5); sum += p; }
+    for (auto& p : pi) p /= sum;
+    Vec r(n * n, 0.0), q(n * n, 0.0);
+    for (int i = 0; i < n; ++i) for (int j = i + 1; j < n; ++j) r[i*n+j] = r[j*n+i] = rng.uniform(0.5, 1.5);
+    double rate = 0.0;
+    for (int i = 0; i < n; ++i) {
+        double row = 0.0;
+        for (int j = 0; j < n; ++j) if (i != j) { q[i*n+j] = r[i*n+j] * pi[j]; row += q[i*n+j]; }
+        q[i*n+i] = -row; rate += pi[i] * row;
+    }
+    for (auto& x : q) x /= rate;
+    Vec b(n * n), uvec, d;
+    for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) b[i*n+j] = std::sqrt(pi[i]) * q[i*n+j] / std::sqrt(pi[j]);
+    jacobi(b, n, uvec, d);
+    m.evec.resize(n * n); m.ivec.resize(n * n);
+    for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) {
+        m.evec[i*n+j] = uvec[i*n+j] / std::sqrt(pi[i]);
+        m.ivec[i*n+j] = uvec[j*n+i] * std::sqrt(pi[j]);
+    }
+    m.eval = d; m.Q = q; m.rootFreqs = pi;
+    return m;
+}
+
+// asymmetric circulant Q[j][(j+k)%n] = r[k] (complex-conjugate eigenvalue pairs, EIGEN_COMPLEX); the root
+// distribution is random, deliberately not the (uniform) stationary one
+Model randomCirculant(Rng& rng, int n) {
+    Model m; m.S = n; m.complexEigen = true;
+    Vec r(n, 0.0); double sum = 0.0;
+    for (int k = 1; k < n; ++k) { r[k] = rng.uniform(0.5, 1.5); sum += r[k]; }
+    for (auto& x : r) x /= sum;
+    m.Q.assign(n * n, 0.0);
+    for (int j = 0; j < n; ++j) { for (int k = 1; k < n; ++k) m.Q[j*n + (j+k)%n] += r[k]; m.Q[j*n+j] = -1.0; }
+    const double w = 2.0 * kPi / n; const bool even = (n % 2 == 0); const int pairs = even ? n/2 - 1 : (n-1)/2;
+    m.evec.assign(n*n, 0.0); m.ivec.assign(n*n, 0.0); m.eval.assign(2*n, 0.0);
+    for (int j = 0; j < n; ++j) { m.evec[j*n] = 1.0 / n; m.ivec[j] = 1.0; }
+    for (int p = 1; p <= pairs; ++p) {
+        const int re = 2*p - 1, im = 2*p; const double theta = w * p;
+        double a = 0.0, b = 0.0;
+        for (int k = 1; k < n; ++k) { a += r[k] * (std::cos(theta*k) - 1.0); b += r[k] * std::sin(theta*k); }
+        m.eval[re] = a; m.eval[n+re] = b; m.eval[im] = a; m.eval[n+im] = -b;
+        for (int j = 0; j < n; ++j) {
+            m.evec[j*n+re] = std::cos(theta*j) / n; m.evec[j*n+im] = std::sin(theta*j) / n;
+            m.ivec[re*n+j] = 2.0 * std::cos(theta*j); m.ivec[im*n+j] = 2.0 * std::sin(theta*j);
+        }
+    }
+    if (even) {
+        const int last = n - 1; double a = 0.0;
+        for (int k = 1; k < n; ++k) a += r[k] * (((k % 2 == 0) ? 1.0 : -1.0) - 1.0);
+        m.eval[last] = a;
+        for (int j = 0; j < n; ++j) { const double s = (j % 2 == 0) ? 1.0 : -1.0; m.evec[j*n+last] = s / n; m.ivec[last*n+j] = s; }
+    }
+    m.rootFreqs.resize(n); sum = 0.0;
+    for (auto& p : m.rootFreqs) { p = rng.uniform(0.5, 1.5); sum += p; }
+    for (auto& p : m.rootFreqs) p /= sum;
+    return m;
+}
+
+Vec matmul(const Vec& a, const Vec& b, int n) {
+    Vec c(n * n, 0.0);
+    for (int i = 0; i < n; ++i) for (int k = 0; k < n; ++k) { const double x = a[i*n+k]; for (int j = 0; j < n; ++j) c[i*n+j] += x * b[k*n+j]; }
+    return c;
+}
+
+Vec expm(const Vec& A, int n) { // scaling and squaring with a degree-24 Taylor series
+    double norm = 0.0;
+    for (int i = 0; i < n; ++i) { double row = 0.0; for (int j = 0; j < n; ++j) row += std::fabs(A[i*n+j]); norm = std::max(norm, row); }
+    int s = 0; while (norm / std::ldexp(1.0, s) > 0.25) ++s;
+    Vec B(A); for (auto& x : B) x = std::ldexp(x, -s);
+    Vec E(n*n, 0.0), term(n*n, 0.0);
+    for (int i = 0; i < n; ++i) { E[i*n+i] = 1.0; term[i*n+i] = 1.0; }
+    for (int m = 1; m <= 24; ++m) { term = matmul(term, B, n); for (auto& x : term) x /= m; for (int k = 0; k < n*n; ++k) E[k] += term[k]; }
+    for (int k = 0; k < s; ++k) E = matmul(E, E, n);
+    return E;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// trees: nodes 0..N-1 are tips; every other node has one (degree 2) or two children
+// ---------------------------------------------------------------------------------------------------------------------
+struct Tree {
+    int N = 0, M = 0, root = -1;
+    std::vector<int> parent;
+    std::vector<std::vector<int>> children;
+    Vec length;
+    std::vector<int> postInternal; // internal nodes, children before parents
+    std::vector<int> preInternal;  // internal nodes, parents before children
+};
+
+void orderTree(Tree& t) { // iterative DFS (deep caterpillars)
+    t.preInternal.clear(); t.postInternal.clear();
+    std::vector<std::pair<int, int>> st = {{t.root, 0}};
+    while (!st.empty()) {
+        auto& f = st.back();
+        const int n = f.first;
+        if (t.children[n].empty()) { st.pop_back(); continue; }
+        if (f.second == 0) t.preInternal.push_back(n);
+        if (f.second < (int) t.children[n].size()) { const int c = t.children[n][f.second++]; st.push_back({c, 0}); }
+        else { t.postInternal.push_back(n); st.pop_back(); }
+    }
+}
+
+// `count` degree-2 nodes, each splitting a random non-root branch; with newRoot, also a degree-2 root above the old one
+void insertDegree2(Tree& t, Rng& rng, int count, bool newRoot) {
+    for (int j = 0; j < count; ++j) {
+        int c;
+        do { c = rng.below(t.M); } while (c == t.root);
+        const int d = t.M++;
+        const int p = t.parent[c];
+        t.parent.push_back(p); t.children.push_back({c}); t.length.push_back(0.0);
+        for (int& x : t.children[p]) if (x == c) x = d;
+        t.parent[c] = d;
+        const double f = rng.uniform(0.3, 0.7);
+        t.length[d] = t.length[c] * (1.0 - f); t.length[c] *= f;
+    }
+    if (newRoot) {
+        const int r = t.M++;
+        t.parent.push_back(-1); t.children.push_back({t.root}); t.length.push_back(0.0);
+        t.parent[t.root] = r; t.length[t.root] = rng.uniform(0.05, 0.3);
+        t.root = r;
+    }
+    orderTree(t);
+}
+
+Tree randomTree(Rng& rng, int tips, bool caterpillar) {
+    Tree t; t.N = tips; t.M = 2 * tips - 1;
+    t.parent.assign(t.M, -1); t.children.assign(t.M, {});
+    std::vector<int> active; for (int i = 0; i < tips; ++i) active.push_back(i);
+    for (int next = tips; next < t.M; ++next) {
+        int pick[2];
+        if (caterpillar) { // the newest internal node always takes the next tip
+            pick[0] = active[0]; pick[1] = active[1]; active.erase(active.begin(), active.begin() + 2);
+            active.insert(active.begin(), next);
+        } else {
+            for (int& p : pick) { const int a = rng.below((int) active.size()); p = active[a]; active.erase(active.begin() + a); }
+            active.push_back(next);
+        }
+        t.children[next] = {pick[0], pick[1]};
+        t.parent[pick[0]] = t.parent[pick[1]] = next;
+    }
+    t.root = t.M - 1;
+    t.length.assign(t.M, 0.0);
+    for (int n = 0; n < t.M; ++n) if (n != t.root) t.length[n] = rng.uniform(0.05, 0.3);
+    orderTree(t);
+    return t;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// problem: model, tree, categories and data
+// ---------------------------------------------------------------------------------------------------------------------
+struct ProblemSpec {
+    int S, N, C, K;
+    bool complexModel, caterpillar, tinyTips;
+    double lengthScale;
+    uint64_t seed;
+    int degree2;
+    bool rootDegree2;
+};
+
+struct Problem {
+    ProblemSpec spec;
+    Model model; Tree tree;
+    int C = 0, K = 0;
+    Vec rates, catWeights, patternWeights;
+    std::vector<std::vector<int>> tipStates; // per tip: compact states (S = missing); empty for a partials tip
+    std::vector<Vec> tipPartials;            // per tip: C*S partials [pattern][state]; empty for a compact tip
+    std::vector<int> nodeOrder;              // non-root nodes, ascending: the canonical branch order for comparisons
+};
+
+// Data features: pattern 0 has weight 0.5 and pattern 1 weight 0; the last pattern is missing at every tip; about 10%
+// missing states elsewhere; the last tip (and with tinyTips the last three, scaled by 1e-80) holds partials.
+// K = 3: category 1 has weight 0. K = 4: category 0 has rate 0.
+Problem makeProblem(const ProblemSpec& ps) {
+    Rng rng(ps.seed);
+    Problem pr; pr.spec = ps;
+    pr.model = ps.complexModel ? randomCirculant(rng, ps.S) : randomReversible(rng, ps.S);
+    pr.tree = randomTree(rng, ps.N, ps.caterpillar);
+    for (auto& l : pr.tree.length) l *= ps.lengthScale;
+    if (ps.degree2 > 0 || ps.rootDegree2) insertDegree2(pr.tree, rng, ps.degree2, ps.rootDegree2);
+    pr.C = ps.C; pr.K = ps.K;
+    pr.rates.resize(ps.K); pr.catWeights.resize(ps.K);
+    for (int k = 0; k < ps.K; ++k) {
+        pr.rates[k] = (ps.K == 1) ? 1.0 : 0.25 + 1.5 * k / (ps.K - 1);
+        pr.catWeights[k] = (k + 1.0) / (ps.K * (ps.K + 1) / 2.0);
+    }
+    if (ps.K == 3) { pr.catWeights[1] = 0.0; const double s = pr.catWeights[0] + pr.catWeights[2]; pr.catWeights[0] /= s; pr.catWeights[2] /= s; }
+    if (ps.K == 4) pr.rates[0] = 0.0;
+    pr.patternWeights.resize(ps.C);
+    for (auto& w : pr.patternWeights) w = 1 + rng.below(3);
+    pr.patternWeights[0] = 0.5;
+    if (ps.C > 3) pr.patternWeights[1] = 0.0;
+    const int allMissing = (ps.C > 3) ? ps.C - 1 : -1;
+    pr.tipStates.assign(ps.N, {}); pr.tipPartials.assign(ps.N, {});
+    for (int n = 0; n < ps.N; ++n) {
+        const bool tiny = ps.tinyTips && n >= ps.N - 3;
+        if (n == ps.N - 1 || tiny) {
+            const double f = tiny ? 1e-80 : 1.0;
+            pr.tipPartials[n].resize((size_t) ps.C * ps.S);
+            for (auto& v : pr.tipPartials[n]) v = f * rng.uniform(0.1, 1.0);
+            if (allMissing >= 0) for (int a = 0; a < ps.S; ++a) pr.tipPartials[n][(size_t) allMissing * ps.S + a] = 1.0;
+        } else {
+            pr.tipStates[n].resize(ps.C);
+            for (auto& s : pr.tipStates[n]) { s = rng.below(ps.S); if (rng.below(10) == 0) s = ps.S; }
+            if (allMissing >= 0) pr.tipStates[n][allMissing] = ps.S;
+        }
+    }
+    for (int n = 0; n < pr.tree.M; ++n) if (n != pr.tree.root) pr.nodeOrder.push_back(n);
+    return pr;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// R1: host brute force by edge substitution
+// ---------------------------------------------------------------------------------------------------------------------
+// over `branches` (node ids) in the given order. gAbs and HAbs are the same sums with every term in absolute value
+// (sum_s omega_s |L1/L| and sum_s omega_s (|L2/L| + |L1_i/L| |L1_j/L|)): the scale of the rounding error, which on small
+// or ill-conditioned trees is far above |g| and |H| (HESSIAN_PLAN.md section 6.5)
+struct HostResult { double logL = 0.0; Vec grad, H, gAbs, HAbs; };
+
+HostResult hostReference(const Problem& pr, const Vec& lengths, const std::vector<int>& branches) {
+    const Model& m = pr.model; const Tree& t = pr.tree; const int S = m.S, C = pr.C, K = pr.K, B = (int) branches.size();
+    std::vector<Vec> tip(t.N, Vec(C * S, 0.0));
+    for (int n = 0; n < t.N; ++n) {
+        if (!pr.tipPartials[n].empty()) { tip[n] = pr.tipPartials[n]; continue; }
+        for (int k = 0; k < C; ++k) {
+            const int s = pr.tipStates[n][k];
+            for (int j = 0; j < S; ++j) tip[n][k*S+j] = (s == S || s == j) ? 1.0 : 0.0;
+        }
+    }
+    Vec L(C, 0.0), L1((size_t) B * C, 0.0), L2((size_t) B * B * C, 0.0);
+    for (int c = 0; c < K; ++c) {
+        const double r = pr.rates[c], w = pr.catWeights[c];
+        Vec rQ(m.Q); for (auto& x : rQ) x *= r;
+        std::vector<Vec> P(t.M), D(t.M), D2(t.M);
+        for (int n : branches) {
+            Vec A(rQ); for (auto& x : A) x *= lengths[n];
+            P[n] = expm(A, S); D[n] = matmul(rQ, P[n], S); D2[n] = matmul(rQ, D[n], S);
+        }
+        auto lik = [&](int i, int j, Vec& out) { // i, j: substituted branches (-1 none); i == j: second derivative
+            std::vector<Vec> part(t.M);
+            for (int n = 0; n < t.N; ++n) part[n] = tip[n];
+            for (int n : t.postInternal) {
+                part[n].assign(C * S, 1.0);
+                for (int ch : t.children[n]) {
+                    const Vec& Mx = (ch == i && ch == j) ? D2[ch] : (ch == i || ch == j) ? D[ch] : P[ch];
+                    for (int k = 0; k < C; ++k) for (int a = 0; a < S; ++a) {
+                        double v = 0.0; for (int b = 0; b < S; ++b) v += Mx[a*S+b] * part[ch][k*S+b];
+                        part[n][k*S+a] *= v;
+                    }
+                }
+            }
+            for (int k = 0; k < C; ++k) { double v = 0.0; for (int a = 0; a < S; ++a) v += m.rootFreqs[a] * part[t.root][k*S+a]; out[k] = v; }
+        };
+        Vec tmp(C);
+        lik(-1, -1, tmp); for (int k = 0; k < C; ++k) L[k] += w * tmp[k];
+        for (int bi = 0; bi < B; ++bi) {
+            lik(branches[bi], -1, tmp); for (int k = 0; k < C; ++k) L1[(size_t) bi*C+k] += w * tmp[k];
+            for (int bj = bi; bj < B; ++bj) {
+                lik(branches[bi], branches[bj], tmp);
+                for (int k = 0; k < C; ++k) L2[((size_t) bi*B+bj)*C+k] += w * tmp[k];
+            }
+        }
+    }
+    HostResult h; h.grad.assign(B, 0.0); h.H.assign((size_t) B * B, 0.0); h.gAbs.assign(B, 0.0); h.HAbs.assign((size_t) B * B, 0.0);
+    for (int k = 0; k < C; ++k) {
+        const double om = pr.patternWeights[k];
+        h.logL += om * std::log(L[k]);
+        for (int bi = 0; bi < B; ++bi) {
+            const double gi = L1[(size_t) bi*C+k] / L[k];
+            h.grad[bi] += om * gi; h.gAbs[bi] += om * std::fabs(gi);
+            for (int bj = bi; bj < B; ++bj) { // ratios first: L may be ~1e-240 (tiny tips), so L*L would underflow
+                const double gj = L1[(size_t) bj*C+k] / L[k], second = L2[((size_t) bi*B+bj)*C+k] / L[k];
+                const double v = om * (second - gi * gj), va = om * (std::fabs(second) + std::fabs(gi * gj));
+                h.H[(size_t) bi*B+bj] += v; if (bj != bi) h.H[(size_t) bj*B+bi] += v;
+                h.HAbs[(size_t) bi*B+bj] += va; if (bj != bi) h.HAbs[(size_t) bj*B+bi] += va;
+            }
+        }
+    }
+    return h;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// R5: Algorithms 3-4 of the note on BEAGLE's stored buffers, through the public API only
+//
+// Inputs are those of the planned beagleCalculateEdgeHessian (HESSIAN_PLAN.md section 4.1): per branch its post-order
+// buffer, BOTTOM pre-order buffer and differential matrix, plus the BOTTOM pre-order operation list (any order), which
+// gives the topology and each branch's transition matrix. Category and pattern weights and the compact tip states are
+// what the library reads from its own members. Patterns are processed in blocks of `blockSize`.
+//
+// Names follow the note: for a node k with children c1, c2 and pattern block,
+//   z_c = P_c p_c, u_c = Q_c p_c, s_k = Q_k^T q_k, l_k = <p_k, q_k>, rho_k = l_k / <z_c1 o z_c2, q_k>;
+//   zdot[i] holds zdot_{c,i} = d z_c / d tau_i for i in the subtree of c (after the lift it holds pdot_{k,i});
+//   A collects case 2 (pairs split at their MRCA) and case 1 (ancestor-descendant pairs); D the diagonal; g the gradient.
+// Output H is row-major count x count in input-array order.
+// ---------------------------------------------------------------------------------------------------------------------
+struct R5Out { Vec H, grad; int rescaledNodes = 0; std::string err; };
+
+int hostEdgeHessian(int inst, int S, int K, int C, const double* catW, const double* patW,
+                    const int* postIdx, const int* preIdx, const int* qIdx, int count,
+                    const BeagleOperation* ops, int opCount,
+                    const std::map<int, const int*>& tipStates, int blockSize, R5Out& out) {
+    // ---- topology from the pre-order operations ----
+    if (count < 1 || opCount != count) { out.err = "operationCount != count"; return BEAGLE_ERROR_OUT_OF_RANGE; }
+    std::map<int, int> branchOfPre;
+    for (int b = 0; b < count; ++b)
+        if (!branchOfPre.emplace(preIdx[b], b).second) { out.err = "duplicate pre buffer"; return BEAGLE_ERROR_OUT_OF_RANGE; }
+    std::vector<int> opOf(count, -1);
+    for (int o = 0; o < opCount; ++o) {
+        auto it = branchOfPre.find(ops[o].destinationPartials);
+        if (it == branchOfPre.end() || opOf[it->second] != -1) { out.err = "op destination not a unique branch pre buffer"; return BEAGLE_ERROR_OUT_OF_RANGE; }
+        opOf[it->second] = o;
+    }
+    std::vector<std::vector<int>> kids(count);
+    std::vector<int> rootKids; int rootPre = 0; bool haveRoot = false;
+    for (int b = 0; b < count; ++b) {
+        const BeagleOperation& op = ops[opOf[b]];
+        auto it = branchOfPre.find(op.child1Partials);
+        if (it != branchOfPre.end()) { kids[it->second].push_back(b); continue; }
+        if (haveRoot && rootPre != op.child1Partials) { out.err = "more than one root pre buffer"; return BEAGLE_ERROR_OUT_OF_RANGE; }
+        rootPre = op.child1Partials; haveRoot = true; rootKids.push_back(b);
+    }
+    auto kidsOk = [&](const std::vector<int>& ch) {
+        if (ch.size() == 1) return ops[opOf[ch[0]]].child2Partials == BEAGLE_OP_NONE;
+        if (ch.size() != 2) return false;
+        for (int t = 0; t < 2; ++t) {
+            const BeagleOperation& op = ops[opOf[ch[t]]]; const int sib = ch[1 - t];
+            if (op.child2Partials != postIdx[sib] || op.child2TransitionMatrix != ops[opOf[sib]].child1TransitionMatrix) return false;
+        }
+        return true;
+    };
+    if (!haveRoot || !kidsOk(rootKids)) { out.err = "bad root"; return BEAGLE_ERROR_OUT_OF_RANGE; }
+    for (int b = 0; b < count; ++b) if (!kids[b].empty() && !kidsOk(kids[b])) { out.err = "bad internal node"; return BEAGLE_ERROR_OUT_OF_RANGE; }
+    // post-order slots: every subtree is the contiguous slot range [begin(x), x]
+    std::vector<int> slotOf(count, -1), branchOfSlot, begin(count, 0);
+    struct Frame { int b; size_t next; int begin; };
+    std::vector<Frame> st;
+    for (int rk : rootKids) {
+        st.push_back({rk, 0, (int) branchOfSlot.size()});
+        while (!st.empty()) {
+            const size_t top = st.size() - 1;
+            if (st[top].next < kids[st[top].b].size()) {
+                const int c = kids[st[top].b][st[top].next++];
+                if (slotOf[c] != -1 || (int) st.size() > count) { out.err = "not a tree"; return BEAGLE_ERROR_OUT_OF_RANGE; }
+                st.push_back({c, 0, (int) branchOfSlot.size()});
+            } else {
+                const int slot = (int) branchOfSlot.size();
+                slotOf[st[top].b] = slot; begin[slot] = st[top].begin; branchOfSlot.push_back(st[top].b); st.pop_back();
+            }
+        }
+    }
+    if ((int) branchOfSlot.size() != count) { out.err = "not a tree (unreachable branches)"; return BEAGLE_ERROR_OUT_OF_RANGE; }
+    const int m = count;
+    std::vector<std::vector<int>> kidSlots(m);
+    for (int s = 0; s < m; ++s) for (int c : kids[branchOfSlot[s]]) kidSlots[s].push_back(slotOf[c]);
+    std::vector<int> rootKidSlots; for (int c : rootKids) rootKidSlots.push_back(slotOf[c]);
+
+    // ---- fetch the stored buffers ----
+    const size_t PS = (size_t) K * C * S, MS = (size_t) K * S * S;
+    std::vector<Vec> post(m), pre(m); Vec preRoot(PS);
+    std::vector<const int*> states(m, nullptr);
+    std::map<int, Vec> mats;
+    auto getMat = [&](int idx) -> const double* {
+        auto it = mats.find(idx);
+        if (it == mats.end()) { Vec mm(MS); chk(beagleGetTransitionMatrix(inst, idx, mm.data()), "getTransitionMatrix"); it = mats.emplace(idx, std::move(mm)).first; }
+        return it->second.data();
+    };
+    std::vector<const double*> Pm(m), Qm(m);
+    for (int s = 0; s < m; ++s) {
+        const int b = branchOfSlot[s];
+        if (kidSlots[s].empty()) { auto it = tipStates.find(postIdx[b]); if (it != tipStates.end()) states[s] = it->second; }
+        if (!states[s]) { post[s].resize(PS); chk(beagleGetPartials(inst, postIdx[b], BEAGLE_OP_NONE, post[s].data()), "getPartials(post)"); }
+        pre[s].resize(PS); chk(beagleGetPartials(inst, preIdx[b], BEAGLE_OP_NONE, pre[s].data()), "getPartials(pre)");
+        Pm[s] = getMat(ops[opOf[b]].child1TransitionMatrix);
+        Qm[s] = getMat(qIdx[b]);
+    }
+    chk(beagleGetPartials(inst, rootPre, BEAGLE_OP_NONE, preRoot.data()), "getPartials(root pre)");
+
+    // ---- Algorithms 3-4, one pattern block at a time ----
+    blockSize = std::max(1, std::min(blockSize, C));
+    const size_t VB = (size_t) K * blockSize * S;
+    Vec A((size_t) m * m, 0.0), O((size_t) m * m, 0.0), D(m, 0.0), grad(m, 0.0);
+    Vec zdot((size_t) m * VB), sK((size_t) m * VB), gS((size_t) m * blockSize), hS((size_t) m * blockSize);
+    Vec z[2] = {Vec(VB), Vec(VB)}, u(VB), pz(VB), X(VB), tmp(S);
+    Vec lPrime(blockSize), lk(blockSize), rho(blockSize);
+    std::vector<char> rescaled(m, 0);
+    for (int s0 = 0; s0 < C; s0 += blockSize) {
+        const int nb = std::min(blockSize, C - s0);
+        auto V = [&](int cat, int sl, int a) { return ((size_t) cat * nb + sl) * S + a; };     // block-local vector
+        auto F = [&](int cat, int pat, int a) { return ((size_t) cat * C + pat) * S + a; };    // fetched buffer
+        auto MX = [&](int cat, int a, int b) { return ((size_t) cat * S + a) * S + b; };       // fetched matrix
+        const size_t len = (size_t) K * nb * S;
+
+        auto processNode = [&](int kSlot, const std::vector<int>& ch) {
+            const double* qk = (kSlot >= 0) ? pre[kSlot].data() : preRoot.data();
+            for (size_t ci = 0; ci < ch.size(); ++ci) {
+                const int c = ch[ci];
+                const double* Pc = Pm[c]; const double* Qc = Qm[c];
+                const int* y = states[c];
+                const double* pc = y ? nullptr : post[c].data();
+                const double* qc = pre[c].data();
+                double* zc = z[ci].data();
+                // z_c = P_c p_c and u_c = Q_c p_c; a compact tip reads column y (missing: 1 for P, 0 for Q)
+                for (int cat = 0; cat < K; ++cat) for (int sl = 0; sl < nb; ++sl) {
+                    const int pat = s0 + sl;
+                    if (y) {
+                        const int ys = y[pat];
+                        for (int a = 0; a < S; ++a) {
+                            zc[V(cat, sl, a)] = (ys < S) ? Pc[MX(cat, a, ys)] : 1.0;
+                            u[V(cat, sl, a)] = (ys < S) ? Qc[MX(cat, a, ys)] : 0.0;
+                        }
+                    } else {
+                        for (int a = 0; a < S; ++a) {
+                            double zv = 0.0, uv = 0.0;
+                            for (int b2 = 0; b2 < S; ++b2) { const double p = pc[F(cat, pat, b2)]; zv += Pc[MX(cat, a, b2)] * p; uv += Qc[MX(cat, a, b2)] * p; }
+                            zc[V(cat, sl, a)] = zv; u[V(cat, sl, a)] = uv;
+                        }
+                    }
+                }
+                // s_c (already computed when c is internal), l_c, gradient <u_c, q_c>/l_c, diagonal <u_c, s_c>/l_c
+                double* sc = &sK[(size_t) c * VB];
+                if (kidSlots[c].empty()) {
+                    for (int cat = 0; cat < K; ++cat) for (int sl = 0; sl < nb; ++sl) for (int a = 0; a < S; ++a) {
+                        double v = 0.0; for (int b2 = 0; b2 < S; ++b2) v += Qc[MX(cat, b2, a)] * qc[F(cat, s0 + sl, b2)];
+                        sc[V(cat, sl, a)] = v;
+                    }
+                }
+                for (int sl = 0; sl < nb; ++sl) {
+                    const int pat = s0 + sl;
+                    double L = 0.0, num = 0.0, num2 = 0.0;
+                    for (int cat = 0; cat < K; ++cat) {
+                        double l = 0.0, g = 0.0, h = 0.0;
+                        if (y) {
+                            const int ys = y[pat];
+                            if (ys < S) l = qc[F(cat, pat, ys)]; else for (int a = 0; a < S; ++a) l += qc[F(cat, pat, a)];
+                        } else {
+                            for (int a = 0; a < S; ++a) l += pc[F(cat, pat, a)] * qc[F(cat, pat, a)];
+                        }
+                        for (int a = 0; a < S; ++a) { g += u[V(cat, sl, a)] * qc[F(cat, pat, a)]; h += u[V(cat, sl, a)] * sc[V(cat, sl, a)]; }
+                        L += catW[cat] * l; num += catW[cat] * g; num2 += catW[cat] * h;
+                    }
+                    gS[(size_t) c * nb + sl] = num / L;
+                    hS[(size_t) c * nb + sl] = num2 / L;
+                }
+                // zdot_{c,c} = P_c u_c; zdot_{c,i} = P_c pdot_{c,i} for i in the subtree of c below c
+                double* zcc = &zdot[(size_t) c * VB];
+                for (int cat = 0; cat < K; ++cat) for (int sl = 0; sl < nb; ++sl) for (int a = 0; a < S; ++a) {
+                    double v = 0.0; for (int b2 = 0; b2 < S; ++b2) v += Pc[MX(cat, a, b2)] * u[V(cat, sl, b2)];
+                    zcc[V(cat, sl, a)] = v;
+                }
+                for (int i = begin[c]; i < c; ++i) {
+                    double* zi = &zdot[(size_t) i * VB];
+                    for (int cat = 0; cat < K; ++cat) for (int sl = 0; sl < nb; ++sl) {
+                        for (int a = 0; a < S; ++a) { double v = 0.0; for (int b2 = 0; b2 < S; ++b2) v += Pc[MX(cat, a, b2)] * zi[V(cat, sl, b2)]; tmp[a] = v; }
+                        for (int a = 0; a < S; ++a) zi[V(cat, sl, a)] = tmp[a];
+                    }
+                }
+            }
+            // unscaled product z_c1 o z_c2 (degree 2: z_c1) and its likelihood l'_k = <z_c1 o z_c2, q_k>
+            for (size_t idx = 0; idx < len; ++idx) pz[idx] = (ch.size() == 2) ? z[0][idx] * z[1][idx] : z[0][idx];
+            for (int sl = 0; sl < nb; ++sl) {
+                double L = 0.0;
+                for (int cat = 0; cat < K; ++cat) { double l = 0.0; for (int a = 0; a < S; ++a) l += pz[V(cat, sl, a)] * qk[F(cat, s0 + sl, a)]; L += catW[cat] * l; }
+                lPrime[sl] = L;
+            }
+            // case 2 (k is the MRCA): A[i][j] += omega <zdot_{c1,i} o zdot_{c2,j}, q_k> / l'_k  (rho_k cancels)
+            if (ch.size() == 2) {
+                const int c1 = ch[0], c2 = ch[1];
+                for (int i = begin[c1]; i <= c1; ++i) {
+                    const double* zi = &zdot[(size_t) i * VB];
+                    for (int cat = 0; cat < K; ++cat) for (int sl = 0; sl < nb; ++sl) {
+                        const double f = patW[s0 + sl] * catW[cat] / lPrime[sl];
+                        for (int a = 0; a < S; ++a) X[V(cat, sl, a)] = f * qk[F(cat, s0 + sl, a)] * zi[V(cat, sl, a)];
+                    }
+                    for (int j = begin[c2]; j <= c2; ++j) {
+                        const double* zj = &zdot[(size_t) j * VB];
+                        double acc = 0.0; for (size_t idx = 0; idx < len; ++idx) acc += X[idx] * zj[idx];
+                        A[(size_t) i * m + j] += acc;
+                    }
+                }
+            }
+            if (kSlot < 0) return; // root: case 2 only
+            // rho_k = l_k / l'_k; pdot_{k,i} = rho_k zdot_{c1,i} o z_c2 (and symmetric); s_k = Q_k^T q_k; case 1
+            const double* pk = post[kSlot].data();
+            for (int sl = 0; sl < nb; ++sl) {
+                double L = 0.0;
+                for (int cat = 0; cat < K; ++cat) { double l = 0.0; for (int a = 0; a < S; ++a) l += pk[F(cat, s0 + sl, a)] * qk[F(cat, s0 + sl, a)]; L += catW[cat] * l; }
+                lk[sl] = L; rho[sl] = L / lPrime[sl];
+                if (!(std::fabs(std::log(rho[sl])) <= 1e-3)) rescaled[kSlot] = 1;
+            }
+            for (size_t ci = 0; ci < ch.size(); ++ci) {
+                const int c = ch[ci];
+                const double* other = (ch.size() == 2) ? z[1 - ci].data() : nullptr;
+                for (int i = begin[c]; i <= c; ++i) {
+                    double* zi = &zdot[(size_t) i * VB];
+                    for (int cat = 0; cat < K; ++cat) for (int sl = 0; sl < nb; ++sl) for (int a = 0; a < S; ++a) {
+                        const size_t idx = V(cat, sl, a);
+                        zi[idx] = rho[sl] * (other ? zi[idx] * other[idx] : zi[idx]);
+                    }
+                }
+            }
+            double* sk = &sK[(size_t) kSlot * VB];
+            const double* Qk = Qm[kSlot];
+            for (int cat = 0; cat < K; ++cat) for (int sl = 0; sl < nb; ++sl) for (int a = 0; a < S; ++a) {
+                double v = 0.0; for (int b2 = 0; b2 < S; ++b2) v += Qk[MX(cat, b2, a)] * qk[F(cat, s0 + sl, b2)];
+                sk[V(cat, sl, a)] = v;
+            }
+            for (int i = begin[kSlot]; i < kSlot; ++i) {
+                const double* pi = &zdot[(size_t) i * VB];
+                double acc = 0.0;
+                for (int sl = 0; sl < nb; ++sl) {
+                    double sum = 0.0;
+                    for (int cat = 0; cat < K; ++cat) { double d = 0.0; for (int a = 0; a < S; ++a) d += pi[V(cat, sl, a)] * sk[V(cat, sl, a)]; sum += catW[cat] * d; }
+                    acc += patW[s0 + sl] * sum / lk[sl];
+                }
+                A[(size_t) kSlot * m + i] += acc;
+            }
+        };
+        for (int s = 0; s < m; ++s) if (!kidSlots[s].empty()) processNode(s, kidSlots[s]);
+        processNode(-1, rootKidSlots);
+        for (int x = 0; x < m; ++x) for (int sl = 0; sl < nb; ++sl) {
+            grad[x] += patW[s0 + sl] * gS[(size_t) x * nb + sl];
+            D[x] += patW[s0 + sl] * hS[(size_t) x * nb + sl];
+        }
+        for (int x = 0; x < m; ++x) for (int y2 = 0; y2 <= x; ++y2) {
+            double acc = 0.0;
+            for (int sl = 0; sl < nb; ++sl) acc += patW[s0 + sl] * gS[(size_t) x * nb + sl] * gS[(size_t) y2 * nb + sl];
+            O[(size_t) x * m + y2] += acc;
+        }
+    }
+    // H = A + A^T + diag(D) - sum omega g g^T, in input-array order
+    out.H.assign((size_t) m * m, 0.0); out.grad.assign(m, 0.0);
+    for (int x = 0; x < m; ++x) {
+        out.grad[branchOfSlot[x]] = grad[x];
+        for (int y2 = 0; y2 < m; ++y2) {
+            const double o = (y2 <= x) ? O[(size_t) x * m + y2] : O[(size_t) y2 * m + x];
+            double h = A[(size_t) x * m + y2] + A[(size_t) y2 * m + x] - o;
+            if (x == y2) h += D[x];
+            out.H[(size_t) branchOfSlot[x] * m + branchOfSlot[y2]] = h;
+        }
+    }
+    for (char r : rescaled) out.rescaledNodes += r;
+    return BEAGLE_SUCCESS;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// BEAGLE harness
+// ---------------------------------------------------------------------------------------------------------------------
+enum Mode { M_NONE, M_RAW, M_LOG, M_ALWAYS, M_AUTO, M_DYNAMIC };
+const char* modeName(Mode m) {
+    switch (m) { case M_NONE: return "none"; case M_RAW: return "MANUAL-RAW"; case M_LOG: return "MANUAL-LOG";
+                 case M_ALWAYS: return "ALWAYS"; case M_AUTO: return "AUTO"; case M_DYNAMIC: return "DYNAMIC"; }
+    return "?";
+}
+
+struct ImplSpec { const char* name; int S; long long vector; bool single; };
+
+struct RunSpec {
+    Mode mode = M_NONE;
+    bool preScale = false;           // MANUAL: write indices on the pre-order ops
+    bool preRead = false;            // MANUAL second evaluation: pre-order ops carry only a read index
+    int second = 0;                  // dirty-path re-evaluation after 3 branch lengths change:
+                                     //   1: MANUAL read-only reuse (w = NONE, r = old); DYNAMIC w = r = old
+                                     //   2: DYNAMIC flipped indices (w = fresh, r = old), BEAST-style double buffering
+    bool shuffle = false;            // shuffled buffer / matrix / scale indices and branch order
+    bool rootViaSetPartials = false; // BEAST-style root prior through beagleSetPartials
+    int threads = 1;
+    std::string label() const {
+        std::string s = modeName(mode);
+        if (preScale) s += "+pre";
+        if (preRead) s += "+preRead";
+        if (second == 1) s += (mode == M_DYNAMIC) ? " 2nd(w=r)" : " 2nd(read-reuse)";
+        if (second == 2) s += " 2nd(w=new,r=old)";
+        if (threads > 1) s += " thr" + std::to_string(threads);
+        return s;
+    }
+};
+
+struct Run {
+    int inst = -1; std::string impl;
+    const Problem* pr = nullptr; RunSpec rs;
+    std::vector<int> buf, preBuf, mat, sPost, sPre, sPost2; // per node
+    int kQ = 0, kQ2 = 0, cum = 0, preCum = 0;
+    std::vector<int> branches;                              // client branch order (node ids)
+    std::vector<BeagleOperation> lastPre;
+    std::map<int, const int*> tipStatesByBuffer;
+};
+
+// returns the instance's implName, or "" if the instance could not be created
+std::string setup(Run& x, const Problem& pr, const ImplSpec& is, const RunSpec& rs, uint64_t shuffleSeed) {
+    const Tree& t = pr.tree; const int N = t.N, M = t.M, S = pr.model.S, K = pr.K, C = pr.C;
+    x.pr = &pr; x.rs = rs;
+    long long req = BEAGLE_FLAG_PROCESSOR_CPU | (is.single ? BEAGLE_FLAG_PRECISION_SINGLE : BEAGLE_FLAG_PRECISION_DOUBLE) | is.vector |
+                    (pr.model.complexEigen ? BEAGLE_FLAG_EIGEN_COMPLEX : BEAGLE_FLAG_EIGEN_REAL) |
+                    (rs.threads > 1 ? BEAGLE_FLAG_THREADING_CPP : 0);
+    long long pref = (rs.threads > 1 ? 0 : BEAGLE_FLAG_THREADING_NONE);
+    switch (rs.mode) { // a requirement for ALWAYS / AUTO; a preference for MANUAL and DYNAMIC (a requirement fails with SSE)
+        case M_NONE: pref |= BEAGLE_FLAG_SCALING_MANUAL; break;
+        case M_RAW: pref |= BEAGLE_FLAG_SCALING_MANUAL | BEAGLE_FLAG_SCALERS_RAW; break;
+        case M_LOG: pref |= BEAGLE_FLAG_SCALING_MANUAL; req |= BEAGLE_FLAG_SCALERS_LOG; break;
+        case M_ALWAYS: req |= BEAGLE_FLAG_SCALING_ALWAYS; break;
+        case M_AUTO: req |= BEAGLE_FLAG_SCALING_AUTO; break;
+        case M_DYNAMIC: pref |= BEAGLE_FLAG_SCALING_DYNAMIC; break;
+    }
+    // indices: tips in [0,N); internal post and all pre buffers in [N, N+2M); P in [0,M); Q, Q^2 = M, M+1
+    Rng rng(shuffleSeed);
+    x.buf.assign(M, -1); x.preBuf.assign(M, -1); x.mat.assign(M, -1); x.sPost.assign(M, -1); x.sPre.assign(M, -1); x.sPost2.assign(M, -1);
+    std::vector<int> tipPerm(N), intPerm(2 * M - N), matPerm(M);
+    std::iota(tipPerm.begin(), tipPerm.end(), 0); std::iota(intPerm.begin(), intPerm.end(), N); std::iota(matPerm.begin(), matPerm.end(), 0);
+    const int nInt = M - N;
+    const int scaleCount = nInt + M + 2 + nInt;
+    std::vector<int> scPerm(scaleCount); std::iota(scPerm.begin(), scPerm.end(), 0);
+    if (rs.shuffle) { rng.shuffle(tipPerm); rng.shuffle(intPerm); rng.shuffle(matPerm); rng.shuffle(scPerm); }
+    int ip = 0;
+    for (int n = 0; n < N; ++n) x.buf[n] = tipPerm[n];
+    for (int n = N; n < M; ++n) x.buf[n] = intPerm[ip++];
+    for (int n = 0; n < M; ++n) x.preBuf[n] = intPerm[ip++];
+    for (int n = 0; n < M; ++n) x.mat[n] = matPerm[n];
+    x.kQ = M; x.kQ2 = M + 1;
+    for (int n = N; n < M; ++n) x.sPost[n] = scPerm[n - N];
+    for (int n = 0; n < M; ++n) x.sPre[n] = scPerm[nInt + n];
+    x.cum = scPerm[nInt + M]; x.preCum = scPerm[nInt + M + 1];
+    for (int n = N; n < M; ++n) x.sPost2[n] = scPerm[nInt + M + 2 + (n - N)];
+    x.branches = pr.nodeOrder;
+    if (rs.shuffle) rng.shuffle(x.branches);
+    BeagleInstanceDetails d;
+    x.inst = beagleCreateInstance(N, 2 * M - N + N, N, S, C, 1, M + 2, K, scaleCount, NULL, 0, pref, req, &d);
+    if (x.inst < 0) return "";
+    x.impl = d.implName;
+    if (rs.threads > 1) chk(beagleSetCPUThreadCount(x.inst, rs.threads), "setCPUThreadCount");
+    chk(beagleSetEigenDecomposition(x.inst, 0, pr.model.evec.data(), pr.model.ivec.data(), pr.model.eval.data()), "setEigen");
+    chk(beagleSetStateFrequencies(x.inst, 0, pr.model.rootFreqs.data()), "setFreqs");
+    chk(beagleSetCategoryRates(x.inst, pr.rates.data()), "setRates");
+    chk(beagleSetCategoryWeights(x.inst, 0, pr.catWeights.data()), "setWeights");
+    chk(beagleSetPatternWeights(x.inst, pr.patternWeights.data()), "setPatternWeights");
+    for (int n = 0; n < N; ++n) {
+        if (!pr.tipStates[n].empty()) {
+            chk(beagleSetTipStates(x.inst, x.buf[n], pr.tipStates[n].data()), "setTipStates");
+            x.tipStatesByBuffer[x.buf[n]] = pr.tipStates[n].data();
+        } else {
+            chk(beagleSetTipPartials(x.inst, x.buf[n], pr.tipPartials[n].data()), "setTipPartials");
+        }
+    }
+    // differential matrices: category c holds r_c Q and r_c^2 Q^2 (the edge-derivative kernels ignore category rates)
+    Vec q((size_t) S * S * K), q2((size_t) S * S * K);
+    const Vec QQ = matmul(pr.model.Q, pr.model.Q, S);
+    for (int c = 0; c < K; ++c) for (int i = 0; i < S * S; ++i) {
+        q[(size_t) c*S*S+i] = pr.rates[c] * pr.model.Q[i];
+        q2[(size_t) c*S*S+i] = pr.rates[c] * pr.rates[c] * QQ[i];
+    }
+    chk(beagleSetDifferentialMatrix(x.inst, x.kQ, q.data()), "setDifferentialMatrix");
+    chk(beagleSetDifferentialMatrix(x.inst, x.kQ2, q2.data()), "setDifferentialMatrix2");
+    if (rs.mode == M_DYNAMIC) { // DYNAMIC initialises every scale buffer to 1.0: zero the cumulatives
+        chk(beagleResetScaleFactors(x.inst, x.cum), "reset cum"); chk(beagleResetScaleFactors(x.inst, x.preCum), "reset preCum");
+    }
+    return x.impl;
+}
+
+struct Eval { double logL = 0.0; Vec g, gsq, g2; };
+
+void setMatrices(Run& x, const Vec& lengths, const std::vector<int>& nodes) {
+    std::vector<int> idx; Vec bl;
+    for (int n : nodes) { idx.push_back(x.mat[n]); bl.push_back(lengths[n]); }
+    chk(beagleUpdateTransitionMatrices(x.inst, 0, idx.data(), NULL, NULL, bl.data(), (int) idx.size()), "updateTransitionMatrices");
+}
+
+void postPass(Run& x, const std::vector<int>& nodes, int second) {
+    const Tree& t = x.pr->tree;
+    std::vector<BeagleOperation> ops;
+    for (int n : nodes) {
+        const int c1 = t.children[n][0], c2 = (t.children[n].size() == 2) ? t.children[n][1] : -1;
+        int w = BEAGLE_OP_NONE, r = BEAGLE_OP_NONE;
+        if (x.rs.mode == M_RAW || x.rs.mode == M_LOG) { if (second == 1) r = x.sPost[n]; else w = x.sPost[n]; }
+        if (x.rs.mode == M_DYNAMIC) {
+            if (second == 2) { w = x.sPost2[n]; r = x.sPost[n]; }
+            else w = r = x.sPost[n];
+        }
+        ops.push_back({x.buf[n], w, r, x.buf[c1], x.mat[c1], c2 < 0 ? BEAGLE_OP_NONE : x.buf[c2], c2 < 0 ? BEAGLE_OP_NONE : x.mat[c2]});
+    }
+    chk(beagleUpdatePartials(x.inst, ops.data(), (int) ops.size(), x.rs.mode == M_DYNAMIC ? x.cum : BEAGLE_OP_NONE), "updatePartials");
+}
+
+int rootCumulative(Run& x, bool rebuild) {
+    const Tree& t = x.pr->tree;
+    switch (x.rs.mode) {
+        case M_RAW: case M_LOG:
+            if (rebuild) {
+                std::vector<int> sc; for (int n : t.postInternal) sc.push_back(x.sPost[n]);
+                chk(beagleResetScaleFactors(x.inst, x.cum), "reset");
+                chk(beagleAccumulateScaleFactors(x.inst, sc.data(), (int) sc.size(), x.cum), "accumulate");
+            }
+            return x.cum;
+        case M_DYNAMIC: return x.cum;
+        case M_AUTO: { // AUTO: the indices are partials buffers and the cumulative is scale buffer 0
+            std::vector<int> b; for (int n : t.postInternal) b.push_back(x.buf[n]);
+            chk(beagleAccumulateScaleFactors(x.inst, b.data(), (int) b.size(), 0), "accumulate AUTO");
+            return 0;
+        }
+        default: return BEAGLE_OP_NONE; // none; ALWAYS ignores it
+    }
+}
+
+void prePass(Run& x, bool inSecond) {
+    const Tree& t = x.pr->tree; const int root = t.root, S = x.pr->model.S, C = x.pr->C, K = x.pr->K;
+    if (x.rs.rootViaSetPartials) {
+        Vec rp((size_t) K * C * S);
+        for (int c = 0; c < K; ++c) for (int p = 0; p < C; ++p) for (int a = 0; a < S; ++a) rp[((size_t) c * C + p) * S + a] = x.pr->model.rootFreqs[a];
+        chk(beagleSetPartials(x.inst, x.preBuf[root], rp.data()), "setPartials(root pre)");
+    } else {
+        const int f0 = 0;
+        chk(beagleSetRootPrePartials(x.inst, &x.preBuf[root], &f0, 1), "setRootPrePartials");
+    }
+    std::vector<BeagleOperation> pre; // BOTTOM: {pre(x), w, r, pre(parent), P_x, post(sibling), P_sibling}
+    for (int n : t.preInternal) for (size_t k = 0; k < t.children[n].size(); ++k) {
+        const int child = t.children[n][k], sib = (t.children[n].size() == 2) ? t.children[n][1 - k] : -1;
+        int w = BEAGLE_OP_NONE, r = BEAGLE_OP_NONE;
+        if ((x.rs.mode == M_RAW || x.rs.mode == M_LOG) && x.rs.preScale) w = x.sPre[child];
+        if ((x.rs.mode == M_RAW || x.rs.mode == M_LOG) && x.rs.preRead && inSecond) { w = BEAGLE_OP_NONE; r = x.sPre[child]; }
+        if (x.rs.mode == M_DYNAMIC) w = r = x.sPre[child];
+        pre.push_back({x.preBuf[child], w, r, x.preBuf[n], x.mat[child], sib < 0 ? BEAGLE_OP_NONE : x.buf[sib], sib < 0 ? BEAGLE_OP_NONE : x.mat[sib]});
+    }
+    // DYNAMIC pre-order calls removeScaleFactors(read, cumulative): give it a private cumulative
+    chk(beagleUpdatePrePartials(x.inst, pre.data(), (int) pre.size(), x.rs.mode == M_DYNAMIC ? x.preCum : BEAGLE_OP_NONE), "updatePrePartials");
+    x.lastPre = pre;
+}
+
+void edgeDerivs(Run& x, Eval& e) {
+    const int B = (int) x.branches.size();
+    std::vector<int> posts, pres, qs(B, x.kQ), q2s(B, x.kQ2);
+    for (int n : x.branches) { posts.push_back(x.buf[n]); pres.push_back(x.preBuf[n]); }
+    const int w0 = 0;
+    e.g.assign(B, 0.0); e.gsq.assign(B, 0.0); e.g2.assign(B, 0.0);
+    chk(beagleCalculateEdgeDerivatives(x.inst, posts.data(), pres.data(), qs.data(), &w0, B, NULL, e.g.data(), e.gsq.data()), "edgeDerivatives Q");
+    chk(beagleCalculateEdgeDerivatives(x.inst, posts.data(), pres.data(), q2s.data(), &w0, B, NULL, e.g2.data(), NULL), "edgeDerivatives Q2");
+}
+
+void rootLL(Run& x, int cum, Eval& e) {
+    const int rootBuf = x.buf[x.pr->tree.root], w0 = 0, f0 = 0;
+    chk(beagleCalculateRootLogLikelihoods(x.inst, &rootBuf, &w0, &f0, &cum, 1, &e.logL), "rootLogLikelihoods");
+}
+
+Eval fullEvaluate(Run& x, const Vec& lengths) {
+    setMatrices(x, lengths, x.pr->nodeOrder);
+    postPass(x, x.pr->tree.postInternal, 0);
+    Eval e;
+    rootLL(x, rootCumulative(x, true), e);
+    prePass(x, false);
+    edgeDerivs(x, e);
+    return e;
+}
+
+std::vector<int> dirtyPath(const Tree& t, const std::vector<int>& changed) {
+    std::set<int> d;
+    for (int c : changed) for (int p = t.parent[c]; p != -1; p = t.parent[p]) d.insert(p);
+    std::vector<int> out; for (int n : t.postInternal) if (d.count(n)) out.push_back(n);
+    return out;
+}
+
+Eval secondEvaluate(Run& x, const Vec& lengths1, const std::vector<int>& changed) {
+    setMatrices(x, lengths1, changed);
+    const std::vector<int> dirty = dirtyPath(x.pr->tree, changed);
+    postPass(x, dirty, x.rs.second);
+    if (x.rs.mode == M_DYNAMIC && x.rs.second == 2) for (int n : dirty) std::swap(x.sPost[n], x.sPost2[n]);
+    Eval e;
+    rootLL(x, rootCumulative(x, false), e);
+    prePass(x, true);
+    edgeDerivs(x, e);
+    return e;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// metrics (NaN-safe: a non-finite entry is an infinite error)
+// ---------------------------------------------------------------------------------------------------------------------
+double maxAbs(const Vec& a) { double m = 0.0; for (double v : a) m = std::max(m, std::fabs(v)); return m; }
+bool allFinite(const Vec& a) { for (double v : a) if (!std::isfinite(v)) return false; return true; }
+double relDiff(const Vec& a, const Vec& b) { // max |a - b| / max |b|
+    if (a.size() != b.size() || !allFinite(a) || !allFinite(b)) return INFINITY;
+    double e = 0.0; for (size_t i = 0; i < a.size(); ++i) e = std::max(e, std::fabs(a[i] - b[i]));
+    const double s = maxAbs(b); return s > 0 ? e / s : e;
+}
+double relDiffScaled(const Vec& a, const Vec& b, const Vec& absRef) { // max |a - b| / max(max |b|, max absRef)
+    if (a.size() != b.size() || !allFinite(a) || !allFinite(b)) return INFINITY;
+    double e = 0.0; for (size_t i = 0; i < a.size(); ++i) e = std::max(e, std::fabs(a[i] - b[i]));
+    const double s = std::max(maxAbs(b), maxAbs(absRef)); return s > 0 ? e / s : e;
+}
+double relScalar(double a, double b) { return (std::isfinite(a) && std::isfinite(b)) ? std::fabs(a - b) / std::max(1e-300, std::fabs(b)) : INFINITY; }
+
+// client order (branch b <-> node branches[b]) to canonical node order (pr.nodeOrder)
+std::vector<int> nodePositions(const Problem& pr, const std::vector<int>& branches) {
+    std::map<int, int> pos; for (size_t i = 0; i < pr.nodeOrder.size(); ++i) pos[pr.nodeOrder[i]] = (int) i;
+    std::vector<int> out; for (int n : branches) out.push_back(pos[n]);
+    return out;
+}
+Vec toNodeOrderH(const Problem& pr, const std::vector<int>& branches, const Vec& H) {
+    const int B = (int) branches.size(); const std::vector<int> p = nodePositions(pr, branches);
+    Vec out((size_t) B * B);
+    for (int i = 0; i < B; ++i) for (int j = 0; j < B; ++j) out[(size_t) p[i] * B + p[j]] = H[(size_t) i * B + j];
+    return out;
+}
+Vec toNodeOrderV(const Problem& pr, const std::vector<int>& branches, const Vec& v) {
+    const std::vector<int> p = nodePositions(pr, branches);
+    Vec out(v.size()); for (size_t i = 0; i < v.size(); ++i) out[p[i]] = v[i];
+    return out;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// one run: an instance in one scaling mode, evaluated, R5 computed from its stored buffers, compared with the references
+// ---------------------------------------------------------------------------------------------------------------------
+struct Tol { double logL, grad, h1, r3, r2, r4, gradBeagle, scaled, block; };
+const Tol kTolDouble = {1e-12, 1e-11, 1e-10, 1e-11, 1e-6, 1e-7, 1e-12, 1e-10, 1e-13};
+const Tol kTolSingle = {-1, 1e-5, 1e-5, 1e-5, -1, -1, 1e-5, 1e-5, 1e-6};   // -1: not checked
+
+struct Context {
+    const Problem* pr = nullptr; ImplSpec is{};
+    Vec t0, t1; std::vector<int> changed;                 // lengths of the first and second evaluation
+    const HostResult* R1_0 = nullptr; const HostResult* R1_1 = nullptr;   // node order; nullptr: no R1 (deep trees)
+    const Vec* Hscaled0 = nullptr; const Vec* Hscaled1 = nullptr;         // node order: R5 in a reference mode
+    std::vector<int> r2cols;                              // node-order columns for R2 / R4 (empty: 3 spread columns)
+    bool logLValid = true;                                // false: BEAGLE's log L is known wrong in this mode (§8 #7)
+    int blockSize = 4;
+    double h = 1e-5;
+};
+
+struct Metrics {
+    bool ran = false, implOk = false; std::string impl, why;
+    std::map<std::string, double> err;    // metric -> error
+    int rescaled = 0, beagleErrors = 0;
+    Vec Hnode;
+};
+
+Metrics runOne(const Context& cx, const RunSpec& rs, uint64_t seed) {
+    const Problem& pr = *cx.pr; const int B = (int) pr.nodeOrder.size(), C = pr.C, K = pr.K, S = pr.model.S;
+    const Tol& tol = cx.is.single ? kTolSingle : kTolDouble;
+    Metrics mt;
+    const int errors0 = gBeagleErrors;
+    Run x;
+    mt.impl = setup(x, pr, cx.is, rs, seed);
+    if (mt.impl.empty()) { mt.why = "no instance"; return mt; }
+    mt.ran = true; mt.implOk = (mt.impl == cx.is.name);
+    Eval e = fullEvaluate(x, cx.t0);
+    const Vec* tlen = &cx.t0;
+    if (rs.second) { e = secondEvaluate(x, cx.t1, cx.changed); tlen = &cx.t1; }
+    const HostResult* R1 = rs.second ? cx.R1_1 : cx.R1_0;
+    const Vec* Hscaled = rs.second ? cx.Hscaled1 : cx.Hscaled0;
+
+    // R5 on the stored buffers; the pre-order ops are passed in scrambled order
+    std::vector<int> posts, pres, qs(B, x.kQ);
+    for (int n : x.branches) { posts.push_back(x.buf[n]); pres.push_back(x.preBuf[n]); }
+    std::vector<BeagleOperation> ops = x.lastPre;
+    Rng orng(seed + 99u); orng.shuffle(ops);
+    R5Out r5, r5one;
+    if (hostEdgeHessian(x.inst, S, K, C, pr.catWeights.data(), pr.patternWeights.data(), posts.data(), pres.data(), qs.data(), B,
+                        ops.data(), (int) ops.size(), x.tipStatesByBuffer, cx.blockSize, r5) != BEAGLE_SUCCESS) {
+        mt.why = "R5 topology: " + r5.err; beagleFinalizeInstance(x.inst); return mt;
+    }
+    hostEdgeHessian(x.inst, S, K, C, pr.catWeights.data(), pr.patternWeights.data(), posts.data(), pres.data(), qs.data(), B,
+                    ops.data(), (int) ops.size(), x.tipStatesByBuffer, C, r5one);
+    mt.rescaled = r5.rescaledNodes;
+    mt.Hnode = toNodeOrderH(pr, x.branches, r5.H);
+    const Vec gradNode = toNodeOrderV(pr, x.branches, r5.grad), bgNode = toNodeOrderV(pr, x.branches, e.g);
+
+    auto put = [&](const char* name, double v, double t) { if (t >= 0) mt.err[name] = v / t; }; // stored as error / tolerance
+    double sym = 0.0;
+    for (int i = 0; i < B; ++i) for (int j = 0; j < B; ++j) {
+        const double a = r5.H[(size_t) i*B+j], b = r5.H[(size_t) j*B+i];
+        if (!(a == b)) sym = INFINITY;
+    }
+    mt.err["sym"] = sym;
+    put("block", relDiff(r5one.H, r5.H), tol.block);
+    put("R5grad-BEAGLE", R1 ? relDiffScaled(gradNode, bgNode, R1->gAbs) : relDiff(r5.grad, e.g), tol.gradBeagle);
+    if (R1) {
+        if (cx.logLValid) put("logL-R1", relScalar(e.logL, R1->logL), tol.logL);
+        put("H-R1", relDiffScaled(mt.Hnode, R1->H, R1->HAbs), tol.h1);
+        put("R5grad-R1", relDiffScaled(gradNode, R1->grad, R1->gAbs), tol.grad);
+        put("BEAGLEgrad-R1", relDiffScaled(bgNode, R1->grad, R1->gAbs), tol.grad);
+    }
+    { Vec hd(B), r3(B); for (int b = 0; b < B; ++b) { hd[b] = r5.H[(size_t) b*B+b]; r3[b] = e.g2[b] - e.gsq[b]; } put("diag-R3", relDiff(hd, r3), tol.r3); }
+    if (Hscaled) put("scaled-ref", relDiff(mt.Hnode, *Hscaled), tol.scaled);
+
+    // R2 and R4 (central differences; these re-evaluate and overwrite the instance state)
+    if (tol.r2 >= 0) {
+        std::vector<int> cols = cx.r2cols;
+        if (cols.empty()) { cols = {0, B / 2, B - 1}; cols.erase(std::unique(cols.begin(), cols.end()), cols.end()); }
+        const std::vector<int> pos = nodePositions(pr, x.branches);
+        Vec hostCols, r2; double r4 = 0.0;
+        for (int col : cols) {
+            const int n = pr.nodeOrder[col];
+            int bc = 0; while (x.branches[bc] != n) ++bc;
+            Vec lp = *tlen, lm = *tlen; lp[n] += cx.h; lm[n] -= cx.h;
+            const Eval ep = fullEvaluate(x, lp), em = fullEvaluate(x, lm);
+            for (int bj = 0; bj < B; ++bj) { r2.push_back((ep.g[bj] - em.g[bj]) / (2 * cx.h)); hostCols.push_back(mt.Hnode[(size_t) pos[bj] * B + col]); }
+            // |FD - g| / max(1, |g|) <= tol, plus the rounding floor of differencing log L, a sum over C patterns:
+            // (4 + sqrt(C)) ulps of |log L| / h
+            const double fd = (ep.logL - em.logL) / (2 * cx.h);
+            const double floor = (4.0 + std::sqrt((double) C)) * 1.1e-16 * std::fabs(e.logL) / cx.h;
+            const double d = std::fabs(fd - e.g[bc]) / (tol.r4 * std::max(1.0, std::fabs(e.g[bc])) + floor);
+            r4 = std::isfinite(d) ? std::max(r4, d) : INFINITY;
+        }
+        put("H-R2", relDiff(hostCols, r2), tol.r2);
+        if (cx.logLValid) mt.err["grad-R4"] = r4; // already error / tolerance
+    }
+    beagleFinalizeInstance(x.inst);
+    mt.beagleErrors = gBeagleErrors - errors0;
+    return mt;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// reporting
+// ---------------------------------------------------------------------------------------------------------------------
+int gRuns = 0, gFailures = 0;
+std::map<std::string, double> gWorst;        // "impl|metric" -> worst error / tolerance
+std::vector<std::string> gImplOrder;
+
+// Checks a run; extra conditions (e.g. "rescaling happened") are passed as (name, ok) pairs.
+void report(const std::string& section, const std::string& prob, const RunSpec& rs, const ImplSpec& is, const Metrics& m,
+            const std::vector<std::pair<std::string, bool>>& extra = {}) {
+    ++gRuns;
+    std::string bad;
+    if (!m.ran) bad = m.why;
+    else {
+        if (!m.implOk) bad += " implName=" + m.impl;
+        if (!m.why.empty()) bad += " " + m.why;
+        if (m.beagleErrors) bad += " beagleErrors=" + std::to_string(m.beagleErrors);
+        for (const auto& kv : m.err) if (!(kv.second <= 1.0)) bad += " " + kv.first;
+        for (const auto& ex : extra) if (!ex.second) bad += " " + ex.first;
+    }
+    if (std::find(gImplOrder.begin(), gImplOrder.end(), is.name) == gImplOrder.end()) gImplOrder.push_back(is.name);
+    for (const auto& kv : m.err) { double& w = gWorst[std::string(is.name) + "|" + kv.first]; w = std::max(w, std::isnan(kv.second) ? INFINITY : kv.second); }
+    if (!bad.empty()) ++gFailures;
+    if (!bad.empty() || gVerbose) {
+        printf("%-7s %-22s %-26s %-28s rescaled %3d", section.c_str(), is.name, prob.c_str(), rs.label().c_str(), m.rescaled);
+        for (const auto& kv : m.err) printf("  %s %.2g", kv.first.c_str(), kv.second);
+        for (const auto& ex : extra) printf("  %s %s", ex.first.c_str(), ex.second ? "ok" : "FAILED");
+        printf("%s%s\n", bad.empty() ? "" : "  FAIL:", bad.c_str());
+    }
+}
+
+// sets t1 / changed for a dirty-path second evaluation: three random branches rescaled by 0.6..1.6
+void pickSecond(Context& cx, uint64_t seed) {
+    Rng rng(seed * 7u + 1u);
+    std::vector<int> nodes = cx.pr->nodeOrder; rng.shuffle(nodes);
+    cx.t1 = cx.t0;
+    cx.changed.assign(nodes.begin(), nodes.begin() + std::min<size_t>(3, nodes.size()));
+    for (int n : cx.changed) cx.t1[n] *= rng.uniform(0.6, 1.6);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "-v") gVerbose = true;
+
+    // the six dense CPU classes (HESSIAN_PLAN.md section 6.2); the SSE plugin is optional
+    std::vector<ImplSpec> impls = {
+        {"CPU-Double",            5, BEAGLE_FLAG_VECTOR_NONE, false},
+        {"CPU-4State-Double",     4, BEAGLE_FLAG_VECTOR_NONE, false},
+#ifdef HESSIANTEST_HAVE_SSE
+        {"CPU-4State-SSE-Double", 4, BEAGLE_FLAG_VECTOR_SSE,  false},
+        {"CPU-SSE-Double",        5, BEAGLE_FLAG_VECTOR_SSE,  false},
+        {"CPU-SSE-Double",        6, BEAGLE_FLAG_VECTOR_SSE,  false},
+#endif
+        {"CPU-Single",            5, BEAGLE_FLAG_VECTOR_NONE, true},
+        {"CPU-4State-Single",     4, BEAGLE_FLAG_VECTOR_NONE, true},
+    };
+    {   // skip (77) only if no CPU instance can be created at all
+        BeagleInstanceDetails d; // returnInfo must not be NULL
+        int inst = beagleCreateInstance(2, 3, 2, 5, 1, 1, 2, 1, 0, NULL, 0, 0,
+                                        BEAGLE_FLAG_PROCESSOR_CPU | BEAGLE_FLAG_PRECISION_DOUBLE | BEAGLE_FLAG_VECTOR_NONE, &d);
+        if (inst < 0) { printf("hessiantest: no CPU instance could be created; skipped\n"); return 77; }
+        beagleFinalizeInstance(inst);
+    }
+
+    // single-thread scaling variants; MANUAL-LOG read-only reuse (§8 #5) and DYNAMIC with write = NONE (§8 #8) excluded
+    std::vector<RunSpec> modes;
+    auto add = [&](Mode m, bool pre, int second, bool preRead = false) {
+        RunSpec r; r.mode = m; r.preScale = pre; r.second = second; r.preRead = preRead; modes.push_back(r); };
+    add(M_NONE, false, 0);
+    add(M_RAW, true, 0); add(M_RAW, false, 0); add(M_LOG, true, 0); add(M_LOG, false, 0);
+    add(M_ALWAYS, false, 0); add(M_AUTO, false, 0); add(M_DYNAMIC, false, 0);
+    add(M_NONE, false, 1); add(M_DYNAMIC, false, 1); add(M_DYNAMIC, false, 2);
+    add(M_RAW, true, 1); add(M_RAW, false, 1); add(M_RAW, true, 1, true);
+
+    std::map<std::string, Vec> doubleH;   // problem key -> R5 H of the unscaled double run (single vs double check)
+    // BEAGLE has no DYNAMIC 4-state class without SSE: it falls back to CPU-Double / CPU-Single, which run DYNAMIC anyway
+    auto skipMode = [](const ImplSpec& is, const RunSpec& rs) {
+        return rs.mode == M_DYNAMIC && is.vector == BEAGLE_FLAG_VECTOR_NONE && is.S == 4;
+    };
+
+    // ---- small trees: every class x K = 1..4 x {random 8 tips, canonical indices / caterpillar 9 tips, shuffled
+    //      indices and branch order, root prior through setPartials} x {plain, tiny partials tips}; C = 17 ----
+    for (const ImplSpec& is : impls) for (int K = 1; K <= 4; ++K) for (int tk = 0; tk < 2; ++tk) for (int tiny = 0; tiny < (is.single ? 1 : 2); ++tiny) {
+        const ProblemSpec ps{is.S, tk ? 9 : 8, 17, K, (K % 2) == 1, tk == 1, tiny == 1, 1.0, 1000u + 37u * is.S + 11u * K + 5u * tk + 3u * tiny, 0, false};
+        const Problem pr = makeProblem(ps);
+        Context cx; cx.pr = &pr; cx.is = is; cx.h = 1e-5; cx.t0 = pr.tree.length;
+        pickSecond(cx, ps.seed);
+        const HostResult R1_0 = hostReference(pr, cx.t0, pr.nodeOrder), R1_1 = hostReference(pr, cx.t1, pr.nodeOrder);
+        cx.R1_0 = &R1_0; cx.R1_1 = &R1_1;
+        RunSpec base; base.shuffle = (tk == 1); base.rootViaSetPartials = (tk == 1);
+        Context c1 = cx; c1.t0 = cx.t1; c1.R1_0 = &R1_1;
+        const Metrics m0 = runOne(cx, base, ps.seed), m1 = runOne(c1, base, ps.seed + 1);
+        cx.Hscaled0 = &m0.Hnode; cx.Hscaled1 = &m1.Hnode;
+        char prob[64]; snprintf(prob, sizeof prob, "%s S=%d K=%d%s%s", tk ? "cat9" : "rnd8", is.S, K, ps.complexModel ? " nonrev" : " rev", tiny ? " tiny" : "");
+        char key[64]; snprintf(key, sizeof key, "%d|%d|%d", is.S, K, tk);
+        std::vector<std::pair<std::string, bool>> extra;
+        if (!is.single && !tiny && !doubleH.count(key)) doubleH[key] = m0.Hnode;
+        if (is.single && doubleH.count(key)) extra.push_back({"single-vs-double", relDiff(m0.Hnode, doubleH[key]) <= 1e-4});
+        report("small", prob, base, is, m0, extra);
+        for (RunSpec rs : modes) {
+            if ((rs.mode == M_NONE && !rs.second) || skipMode(is, rs)) continue; // m0 above
+            rs.shuffle = base.shuffle; rs.rootViaSetPartials = base.rootViaSetPartials;
+            const Metrics m = runOne(cx, rs, ps.seed);
+            std::vector<std::pair<std::string, bool>> ex;
+            if ((rs.mode == M_RAW || rs.mode == M_LOG || rs.mode == M_ALWAYS) && !rs.second) ex.push_back({"no-rescaling", m.rescaled > 0});
+            report("small", prob, rs, is, m, ex);
+        }
+    }
+
+    // ---- degree-2 nodes: three inside the tree, and on the random tree a degree-2 root ----
+    for (const ImplSpec& is : impls) {
+        if (is.S == 6 || std::string(is.name) == "CPU-4State-Double") continue;
+        for (int tk = 0; tk < 2; ++tk) {
+            const ProblemSpec ps{is.S, tk ? 9 : 8, 17, 3, true, tk == 1, false, 1.0, 9000u + 13u * is.S + 5u * tk, 3, tk == 0};
+            const Problem pr = makeProblem(ps);
+            Context cx; cx.pr = &pr; cx.is = is; cx.t0 = pr.tree.length;
+            pickSecond(cx, ps.seed);
+            const HostResult R1_0 = hostReference(pr, cx.t0, pr.nodeOrder), R1_1 = hostReference(pr, cx.t1, pr.nodeOrder);
+            cx.R1_0 = &R1_0; cx.R1_1 = &R1_1;
+            RunSpec base; base.shuffle = (tk == 1); base.rootViaSetPartials = (tk == 1);
+            Context c1 = cx; c1.t0 = cx.t1; c1.R1_0 = &R1_1;
+            const Metrics m0 = runOne(cx, base, ps.seed), m1 = runOne(c1, base, ps.seed + 1);
+            cx.Hscaled0 = &m0.Hnode; cx.Hscaled1 = &m1.Hnode;
+            char prob[64]; snprintf(prob, sizeof prob, "%s+3deg2%s S=%d K=3", tk ? "cat9" : "rnd8", tk ? "" : "+root", is.S);
+            report("deg2", prob, base, is, m0);
+            for (RunSpec rs : modes) {
+                if ((rs.mode == M_NONE && !rs.second) || skipMode(is, rs)) continue;
+                rs.shuffle = base.shuffle; rs.rootViaSetPartials = base.rootViaSetPartials;
+                report("deg2", prob, rs, is, runOne(cx, rs, ps.seed));
+            }
+        }
+    }
+
+    // ---- tiny trees: N = 2 (a cherry, reversible with a stationary root) and N = 1 under a degree-2 root (count = 1;
+    //      non-reversible, since with a stationary root pi^T P = pi^T makes L independent of the branch) ----
+    for (const ImplSpec& is : impls) for (int N : {2, 1}) {
+        const ProblemSpec ps{is.S, N, 9, 2, N == 1, false, false, 1.0, 3000u + 7u * is.S + N, 0, N == 1};
+        const Problem pr = makeProblem(ps);
+        Context cx; cx.pr = &pr; cx.is = is; cx.t0 = pr.tree.length;
+        pickSecond(cx, ps.seed);
+        const HostResult R1_0 = hostReference(pr, cx.t0, pr.nodeOrder), R1_1 = hostReference(pr, cx.t1, pr.nodeOrder);
+        cx.R1_0 = &R1_0; cx.R1_1 = &R1_1;
+        RunSpec base;
+        Context c1 = cx; c1.t0 = cx.t1; c1.R1_0 = &R1_1;
+        const Metrics m0 = runOne(cx, base, ps.seed), m1 = runOne(c1, base, ps.seed + 1);
+        cx.Hscaled0 = &m0.Hnode; cx.Hscaled1 = &m1.Hnode;
+        char prob[64]; snprintf(prob, sizeof prob, "%s S=%d K=2", N == 2 ? "cherry" : "1tip+root", is.S);
+        report("tiny", prob, base, is, m0);
+        for (RunSpec rs : modes) {
+            if ((rs.mode == M_NONE && !rs.second) || skipMode(is, rs)) continue;
+            report("tiny", prob, rs, is, runOne(cx, rs, ps.seed));
+        }
+    }
+
+    // ---- CPU threads (THREADING_CPP, 4 threads, auto-partitioned patterns). AUTO is excluded (§8 #6); under ALWAYS and
+    //      DYNAMIC BEAGLE's own threaded log L is wrong (§8 #7), so log L checks are skipped there ----
+    {
+        std::vector<ImplSpec> tImpls = {impls[0]};
+#ifdef HESSIANTEST_HAVE_SSE
+        tImpls.push_back({"CPU-4State-SSE-Double", 4, BEAGLE_FLAG_VECTOR_SSE, false});
+#endif
+        for (size_t ti = 0; ti < tImpls.size(); ++ti) {
+            const ImplSpec& is = tImpls[ti];
+            const ProblemSpec ps{is.S, 8, ti ? 1024 : 333, ti ? 1 : 2, true, false, true, 1.0, 4242u + ti, 0, false};
+            const Problem pr = makeProblem(ps);
+            Context cx; cx.pr = &pr; cx.is = is; cx.t0 = pr.tree.length; cx.blockSize = 64;
+            pickSecond(cx, ps.seed);
+            const HostResult R1_0 = hostReference(pr, cx.t0, pr.nodeOrder), R1_1 = hostReference(pr, cx.t1, pr.nodeOrder);
+            cx.R1_0 = &R1_0; cx.R1_1 = &R1_1;
+            RunSpec base;
+            Context c1 = cx; c1.t0 = cx.t1; c1.R1_0 = &R1_1;
+            const Metrics m0 = runOne(cx, base, ps.seed), m1 = runOne(c1, base, ps.seed + 1);
+            cx.Hscaled0 = &m0.Hnode; cx.Hscaled1 = &m1.Hnode;
+            char prob[64]; snprintf(prob, sizeof prob, "rnd8 S=%d K=%d C=%d tiny", is.S, pr.K, pr.C);
+            for (RunSpec rs : modes) {
+                if (rs.mode == M_AUTO) continue;
+                rs.threads = 4;
+                Context cr = cx; cr.logLValid = !(rs.mode == M_ALWAYS || rs.mode == M_DYNAMIC);
+                report("threads", prob, rs, is, runOne(cr, rs, ps.seed));
+            }
+        }
+    }
+
+    // ---- a deep tree whose unscaled likelihood underflows (no R1): R5 in every scaled mode against R5 in MANUAL-RAW with
+    //      pre-order rescaling, plus R2 / R4 columns and the R3 diagonal; AUTO must actually rescale here ----
+    {
+        const ImplSpec is = impls[0];
+        const ProblemSpec ps{20, 400, 3, 2, false, false, false, 6.0, 777u, 0, false};
+        const Problem pr = makeProblem(ps);
+        Context cx; cx.pr = &pr; cx.is = is; cx.t0 = pr.tree.length; cx.blockSize = 2;
+        const int B = (int) pr.nodeOrder.size();
+        cx.r2cols = {0, B / 2, B - 1};
+        RunSpec ref; ref.mode = M_RAW; ref.preScale = true;
+        const Metrics mref = runOne(cx, ref, ps.seed);
+        report("deep", "rnd400 S=20 K=2 x6", ref, is, mref, {{"no-rescaling", mref.rescaled > 0}});
+        cx.Hscaled0 = &mref.Hnode;
+        for (Mode md : {M_RAW, M_LOG, M_ALWAYS, M_AUTO, M_DYNAMIC}) {
+            RunSpec rs; rs.mode = md; rs.preScale = (md == M_LOG);
+            const Metrics m = runOne(cx, rs, ps.seed);
+            report("deep", "rnd400 S=20 K=2 x6", rs, is, m, {{"no-rescaling", m.rescaled > 0}});
+        }
+    }
+
+    printf("\nworst error / tolerance per class (<= 1 passes; 0 for sym means bitwise symmetric):\n%-22s", "class");
+    std::set<std::string> metrics; for (const auto& kv : gWorst) metrics.insert(kv.first.substr(kv.first.find('|') + 1));
+    for (const auto& mname : metrics) printf(" %14s", mname.c_str());
+    printf("\n");
+    for (const auto& impl : gImplOrder) {
+        printf("%-22s", impl.c_str());
+        for (const auto& mname : metrics) {
+            auto it = gWorst.find(impl + "|" + mname);
+            if (it == gWorst.end()) printf(" %14s", "-"); else printf(" %14.2g", it->second);
+        }
+        printf("\n");
+    }
+    printf("\nhessiantest: %d run(s), %d failure(s), BEAGLE call errors %d\n", gRuns, gFailures, gBeagleErrors);
+    return (gFailures || gBeagleErrors) ? 1 : 0;
+}
