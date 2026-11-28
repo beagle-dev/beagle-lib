@@ -4839,6 +4839,17 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::upPartials(bool byPartition,
             scalingFactors = gScaleBuffers[readScalingIndex];
         }
 
+        // The fixed-scaling kernels divide by the stored factor. With BEAGLE_FLAG_SCALERS_LOG the buffer holds
+        // log factors (rescalePartials stores log(max)), so reuse needs the exponentiated factors.
+        std::vector<REALTYPE> expScalingFactors;
+        if (rescale == 0 && (kFlags & BEAGLE_FLAG_SCALERS_LOG)) {
+            expScalingFactors.assign(kPaddedPatternCount, REALTYPE(1.0));
+            for (int k = startPattern; k < endPattern; k++) {
+                expScalingFactors[k] = exp(scalingFactors[k]);
+            }
+            scalingFactors = expScalingFactors.data();
+        }
+
         if (DEBUGGING_OUTPUT) {
             std::cerr << "Rescale= " << rescale << " writeIndex= " << writeScalingIndex
                      << " readIndex = " << readScalingIndex << "\n";

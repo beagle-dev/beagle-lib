@@ -15,8 +15,8 @@
 // with missing states (also where every pre-order partial has q[0] = 0, with dense host-set transition matrices),
 // tiny partials tips, an all-missing column, a zero pattern weight, a rate-0 and a weight-0
 // category, reversible and non-reversible Q, degree-2 nodes (also at the root), N = 1 and N = 2, CPU threads, and a deep
-// tree whose unscaled likelihood underflows. Known library bugs are avoided (HESSIAN_PLAN.md section 8): MANUAL-LOG
-// read-only reuse (#5), threaded AUTO (#6), threaded ALWAYS / DYNAMIC log L (#7), DYNAMIC with write = NONE (#8).
+// tree whose unscaled likelihood underflows. Known library bugs are avoided (HESSIAN_PLAN.md section 8):
+// threaded AUTO (#6), threaded ALWAYS / DYNAMIC log L (#7), DYNAMIC with write = NONE (#8).
 //
 // Random numbers come from splitmix64, so every platform tests identical data. Every metric is NaN-safe: a non-finite
 // value counts as an infinite error.
@@ -1102,7 +1102,7 @@ int main(int argc, char** argv) {
         beagleFinalizeInstance(inst);
     }
 
-    // single-thread scaling variants; MANUAL-LOG read-only reuse (§8 #5) and DYNAMIC with write = NONE (§8 #8) excluded
+    // single-thread scaling variants; DYNAMIC with write = NONE (§8 #8) is excluded
     std::vector<RunSpec> modes;
     auto add = [&](Mode m, bool pre, int second, bool preRead = false) {
         RunSpec r; r.mode = m; r.preScale = pre; r.second = second; r.preRead = preRead; modes.push_back(r); };
@@ -1111,6 +1111,7 @@ int main(int argc, char** argv) {
     add(M_ALWAYS, false, 0); add(M_AUTO, false, 0); add(M_DYNAMIC, false, 0);
     add(M_NONE, false, 1); add(M_DYNAMIC, false, 1); add(M_DYNAMIC, false, 2);
     add(M_RAW, true, 1); add(M_RAW, false, 1); add(M_RAW, true, 1, true);
+    add(M_LOG, true, 1); add(M_LOG, false, 1);
 
     std::map<std::string, Vec> doubleH;   // problem key -> R5 H of the unscaled double run (single vs double check)
     // BEAGLE has no DYNAMIC 4-state class without SSE: it falls back to CPU-Double / CPU-Single, which run DYNAMIC anyway
