@@ -202,6 +202,9 @@ if(BUILD_SPECTRAL)
             ${CMAKE_DL_LIBS})
     add_test(gpuspectraltest gpuspectraltest)
     set_tests_properties(gpuspectraltest PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(gpudensetest gpuspectraltest --dense)
+    add_test(gpudensetest-fused gpuspectraltest --dense --fused)
+    set_tests_properties(gpudensetest gpudensetest-fused PROPERTIES SKIP_RETURN_CODE 77)
 
     # spectral adjoint gradients against finite differences on the CPU (17 and 56 states), and on a GPU against the CPU
     target_link_libraries(adjointtest4 hmsbeagle-cpu-spectral)
@@ -400,10 +403,15 @@ foreach(GPU_PLUGIN hmsbeagle-opencl hmsbeagle-opencl-spectral hmsbeagle-cuda hms
 endforeach()
 if(ALL_GPU_PLUGIN_DIRS)
 	string(REPLACE ";" ":" ALL_GPU_PLUGIN_DIRS "${ALL_GPU_PLUGIN_DIRS}")
-	foreach(GPU_TEST buffergrowthtest-gpu gpuspectraltest gpuspectraldensetest adjointtest4-gpu bastav5test-gpu)
+	foreach(GPU_TEST buffergrowthtest-gpu gpuspectraltest gpudensetest gpudensetest-fused gpuspectraldensetest adjointtest4-gpu bastav5test-gpu)
 		if(TEST ${GPU_TEST})
 			set_property(TEST ${GPU_TEST} APPEND PROPERTY ENVIRONMENT
 				"DYLD_LIBRARY_PATH=${ALL_GPU_PLUGIN_DIRS}" "LD_LIBRARY_PATH=${ALL_GPU_PLUGIN_DIRS}")
 		endif()
 	endforeach()
+	if(TEST gpudensetest-fused AND TARGET hmsbeagle-opencl-fused)
+		get_target_property(GPU_PLUGIN_DIR hmsbeagle-opencl-fused BINARY_DIR)
+		set_property(TEST gpudensetest-fused PROPERTY ENVIRONMENT
+			"DYLD_LIBRARY_PATH=${GPU_PLUGIN_DIR}:${ALL_GPU_PLUGIN_DIRS}" "LD_LIBRARY_PATH=${GPU_PLUGIN_DIR}:${ALL_GPU_PLUGIN_DIRS}")
+	endif()
 endif()

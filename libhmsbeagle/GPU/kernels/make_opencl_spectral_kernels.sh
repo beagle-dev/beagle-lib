@@ -24,6 +24,7 @@ cat $srcdir/kernelsAll.cu          | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 
 cat $srcdir/kernels4.cu            | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLSpectral_kernels.h
 cat $srcdir/kernels4Derivatives.cu  | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLSpectral_kernels.h
 cat $srcdir/kernelsSpectralIfDef4.cu| sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLSpectral_kernels.h
+cat $srcdir/kernelsAdjoint4.cu | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLSpectral_kernels.h
 echo "\"" >> BeagleOpenCLSpectral_kernels.h
 
 #
@@ -38,6 +39,8 @@ for s in $STATE_COUNT_LIST; do
     cat $srcdir/kernelsX.cu             | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLSpectral_kernels.h
     cat $srcdir/kernelsXDerivatives.cu  | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLSpectral_kernels.h
     cat $srcdir/kernelsSpectralIfDef.cu | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLSpectral_kernels.h
+    cat $srcdir/kernelsAdjoint.cu | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLSpectral_kernels.h
+    cat $srcdir/kernelsSpectralFused.cu | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLSpectral_kernels.h
     echo "\"" >> BeagleOpenCLSpectral_kernels.h
 done
 
@@ -52,6 +55,7 @@ cat $srcdir/kernelsAll.cu          | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 
 cat $srcdir/kernels4.cu            | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLSpectral_kernels.h
 cat $srcdir/kernels4Derivatives.cu  | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLSpectral_kernels.h
 cat $srcdir/kernelsSpectralIfDef4.cu| sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLSpectral_kernels.h
+cat $srcdir/kernelsAdjoint4.cu | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLSpectral_kernels.h
 echo "\"" >> BeagleOpenCLSpectral_kernels.h
 
 #
@@ -67,5 +71,7 @@ for s in $STATE_COUNT_LIST; do
     cat $srcdir/kernelsX.cu             | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLSpectral_kernels.h
     cat $srcdir/kernelsXDerivatives.cu  | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLSpectral_kernels.h
     cat $srcdir/kernelsSpectralIfDef.cu | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLSpectral_kernels.h
+    cat $srcdir/kernelsAdjoint.cu | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLSpectral_kernels.h
+    cat $srcdir/kernelsSpectralFused.cu | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLSpectral_kernels.h
     echo "\"" >> BeagleOpenCLSpectral_kernels.h
 done

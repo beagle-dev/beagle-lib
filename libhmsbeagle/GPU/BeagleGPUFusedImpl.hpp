@@ -197,19 +197,37 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::updatePartials(const int* operations
     if (rc != BEAGLE_SUCCESS) return rc;
     if (operationCount == 0) return BEAGLE_SUCCESS;
 
-    GPUInterface* gpuIf = this->gpu;
-
     // the operations by level of their forest, when the call allows it and gains from it
-    bool levels = fFusedLevels && cumulativeScalingIndex == BEAGLE_OP_NONE &&
+    const bool levels = fFusedLevels && cumulativeScalingIndex == BEAGLE_OP_NONE &&
         hLevelScheduler.update(operations, operationCount, BEAGLE_OP_COUNT, 0, hLevelSchedule) &&
         (kLevelsMode == 1 || takesLevels(operationCount, hLevelSchedule.phaseCount()));
+    std::vector<int>& order = hFusedOrder;
+    if (levels) {
+        order.resize(operationCount);
+        for (int op = 0; op < operationCount; op++)
+            order[op] = hLevelSchedule.steps[op].op;
+    }
+    return launchFused(operations, operationCount, cumulativeScalingIndex, levels ? &hLevelSchedule.phaseStart : NULL, order);
+}
+
+/* One launch of a call's operations: in list order, or (levelStart, the first position in order of each level and their number
+ * at the end) by level. */
+BEAGLE_GPU_TEMPLATE
+int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::launchFused(const int* operations,
+                                                         int operationCount,
+                                                         int cumulativeScalingIndex,
+                                                         const std::vector<int>* levelStart,
+                                                         const std::vector<int>& order) {
+    GPUInterface* gpuIf = this->gpu;
+    const bool levels = (levelStart != NULL);
+    const int levelCount = levels ? (int) levelStart->size() - 1 : 0;
     // the level table's head: the first operation of each level, padded to whole records
-    const int headRecords = levels ? (hLevelSchedule.phaseCount() + 1 + kOpTableWords - 1) / kOpTableWords : 0;
+    const int headRecords = levels ? (levelCount + 1 + kOpTableWords - 1) / kOpTableWords : 0;
 
     unsigned int* table = reserveOpTable(headRecords + operationCount);
     if (levels)
         for (size_t p = 0; p < (size_t) headRecords * kOpTableWords; p++)
-            table[p] = p < hLevelSchedule.phaseStart.size() ? (unsigned int) hLevelSchedule.phaseStart[p] : 0;
+            table[p] = p < levelStart->size() ? (unsigned int) (*levelStart)[p] : 0;
 
     // the offsets are read on every call: ensureBufferCounts and pattern resorting move the pools
     const unsigned int matrixStride = this->getMatrixStrideElements();
@@ -268,7 +286,7 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::updatePartials(const int* operations
         r[7] = scaleOff;
     };
     for (int op = 0; op < operationCount; op++) {
-        const int source = levels ? hLevelSchedule.steps[op].op : op;
+        const int source = levels ? order[op] : op;
         encode(operations + source * BEAGLE_OP_COUNT, table + (headRecords + op) * kOpTableWords);
     }
 
@@ -317,7 +335,7 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::updatePartials(const int* operations
                             this->getMatricesOrigin(),
                             scaleOrigin ? scaleOrigin : partialsOrigin,
                             dFusedOps,
-                            headRecords, hLevelSchedule.phaseCount(), this->kPaddedPatternCount, this->kCategoryCount,
+                            headRecords, levelCount, this->kPaddedPatternCount, this->kCategoryCount,
                             perGroup, kLevelGroupSize, fusedFlags);
     } else {
         gpuIf->LaunchKernel(fFused, block, grid, 5, 11,
@@ -337,26 +355,9 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::updatePartials(const int* operations
     return BEAGLE_SUCCESS;
 }
 
-/* The pre-order operations by level from the root in one launch; the standard path makes one launch per operation. Above 4
- * states the kernel reads transposed matrices, the caller's or (PREORDER_TRANSPOSE_AUTO) made here first, as the standard
- * path's kernels do. */
+/* The pre-order operations by level from the root, in hPreOrder and hPreLevelStart; returns the number of levels. */
 BEAGLE_GPU_TEMPLATE
-int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::updatePrePartials(const int* operations,
-                                                               int operationCount,
-                                                               int cumulativeScaleIndex,
-                                                               BeaglePartialsType partialsType) {
-    if (!fPreLevels || operationCount == 0 || partialsType != BEAGLE_PARTIALS_BOTTOM)
-        return BeagleGPUImpl<Real>::updatePrePartials(operations, operationCount, cumulativeScaleIndex, partialsType);
-    int rc = this->checkSingleChild(operations, operationCount, BEAGLE_OP_COUNT);
-    if (rc != BEAGLE_SUCCESS) return rc;
-
-    std::vector<int> transposedOperations;
-    if (this->usesAutoTranspose()) {   // more than 4 states
-        rc = this->transposeTransitionMatricesOnTheFly(operations, operationCount, transposedOperations);
-        if (rc != BEAGLE_SUCCESS) return rc;
-        operations = transposedOperations.data();
-    }
-
+int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::schedulePreLevels(const int* operations, int operationCount) {
     hPreReads.resize(2 * (size_t) operationCount);
     hPreWrites.resize(operationCount);
     for (int op = 0; op < operationCount; op++) {
@@ -365,8 +366,40 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::updatePrePartials(const int* operati
         hPreReads[2 * op]     = o[3];
         hPreReads[2 * op + 1] = o[5];
     }
-    const int levelCount = this->scheduleLevels(operationCount, 2, hPreReads.data(), hPreWrites.data(), this->getBufferCount(),
-                                                hPreLevelOf, hPreLevelStart, hPreOrder, hPreLastWrite, hPreLastRead);
+    return this->scheduleLevels(operationCount, 2, hPreReads.data(), hPreWrites.data(), this->getBufferCount(),
+                                hPreLevelOf, hPreLevelStart, hPreOrder, hPreLastWrite, hPreLastRead);
+}
+
+/* The pre-order operations by level from the root in one launch; the standard path makes one launch per operation. Above 4
+ * states the kernel reads transposed matrices, the caller's or (PREORDER_TRANSPOSE_AUTO) made here first, as the standard
+ * path's kernels do. */
+BEAGLE_GPU_TEMPLATE
+int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::updatePrePartials(const int* operations,
+                                                               int operationCount,
+                                                               int cumulativeScaleIndex,
+                                                               BeaglePartialsType partialsType) {
+    if (!fPreLevels || operationCount == 0)
+        return BeagleGPUImpl<Real>::updatePrePartials(operations, operationCount, cumulativeScaleIndex, partialsType);
+    int rc = this->checkSingleChild(operations, operationCount, BEAGLE_OP_COUNT);
+    if (rc != BEAGLE_SUCCESS) return rc;
+
+    if (partialsType == BEAGLE_PARTIALS_TOP) {   // the pruning operations, by level or in list order, with the post-order kernels
+        std::vector<int> pruning;
+        rc = this->topAsPruningOperations(operations, operationCount, pruning);
+        if (rc != BEAGLE_SUCCESS) return rc;
+        const int levelCount = schedulePreLevels(operations, operationCount);
+        const bool levels = fFusedLevels && (kLevelsMode == 1 || takesLevels(operationCount, levelCount));
+        return launchFused(pruning.data(), operationCount, BEAGLE_OP_NONE, levels ? &hPreLevelStart : NULL, hPreOrder);
+    }
+
+    std::vector<int> transposedOperations;
+    if (this->usesAutoTranspose()) {   // more than 4 states
+        rc = this->transposeTransitionMatricesOnTheFly(operations, operationCount, transposedOperations);
+        if (rc != BEAGLE_SUCCESS) return rc;
+        operations = transposedOperations.data();
+    }
+
+    const int levelCount = schedulePreLevels(operations, operationCount);
     const int headRecords = (levelCount + 1 + kOpTableWords - 1) / kOpTableWords;
     unsigned int* table = reserveOpTable(headRecords + operationCount);
     for (size_t p = 0; p < (size_t) headRecords * kOpTableWords; p++)

@@ -57,6 +57,7 @@ private:
     bool           kReciprocal;         // scale by a corrected reciprocal, where the kernel can (BEAGLE_FUSED_RECIPROCAL = 0: divide)
     beagle::contraction::Scheduler hLevelScheduler;
     beagle::contraction::Schedule  hLevelSchedule;
+    std::vector<int> hFusedOrder;
     std::vector<int> hPreReads, hPreWrites, hPreLevelOf, hPreLevelStart, hPreOrder, hPreLastWrite, hPreLastRead;
     GPUPtr         dFusedOps;    // the op table of the current call
     int            kOpCapacity;  // records dFusedOps holds
@@ -72,6 +73,9 @@ private:
     void uploadOpTable(const unsigned int* table, int records);
     int patternsPerGroup() const;                              // of the level kernels
     bool takesLevels(int operationCount, int levelCount) const;
+    int schedulePreLevels(const int* operations, int operationCount);
+    int launchFused(const int* operations, int operationCount, int cumulativeScalingIndex,
+                    const std::vector<int>* levelStart, const std::vector<int>& order);
 
 public:
     BeagleGPUFusedImpl();

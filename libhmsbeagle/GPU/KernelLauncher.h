@@ -232,10 +232,13 @@ private:
     unsigned int kAdjointBlockSizeN;
     long long kFlags;
     bool kCPUImplementation;
+    bool kAdjoint;   // the adjoint kernels are in the module
     bool kAppleCPUImplementation;
 
 
 public:
+    bool supportsAdjoint() const { return kAdjoint; }
+
     KernelLauncher(GPUInterface* inGpu);
 
     ~KernelLauncher();
