@@ -133,11 +133,11 @@ fused_run_verdict() {   # <stdout file> <stderr file>
     grep -qE "TinyGPU/NV: C\+\+ runtime: embedded cubin [SD]P_" "$2" || { echo "no standard module loaded"; return 1; }
     ! grep -qE "TinyGPU/NV: C\+\+ runtime: embedded cubin SPEC_" "$2" || { echo "a spectral module loaded"; return 1; }
     ! grep -qE "not launched|kernel not found|TinyGPU/NV: .*failed" "$2" || { echo "a launch was rejected, a kernel missing or a step failed"; return 1; }
-    grep -qE "^TinyGPU/NV: \[profile\]   kernel kernelUpPartialsFused n=[1-9]" "$2" || { echo "kernelUpPartialsFused never launched"; return 1; }
+    grep -qE "^TinyGPU/NV: \[profile\]   kernel kernelUpPartialsFused(Levels)? n=[1-9]" "$2" || { echo "kernelUpPartialsFused never launched"; return 1; }
 }
 # ... and the routing, on a B-only process (fusedbench --impls B: NV launch counts are per-process totals): B is TinyGPU's
-# fused instance, kernelUpPartialsFused launched once per B updatePartials call (fusedbench's count, every call it made on
-# B), and no standard pruning or scaling kernel launched
+# fused instance, kernelUpPartialsFused or its level kernel launched once per B updatePartials call (fusedbench's count,
+# every call it made on B; the implementation chooses per call), and no standard pruning or scaling kernel launched
 fused_verdict() {   # <stdout file> <stderr file>
     local calls n
     fused_run_verdict "$1" "$2" || return 1
@@ -145,7 +145,28 @@ fused_verdict() {   # <stdout file> <stderr file>
     ! grep -qE "^TinyGPU/NV: \[profile\]   kernel kernel(PartialsPartials|StatesPartials|StatesStates|PartialsDynamicScaling)" "$2" \
         || { echo "a standard pruning or scaling kernel launched"; return 1; }
     calls=$(sed -nE 's/^B updatePartials calls: ([0-9]+)$/\1/p' "$1")
-    n=$(sed -nE 's/^TinyGPU\/NV: \[profile\]   kernel kernelUpPartialsFused n=([0-9]+).*/\1/p' "$2")
+    n=$(sed -nE 's/^TinyGPU\/NV: \[profile\]   kernel kernelUpPartialsFused(Levels)? n=([0-9]+).*/\2/p' "$2" | paste -sd+ - | bc)
+    [ -n "$calls" ] && [ "$n" = "$calls" ] || { echo "kernelUpPartialsFused n=${n:-0}, B updatePartials calls: ${calls:-none}"; return 1; }
+}
+
+# fused_run_verdict and fused_verdict on the AMD card, from the AMD plugin's lines: one C++ boot, a FUSED_ variant's programs
+# loaded and no spectral ones (the standard variants only for a standard instance A of the same process), nothing missing in
+# the build's HSACOs, no failed step and no lost GPU, and kernelUpPartialsFused or its level kernel launched
+# (BEAGLE_AMD_PROFILE); a B-only process: no standard pruning or scaling kernel, one launch per B updatePartials call
+amd_fused_verdict() {   # <stdout file> <stderr file> <1: a B-only process>
+    local calls n k='kernelUpPartialsFused(Levels)?'
+    [ "$(grep -c "TinyGPU/AMD: C++ boot done" "$2")" -eq 1 ] || { echo "not exactly one boot"; return 1; }
+    grep -qE "TinyGPU/AMD: C\+\+ runtime: FUSED_[SD]P_[0-9]+'s programs loaded" "$2" || { echo "no fused variant loaded"; return 1; }
+    ! grep -qE "TinyGPU/AMD: C\+\+ runtime: SPEC_[SD]P_[0-9]+'s programs loaded" "$2" || { echo "a spectral variant loaded"; return 1; }
+    ! grep -qE "not found in the build's HSACO|TinyGPU/AMD: .*(failed|this instance fails|the GPU is lost)" "$2" \
+        || { echo "a kernel missing, a step failed or the GPU was lost"; return 1; }
+    grep -qE "^TinyGPU/AMD: \[profile\]   kernel $k n=[1-9]" "$2" || { echo "kernelUpPartialsFused never launched"; return 1; }
+    grep -qE "^  B +TinyGPU-(Single|Double)-Fused " "$1" || [ "$3" != 1 ] || { echo "B is not TinyGPU's fused instance"; return 1; }
+    [ "$3" = 1 ] || return 0
+    ! grep -qE "^TinyGPU/AMD: \[profile\]   kernel kernel(PartialsPartials|StatesPartials|StatesStates|PartialsDynamicScaling)" "$2" \
+        || { echo "a standard pruning or scaling kernel launched"; return 1; }
+    calls=$(sed -nE 's/^B updatePartials calls: ([0-9]+)$/\1/p' "$1")
+    n=$(sed -nE "s/^TinyGPU\/AMD: \[profile\]   kernel $k n=([0-9]+).*/\2/p" "$2" | paste -sd+ - | bc)
     [ -n "$calls" ] && [ "$n" = "$calls" ] || { echo "kernelUpPartialsFused n=${n:-0}, B updatePartials calls: ${calls:-none}"; return 1; }
 }
 

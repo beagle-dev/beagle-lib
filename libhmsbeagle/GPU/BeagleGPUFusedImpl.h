@@ -22,6 +22,7 @@
 #endif
 
 #include "libhmsbeagle/GPU/BeagleGPUImpl.h"
+#include "libhmsbeagle/ContractionSchedule.h"
 
 namespace beagle {
 namespace gpu {
@@ -43,8 +44,18 @@ private:
     static const int kOpTableWords = 8;   // unsigned ints per operation
 
     GPUFunction    fFused;
+    /* kernelUpPartialsFusedLevels, which runs the operations of a call by level of their forest in one launch;
+     * a call takes it when the list is wide or the patterns many (takesLevels), and otherwise the fused kernel above.
+     * BEAGLE_FUSED_LEVELS = 0 never, 1 whenever the call allows it, unset (auto) by takesLevels. */
+    GPUFunction    fFusedLevels;
+    int            kLevelsMode;
+    int            kPatternsPerGroup;   // BEAGLE_FUSED_LEVELS_PATTERNS, 0: by the pattern count
+    int            kLevelGroupSize;     // BEAGLE_FUSED_LEVELS_BLOCK
+    bool           kReciprocal;         // scale by a corrected reciprocal, where the kernel can (BEAGLE_FUSED_RECIPROCAL = 0: divide)
+    beagle::contraction::Scheduler hLevelScheduler;
+    beagle::contraction::Schedule  hLevelSchedule;
     GPUPtr         dFusedOps;    // the op table of the current call
-    int            kOpCapacity;  // operations dFusedOps holds
+    int            kOpCapacity;  // records dFusedOps holds
     /* The host bytes the op tables are uploaded from. On OpenCL an event-free arena: each call encodes its table into
      * bytes no earlier call used and uploads them without waiting, so bytes are reused only after a blocking call on
      * the (single, in-order) queue has returned: at a wrap, a capacity growth and in the destructor. */
@@ -53,6 +64,7 @@ private:
     size_t         kFusedOpsPos;
 
     void allocateOpTable(int capacity);
+    bool takesLevels(int operationCount, int levelCount) const;
 
 public:
     BeagleGPUFusedImpl();

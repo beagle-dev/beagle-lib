@@ -39,6 +39,13 @@
  * are then kept from call to call, so host work is not timed). --tinygpu prints two rows: "latency" is one call and one
  * root log likelihood, minus t_sync, per call; "pipelined" queues a whole cycle of calls before one log likelihood.
  *
+ *   --tinygpu --replay FILE (repeats): instead of synthetic trees, the operation lists a BEAST run issued (recorded by a
+ *             scratch BEAGLE, contraction-results/real-beast/beagle-oplog.patch), in their recorded order, from a full
+ *             traversal (a rescaling one if the lists use scale factors) on; --calls K calls (default 1000), --categories C.
+ *             The data are random and mostly missing (98%), every matrix is the same; the lists are BEAST's. Per call: the call and one root
+ *             log likelihood, minus t_sync, the minimum over --reps passes; totals and means for full traversals and paths.
+ *             Every buffer the lists write is checked against a CPU double reference at the end of the last pass.
+ *
  * Options: --n N, --patterns P, --categories C, --states S, --threads T, --reps R, --min-chain K (bench, tinygpu),
  * --seed X.
  */
@@ -50,6 +57,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <random>
 #include <string>
 #include <vector>
@@ -78,6 +86,10 @@ struct Options {
     int reps = 20;
     std::string minChain = "8";
     unsigned seed = 1234;
+    std::vector<int> kinds;                // --kinds LIST: the replay variants to run (default all)
+    std::string dump;                      // --dump FILE: per-call times of the fused kernel and of its level path (--replay)
+    std::vector<std::string> replayFiles;  // --replay
+    int calls = 1000;                      // --calls
 } gOpt;
 
 struct Instance {
@@ -603,6 +615,395 @@ std::vector<int> reverseLevelOrder(const Tree& t, const std::vector<int>& nodes)
     return out;
 }
 
+// a recorded run of operation lists: tips, patterns, and consecutive lists of BEAGLE_OP_COUNT ints per operation
+struct Replay {
+    std::string name;
+    int tips = 0, patterns = 0, matrices = 0, scales = 0;
+    std::vector<std::vector<int> > lists;
+    std::vector<int> roots;        // the buffer of the root after each list
+    int full = 0;                  // lists of a full traversal
+};
+
+// reads <file> (records [1, instance, tips, partials, compact, states, patterns, matrices, categories, scales],
+// [2, instance, call, count, cumulative, operations] for post-order lists, and 3 for pre-order lists, which are skipped),
+// takes the instance with the most operations times patterns (a partition of a partitioned analysis), and keeps --calls
+// consecutive calls from the first full traversal of the second half of the recorded calls (one that writes every node's
+// scale factor, if the lists use factors)
+bool readReplay(const std::string& file, Replay& r) {
+    FILE* f = fopen(file.c_str(), "rb");
+    if (!f)
+        return false;
+    r.name = file.substr(file.find_last_of('/') + 1);
+    std::vector<int> v;
+    std::map<int, std::vector<int> > info;
+    std::map<int, std::vector<std::vector<int> > > lists;
+    std::map<int, std::vector<int> > numbers;
+    std::map<int, double> weight;
+    int h;
+    auto read = [&](int n) { v.resize(n); return fread(v.data(), sizeof(int), n, f) == (size_t) n; };
+    while (fread(&h, sizeof(int), 1, f) == 1) {
+        if (h == 1) {
+            if (!read(9))
+                break;
+            info[v[0]] = v;
+        } else {
+            if (!read(4))
+                break;
+            const int instance = v[0], call = v[1], count = v[2];
+            if (!read(count * BEAGLE_OP_COUNT))
+                break;
+            if (h == 3)
+                continue;
+            numbers[instance].push_back(call);
+            lists[instance].push_back(v);
+            weight[instance] += (double) count * info[instance][5];
+        }
+    }
+    fclose(f);
+    int pick = -1;
+    for (const auto& w : weight)
+        if (pick < 0 || w.second > weight[pick])
+            pick = w.first;
+    if (pick < 0)
+        return false;
+    r.tips = info[pick][1];
+    r.patterns = info[pick][5];
+    r.matrices = info[pick][6];
+    r.scales = info[pick][8];
+    const std::vector<std::vector<int> >& all = lists[pick];
+    const std::vector<int>& calls = numbers[pick];
+    auto isFull = [&](const std::vector<int>& ops, bool needWrites) {
+        if (callOps(ops) < 0.9 * (r.tips - 1))
+            return false;
+        for (int u = 0; u < callOps(ops); u++)
+            if (needWrites && ops[u * BEAGLE_OP_COUNT + 1] < 0)
+                return false;
+        return true;
+    };
+    bool scaled = false;
+    for (const auto& ops : all)
+        for (int u = 0; u < callOps(ops); u++)
+            scaled = scaled || ops[u * BEAGLE_OP_COUNT + 1] >= 0 || ops[u * BEAGLE_OP_COUNT + 2] >= 0;
+    // a full traversal in the second half that writes the factors, else one that does not (the priming passes have), else
+    // one in the first half
+    size_t start = all.size();
+    for (int attempt = 0; attempt < 4 && start == all.size(); attempt++)
+        for (size_t i = attempt < 2 ? all.size() / 2 : 0; i < all.size(); i++)
+            if (isFull(all[i], scaled && attempt % 2 == 0)) {
+                start = i;
+                break;
+            }
+    if (start == all.size())
+        return false;
+    for (size_t i = start; i < all.size() && (int) r.lists.size() < gOpt.calls; i++) {
+        if (i > start && calls[i] != calls[i - 1] + 1)   // the recording has a gap: the buffers would not be the recorded ones
+            break;
+        // the root: the one parent buffer no operation of the list reads
+        std::vector<int> parents, children;
+        for (int u = 0; u < callOps(all[i]); u++) {
+            const int* op = all[i].data() + u * BEAGLE_OP_COUNT;
+            parents.push_back(op[0]);
+            children.push_back(op[3]);
+            children.push_back(op[5]);
+        }
+        std::sort(children.begin(), children.end());
+        int root = -1, roots = 0;
+        for (int p : parents)
+            if (!std::binary_search(children.begin(), children.end(), p)) {
+                root = p;
+                roots++;
+            }
+        if (roots != 1)
+            return false;
+        if (i == start || isFull(all[i], false))
+            r.full++;
+        r.lists.push_back(all[i]);
+        r.roots.push_back(root);
+    }
+    r.full = 0;
+    for (const auto& ops : r.lists)
+        r.full += isFull(ops, false);
+    return r.lists.size() > 1;
+}
+
+// --tinygpu --replay: the operation lists of a recorded BEAST run on every implementation
+int replay(int resource, long long pref, long long req, long long cpuPref) {
+    int failures = 0;
+    const int S = gOpt.states, C = gOpt.categories;   // --states and --patterns: other data on the recorded lists
+    for (const std::string& file : gOpt.replayFiles) {
+        Replay r;
+        if (!readReplay(file, r)) {
+            printf("FAIL cannot replay %s\n", file.c_str());
+            failures++;
+            continue;
+        }
+        const int n = r.tips, P = gOpt.patternList.empty() ? r.patterns : gOpt.patterns, K = (int) r.lists.size();
+        Model m(S, C);
+        std::vector<std::vector<int> > tipStates(n, std::vector<int>(P));
+        for (auto& tip : tipStates)
+            for (int& s : tip)
+                s = uniform() < 0.98 ? S : uniformInt(S);   // mostly missing: no underflow without factors, and no drift
+                                                           // of the values against factors written for an earlier tree
+        double meanOps = 0, opsFull = 0;
+        for (const auto& ops : r.lists)
+            meanOps += callOps(ops);
+        meanOps /= K;
+        // two traversals that fill both buffers of every node and every scale factor before the replay: a list reads the
+        // buffers that BEAST's rejected proposals left current, which are from before the first list kept
+        std::vector<int> scalesUsed;
+        for (const auto& ops : r.lists)
+            for (int u = 0; u < callOps(ops); u++)
+                for (int w : {1, 2})
+                    if (ops[u * BEAGLE_OP_COUNT + w] >= 0)
+                        scalesUsed.push_back(ops[u * BEAGLE_OP_COUNT + w]);
+        std::sort(scalesUsed.begin(), scalesUsed.end());
+        scalesUsed.erase(std::unique(scalesUsed.begin(), scalesUsed.end()), scalesUsed.end());
+        const std::vector<int>& first = r.lists[0];
+        std::vector<int> prime[2];
+        bool primed = (callOps(first) == n - 1);
+        if (primed) {
+            auto node = [&](int b) { return b < n + n - 1 ? b : b - (n - 1); };
+            for (int f = 0; f < 2; f++)
+                for (int u = 0; u < n - 1; u++) {
+                    const int* op = first.data() + u * BEAGLE_OP_COUNT;
+                    const int shift = f ? n - 1 : 0;
+                    auto buffer = [&](int b) { const int v = node(b); return v < n ? v : v + shift; };
+                    const int scale = scalesUsed.empty() ? BEAGLE_OP_NONE : scalesUsed[(u + f * (n - 1)) % scalesUsed.size()];
+                    prime[f].insert(prime[f].end(), {buffer(op[0]), scale, BEAGLE_OP_NONE, buffer(op[3]), op[4],
+                                                     buffer(op[5]), op[6]});
+                }
+        } else {
+            printf("FAIL the first full traversal of %s has %d operations, not n - 1\n", r.name.c_str(), callOps(first));
+            failures++;
+            continue;
+        }
+        std::vector<char> isFullList(K);
+        int writes = 0, reads = 0;
+        for (int i = 0; i < K; i++) {
+            const auto& ops = r.lists[i];
+            isFullList[i] = callOps(ops) >= 0.9 * (n - 1);
+            if (isFullList[i])
+                opsFull += callOps(ops);
+            bool w = false, rd = false;
+            for (int u = 0; u < callOps(ops); u++) {
+                w = w || ops[u * BEAGLE_OP_COUNT + 1] >= 0;
+                rd = rd || ops[u * BEAGLE_OP_COUNT + 2] >= 0;
+            }
+            writes += w;
+            reads += rd;
+        }
+        double levelPhases = 0, contractPhases = 0, fullLevels = 0, fullContract = 0;
+        for (const auto& ops : r.lists) {
+            beagle::contraction::Schedule levels, contract;
+            beagle::contraction::buildSchedule(ops.data(), callOps(ops), BEAGLE_OP_COUNT, 0, levels);
+            beagle::contraction::buildSchedule(ops.data(), callOps(ops), BEAGLE_OP_COUNT, atoi(gOpt.minChain.c_str()), contract);
+            levelPhases += (double) levels.phaseCount() / K;
+            contractPhases += (double) contract.phaseCount() / K;
+            if (callOps(ops) >= 0.9 * (n - 1)) {
+                fullLevels += levels.phaseCount();
+                fullContract += contract.phaseCount();
+            }
+        }
+        printf("replay %s n %d P %d C %d calls %d full %d (%.1f%% of ops) lists with writes %d reads %d mean ops %.1f | levels per "
+               "call %.1f, contraction %.1f; per full traversal %.1f, %.1f | S %d\n", r.name.c_str(), n, P, C, K, r.full,
+               100 * opsFull / std::max(1.0, meanOps * K), writes, reads, meanOps, levelPhases, contractPhases,
+               r.full ? fullLevels / r.full : 0, r.full ? fullContract / r.full : 0, S);
+        printf("%-4s %-9s | %10s %10s %10s | %10s %10s | %s\n", "", "variant", "mean us", "full us", "path us", "vs CPU", "vs fused",
+               "check");
+        const char* names[] = {"standard", "levels", "contract", "cpu1", "cpuT", "fused", "levels1L", "contr1L",
+                               "cpuLevels", "cpuContr", "fusedLv", "fusedAuto"};
+        // the instances in this order: CPU reference first (double, one thread)
+        double cpuMean = NAN, fusedMean = NAN;
+        Instance ref;
+        auto setUp = [&](Instance& in) {
+            for (int i = 0; i < n; i++)
+                beagleSetTipStates(in.id, i, tipStates[i].data());
+            // one matrix for every buffer: BEAST's flips put a branch's old and new matrix in two buffers, which differ little
+            std::vector<double> p;
+            m.matrices(0.1, p);
+            for (int x = 0; x < r.matrices; x++)
+                beagleSetTransitionMatrix(in.id, x, p.data(), 1.0);
+        };
+        std::vector<int> buffers;   // every buffer the lists write
+        for (const auto& ops : r.lists)
+            for (int u = 0; u < callOps(ops); u++)
+                buffers.push_back(ops[u * BEAGLE_OP_COUNT]);
+        std::sort(buffers.begin(), buffers.end());
+        buffers.erase(std::unique(buffers.begin(), buffers.end()), buffers.end());
+        // the reference copies at most 256 MB of partials: the first and evenly spaced others of the written buffers
+        const size_t bytes = (size_t) P * S * C * sizeof(double);
+        const size_t keep = std::max<size_t>(1, std::min(buffers.size(), (size_t) (256e6 / bytes)));
+        std::vector<int> checked;
+        for (size_t k = 0; k < keep; k++)
+            checked.push_back(buffers[k * buffers.size() / keep]);
+        std::vector<double> refPartials;
+        // cpu1 (the reference), cpuT, the CPU's level schedule and contraction on --threads, fused, the other eGPU ones
+        // --kinds gives the order (the CPU reference, 3, first): the GPU timings depend on it a little
+        const std::vector<int> order = !gOpt.kinds.empty() ? gOpt.kinds : std::vector<int>{3, 4, 8, 9, 5, 10, 11, 0, 1, 2, 6, 7};
+        std::vector<double> fusedTimes, levelTimes;   // --dump: the fused kernel's and its level path's per-call times
+        for (int kind : order) {
+            if (!gOpt.kinds.empty() && std::find(gOpt.kinds.begin(), gOpt.kinds.end(), kind) == gOpt.kinds.end())
+                continue;
+            const bool gpu = (kind < 3 || (kind >= 5 && kind < 8) || kind >= 10);
+            const bool cpuContract = (kind == 8 || kind == 9), fusedKind = (kind == 5 || kind == 10 || kind == 11);
+            if ((gpu && resource < 0) || ((kind == 4 || cpuContract) && !gOpt.cpu) || (fusedKind && !gOpt.fused) ||
+                ((kind == 6 || kind == 7) && !gOpt.phased))
+                continue;
+            const std::string threadText = std::to_string(gOpt.threads);
+            Instance in;
+            BeagleInstanceDetails details;
+            const char* minChain = (kind == 1 || kind == 6 || kind == 8) ? "0" : gOpt.minChain.c_str();
+            if (fusedKind)   // the fused kernel alone, its level path forced, the choice it makes itself
+                setenv("BEAGLE_FUSED_LEVELS", kind == 5 ? "0" : (kind == 10 ? "1" : "-1"), 1);
+            else
+                unsetenv("BEAGLE_FUSED_LEVELS");
+            if (kind == 1 || kind == 2 || kind == 6 || kind == 7 || cpuContract)
+                setenv("BEAGLE_CONTRACT_MIN_CHAIN", minChain, 1);
+            else
+                unsetenv("BEAGLE_CONTRACT_MIN_CHAIN");
+            if (cpuContract)
+                setenv("BEAGLE_CONTRACT_THREADS", threadText.c_str(), 1);
+            else
+                unsetenv("BEAGLE_CONTRACT_THREADS");
+            if (kind == 6 || kind == 7)
+                setenv("BEAGLE_CONTRACT_FUSED", "1", 1);
+            else
+                unsetenv("BEAGLE_CONTRACT_FUSED");
+            const long long extra = fusedKind ? BEAGLE_FLAG_PARALLELOPS_FUSED :
+                                    ((kind == 1 || kind == 2 || kind == 6 || kind == 7) ? BEAGLE_FLAG_PARALLELOPS_CONTRACT : 0);
+            const long long cpuExtra = kind == 4 ? BEAGLE_FLAG_THREADING_CPP : (cpuContract ? BEAGLE_FLAG_PARALLELOPS_CONTRACT : 0);
+            in.id = beagleCreateInstance(n, 2 * (n - 1), n, S, P, 1, r.matrices, C, r.scales + 2, gpu ? &resource : NULL,
+                                         gpu ? 1 : 0, gpu ? pref : cpuPref | cpuExtra,
+                                         gpu ? req | extra : BEAGLE_FLAG_FRAMEWORK_CPU, &details);
+            unsetenv("BEAGLE_CONTRACT_FUSED");
+            unsetenv("BEAGLE_CONTRACT_MIN_CHAIN");
+            unsetenv("BEAGLE_CONTRACT_THREADS");
+            unsetenv("BEAGLE_FUSED_LEVELS");
+            const std::string expected = kind == 0 ? "TinyGPU-Single" : (fusedKind ? "TinyGPU-Single-Fused" : "TinyGPU-Single-Contract");
+            if (in.id < 0 || (gpu && std::string(details.implName) != expected)) {
+                printf("FAIL %s unavailable (%d)\n", names[kind], in.id);
+                failures++;
+                continue;
+            }
+            if (kind == 4)
+                beagleSetCPUThreadCount(in.id, gOpt.threads);
+            std::vector<double> ones(P, 1.0);
+            beagleSetCategoryRates(in.id, m.rates.data());
+            beagleSetCategoryWeights(in.id, 0, m.weights.data());
+            beagleSetStateFrequencies(in.id, 0, m.freqs.data());
+            beagleSetPatternWeights(in.id, ones.data());
+            setUp(in);
+            std::vector<double> best(K, 1e300);
+            const int zero = 0;
+            auto call = [&](int i) {
+                beagleUpdatePartials(in.id, (const BeagleOperation*) r.lists[i].data(), callOps(r.lists[i]), BEAGLE_OP_NONE);
+            };
+            auto logL = [&](int i) {
+                double out = 0;
+                const int none = BEAGLE_OP_NONE;
+                beagleCalculateRootLogLikelihoods(in.id, &r.roots[i], &zero, &zero, &none, 1, &out);
+                return out;
+            };
+            // both buffers of every node, then one pass to warm up, then the reference check
+            for (int f = 0; f < 2; f++)
+                beagleUpdatePartials(in.id, (const BeagleOperation*) prime[f].data(), n - 1, BEAGLE_OP_NONE);
+            for (int i = 0; i < K; i++)
+                call(i);
+            logL(K - 1);
+            double dp = 0;
+            {
+                std::vector<double> pa((size_t) P * S * C);
+                for (size_t b = 0; b < checked.size(); b++) {
+                    beagleGetPartials(in.id, checked[b], BEAGLE_OP_NONE, pa.data());
+                    if (kind == 3) {
+                        refPartials.insert(refPartials.end(), pa.begin(), pa.end());
+                    } else {
+                        const double* pr = refPartials.data() + b * pa.size();
+                        for (int k = 0; k < P; k++) {
+                            double ma = 0, mb = 0;
+                            for (int c = 0; c < C; c++)
+                                for (int s = 0; s < S; s++) {
+                                    ma = std::max(ma, pr[((size_t) c * P + k) * S + s]);
+                                    mb = std::max(mb, pa[((size_t) c * P + k) * S + s]);
+                                }
+                            for (int c = 0; c < C; c++)
+                                for (int s = 0; s < S; s++) {
+                                    const size_t x = ((size_t) c * P + k) * S + s;
+                                    dp = std::max(dp, std::fabs((ma > 0 ? pr[x] / ma : pr[x]) - (mb > 0 ? pa[x] / mb : pa[x])));
+                                }
+                        }
+                    }
+                }
+            }
+            std::string verdict = kind == 3 ? "reference" : "ok";
+            if (kind != 3 && !(dp < 2e-3)) {
+                char why[64];
+                snprintf(why, sizeof(why), "FAIL partials %.2e", dp);
+                verdict = why;
+                failures++;
+            }
+            double tSync = 1e300;
+            for (int rep = 0; rep < gOpt.reps * 3; rep++) {
+                auto s0 = std::chrono::steady_clock::now();
+                logL(K - 1);
+                tSync = std::min(tSync, elapsedUs(s0));
+            }
+            for (int rep = 0; rep < gOpt.reps; rep++) {
+                for (int i = 0; i < K; i++) {
+                    auto s0 = std::chrono::steady_clock::now();
+                    call(i);
+                    if (gpu)
+                        logL(i);
+                    best[i] = std::min(best[i], elapsedUs(s0));
+                }
+            }
+            double sum = 0, sumFull = 0, sumPath = 0;
+            int nFull = 0, nPath = 0;
+            for (int i = 0; i < K; i++) {
+                const double us = best[i] - (gpu ? tSync : 0);
+                sum += us;
+                if (isFullList[i]) {
+                    sumFull += us;
+                    nFull++;
+                } else {
+                    sumPath += us;
+                    nPath++;
+                }
+            }
+            const double mean = sum / K;
+            if (kind == 3 || kind == 4)
+                cpuMean = std::isnan(cpuMean) ? mean : std::min(cpuMean, mean);
+            if (kind == 5) {
+                fusedMean = mean;
+                fusedTimes = best;
+                for (double& x : fusedTimes)
+                    x -= tSync;
+            }
+            if (kind == 10) {
+                levelTimes = best;
+                for (double& x : levelTimes)
+                    x -= tSync;
+            }
+            printf("%-4s %-9s | %10.1f %10.1f %10.1f | %9.2fx %9.2fx | %s\n", "", names[kind], mean, nFull ? sumFull / nFull : 0,
+                   nPath ? sumPath / nPath : 0, cpuMean / mean, fusedMean / mean, verdict.c_str());
+            fflush(stdout);
+            beagleFinalizeInstance(in.id);
+        }
+        if (!gOpt.dump.empty() && !fusedTimes.empty() && !levelTimes.empty()) {
+            FILE* f = fopen(gOpt.dump.c_str(), "a");
+            for (int i = 0; i < K; i++) {
+                beagle::contraction::Schedule levels;
+                beagle::contraction::buildSchedule(r.lists[i].data(), callOps(r.lists[i]), BEAGLE_OP_COUNT, 0, levels);
+                fprintf(f, "%s,%d,%d,%d,%d,%d,%d,%.2f,%.2f\n", r.name.c_str(), n, P, C, callOps(r.lists[i]),
+                        levels.phaseCount(), (int) isFullList[i], fusedTimes[i], levelTimes[i]);
+            }
+            fclose(f);
+        }
+    }
+    printf("%s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
+    return failures ? 1 : 0;
+}
+
 int tinygpu() {
     const bool cpuOnly = gOpt.cpuOnly;
     const bool withCpu = gOpt.cpu || cpuOnly;
@@ -621,6 +1022,8 @@ int tinygpu() {
     const long long req = BEAGLE_FLAG_FRAMEWORK_TINYGPU;
     const long long cpuPref = BEAGLE_FLAG_PRECISION_DOUBLE | BEAGLE_FLAG_SCALING_MANUAL | BEAGLE_FLAG_SCALERS_RAW |
                               BEAGLE_FLAG_VECTOR_SSE;
+    if (!gOpt.replayFiles.empty())
+        return replay(resource, pref, req, cpuPref);
     printf("%s; S %d, C %d; scale factors: %s; operations in %s; %s. us per updatePartials call: lat = the call and one root log "
            "likelihood, minus t_sync (one MCMC step); pipe = a cycle of calls queued before one log likelihood, minus "
            "t_sync, per call; the CPU (synchronous) is timed without a log likelihood; minimum over %d blocks. GPU, single precision: standard = TinyGPU-Single; levels = "
@@ -850,6 +1253,20 @@ int main(int argc, char** argv) {
             gOpt.shapes.push_back(next());
         else if (a == "--scaling")
             gOpt.scaling = next();
+        else if (a == "--replay")
+            gOpt.replayFiles.push_back(next());
+        else if (a == "--calls")
+            gOpt.calls = atoi(next());
+        else if (a == "--dump")
+            gOpt.dump = next();
+        else if (a == "--kinds") {
+            const std::string list = next();
+            for (size_t x = 0; x < list.size();) {
+                gOpt.kinds.push_back(atoi(list.c_str() + x));
+                x = list.find(',', x);
+                x = x == std::string::npos ? list.size() : x + 1;
+            }
+        }
         else if (a == "--lists")
             gOpt.repeat = (std::string(next()) == "repeat");
         else if (a == "--order")

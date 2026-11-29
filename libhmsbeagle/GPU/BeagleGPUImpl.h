@@ -60,6 +60,7 @@ class BeagleGPUImpl : public BeagleImpl {
 
 protected:
     long long kFlags;
+    long long kDeviceFlags = 0;   // flags SetDevice gets besides kFlags (BeagleGPUFusedImpl's, for the AMD kernels it loads)
 
     int kStateCount;
     int kPaddedStateCount;     //   * kPaddedStateCount is a multiple of 16

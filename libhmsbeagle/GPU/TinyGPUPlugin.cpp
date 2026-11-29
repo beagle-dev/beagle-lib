@@ -136,8 +136,8 @@ TinyGPUPlugin::TinyGPUPlugin() :
                                                                                     "GPU-SP-DP-TinyGPU-Spectral", 0));
 #endif
 #ifdef BEAGLE_TINYGPU_FUSED
-    // the TEST fused implementation, on the standard modules: its createImpl takes only requests that prefer or require
-    // PARALLELOPS_FUSED, and the wrapper above refuses spectral ones (fused-handoff/PLAN-fused-uppartials.md decision D4)
+    // the TEST fused implementation, on the standard modules (NV) or the FUSED_ variants (AMD): its createImpl takes only
+    // requests that prefer or require PARALLELOPS_FUSED, and the wrapper above refuses spectral ones (fused-handoff/PLAN-fused-uppartials.md decision D4)
     if (anyGPUFused)
         beagleFactories.push_back(new TinyGPUImplFactory<tinygpu::BeagleGPUFusedImplFactory>(anyGPUSupDP,
                                                                                  "GPU-SP-DP-TinyGPU-Fused", 0));

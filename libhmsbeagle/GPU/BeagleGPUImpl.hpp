@@ -1140,7 +1140,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::createInstance(int tipCount,
 
     // TODO: recompiling kernels for every instance, probably not ideal
     gpu->SetDevice(pluginResourceNumber, kPaddedStateCount, kCategoryCount,
-                   kPaddedPatternCount, kPatternCount, kTipCount, kFlags);
+                   kPaddedPatternCount, kPatternCount, kTipCount, kFlags | kDeviceFlags);
 
 #ifdef FW_OPENCL
     kFlags |= gpu->GetDeviceTypeFlag(pluginResourceNumber);
