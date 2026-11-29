@@ -3816,9 +3816,13 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calculateCrossProducts(const int *postBuf
  * the inverse of node k's own post-order scale factor, so no scale buffer is read, and every ratio takes its
  * numerator and denominator from the same node, so post- and pre-order rescaling cancel.
  *
- * Patterns with omega_s != 0 go in blocks of B (at most 64, with the m x K x B x S zdot matrix within a scratch
- * budget of 64 MiB, or BEAGLE_HESSIAN_SCRATCH_BYTES), on the calling thread. Per block, the lifts and case 2 are
- * GEMMs, case 1 a GEMV and the outer product a SYRK (adjoint_batched::gemm and syrkLower, Accelerate on macOS).
+ * Patterns go in blocks of B (at most 64, with the m x K x B x S zdot matrix within a scratch
+ * budget of 64 MiB per job, or BEAGLE_HESSIAN_SCRATCH_BYTES). Per block, the lifts and case 2 are GEMMs, case 1 a
+ * GEMV and the outer product a SYRK (adjoint_batched::gemm and syrkLower, Accelerate on macOS).
+ *
+ * With auto-partitioned CPU threads, the patterns are split into J contiguous jobs on the instance's thread pool,
+ * each with its own m x m accumulator: J = min(threads, patterns, accumulator budget / 8 m^2), with a budget of
+ * 1 GiB (or BEAGLE_HESSIAN_ACCUMULATOR_BYTES). The jobs are summed in order, so a given J is reproducible.
  */
 
 // in BeagleCPUAdjointBatched.hpp, included at the end of this file
@@ -4004,50 +4008,148 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessian(const HessianTopology& t,
                                                         double* outSumDerivatives,
                                                         double* outHessian) {
     const int m = t.m, S = kStateCount, K = kCategoryCount;
+
+    // budgets: scratch per job (the zdot matrix G holds m K B S doubles), and all jobs' m x m accumulators together
+    auto bytesFromEnv = [](const char* name, size_t fallback) {
+        const char* env = getenv(name);
+        const unsigned long long v = env ? strtoull(env, NULL, 10) : 0;
+        return v > 0 ? (size_t) v : fallback;
+    };
+    const size_t budget = bytesFromEnv("BEAGLE_HESSIAN_SCRATCH_BYTES", (size_t) 64 << 20);
+    const size_t accumulatorBudget = bytesFromEnv("BEAGLE_HESSIAN_ACCUMULATOR_BYTES", (size_t) 1 << 30);
+
+    // jobs: one per pool thread when the patterns are auto-partitioned, capped by the accumulator budget; each takes
+    // a contiguous range of the patterns, and the jobs are reduced in order (reproducible for a given job count)
+    int J = 1;
+    if (kThreadingEnabled && kAutoPartitioningEnabled && kPartitionCount > 1 && kNumThreads > 1 && kPatternCount > 1) {
+        const size_t accumulatorBytes = sizeof(double) * (size_t) m * m;
+        J = (int) std::min<size_t>({(size_t) kNumThreads, (size_t) kPatternCount,
+                                    std::max<size_t>(1, accumulatorBudget / accumulatorBytes)});
+    }
+
+    // everything is allocated here, before any job starts: std::bad_alloc becomes BEAGLE_ERROR_OUT_OF_MEMORY with
+    // the outputs untouched
+    std::vector<HessianJob> jobs(J);
+    const size_t perPattern = sizeof(double) * (size_t) m * K * S;
+    for (int j = 0; j < J; j++) {
+        HessianJob& job = jobs[j];
+        job.first = (int) (((long long) kPatternCount * j) / J);
+        job.count = (int) (((long long) kPatternCount * (j + 1)) / J) - job.first;
+        job.B = (int) std::max<size_t>(1, std::min<size_t>({budget / perPattern, (size_t) 64,
+                                                            (size_t) std::max(job.count, 1)}));
+        const size_t V = (size_t) K * job.B * S;
+        job.TX = (int) std::max<size_t>(1, std::min<size_t>(budget / 4 / (sizeof(double) * V), (size_t) m));
+        job.A.assign((size_t) m * m, 0.0); job.D.assign(m, 0.0); job.grad.assign(m, 0.0);
+        job.G.resize((size_t) m * V); job.X.resize((size_t) job.TX * V);
+        for (std::vector<double>* v : {&job.z1, &job.z2, &job.u, &job.pz, &job.sv, &job.w, &job.f1, &job.f2})
+            v->resize(V);
+        job.Pd.resize((size_t) K * S * S);
+        job.g.resize((size_t) m * job.B); job.gs.resize((size_t) m * job.B);
+        for (std::vector<double>* v : {&job.lPrime, &job.lk, &job.rho, &job.omega})
+            v->resize(job.B);
+    }
+
+    if (J == 1) {
+        jobs[0].returnCode = calcEdgeHessianRange(t, catW, jobs[0]);
+    } else {
+        for (int j = 0; j < J; j++) {
+            HessianJob* job = &jobs[j];
+            std::packaged_task<void()> task([this, &t, catW, job]() {
+                job->returnCode = calcEdgeHessianRange(t, catW, *job);
+            });
+            gFutures[j] = task.get_future();
+            threadData* td = &gThreads[j];
+            std::unique_lock<std::mutex> lock(td->m);
+            td->jobs.push(std::move(task));
+            lock.unlock();
+            td->cv.notify_one();
+        }
+        for (int j = 0; j < J; j++) // only the futures submitted here
+            gFutures[j].wait();
+    }
+
+    bool floatingPoint = false;
+    for (int j = 0; j < J; j++) {
+        if (jobs[j].returnCode != BEAGLE_SUCCESS)
+            return jobs[j].returnCode;
+        floatingPoint |= jobs[j].floatingPoint;
+    }
+    std::vector<double>& A = jobs[0].A;
+    std::vector<double>& D = jobs[0].D;
+    std::vector<double>& grad = jobs[0].grad;
+    for (int j = 1; j < J; j++) {
+        for (size_t x = 0; x < (size_t) m * m; x++) A[x] += jobs[j].A[x];
+        for (int x = 0; x < m; x++) { D[x] += jobs[j].D[x]; grad[x] += jobs[j].grad[x]; }
+    }
+
+    // H[i][j] = A[i][j] - A[j][i] (i < j: the case sums minus the outer product), mirrored; H[i][i] = D[i] - A[i][i]
+    for (int x = 0; x < m; x++) {
+        const size_t bx = (size_t) t.branch[x];
+        outHessian[bx * m + bx] = D[x] - A[(size_t) x * m + x];
+        for (int y = x + 1; y < m; y++) {
+            const size_t by = (size_t) t.branch[y];
+            const double v = A[(size_t) x * m + y] - A[(size_t) y * m + x];
+            outHessian[bx * m + by] = v;
+            outHessian[by * m + bx] = v;
+        }
+        if (outSumDerivatives != NULL)
+            outSumDerivatives[bx] = grad[x];
+    }
+    for (size_t x = 0; x < (size_t) m * m; x++)
+        if (!std::isfinite(outHessian[x])) floatingPoint = true;
+    if (outSumDerivatives != NULL)
+        for (int x = 0; x < m; x++)
+            if (!std::isfinite(outSumDerivatives[x])) floatingPoint = true;
+    return floatingPoint ? BEAGLE_ERROR_FLOATING_POINT : BEAGLE_SUCCESS;
+}
+
+BEAGLE_CPU_TEMPLATE
+int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopology& t,
+                                                             const double* catW,
+                                                             HessianJob& job) {
+    const int m = t.m, S = kStateCount, K = kCategoryCount;
     const int SP = kPartialsPaddedStateCount, ST = kTransPaddedStateCount;
     const size_t PP = (size_t) kPaddedPatternCount;
     const double minNormal = (double) std::numeric_limits<REALTYPE>::min();
     const double residualTolerance = (sizeof(REALTYPE) == sizeof(double)) ? 1e-8 : 1e-4;
+    const int B = job.B, TX = job.TX;
 
-    // the patterns with omega != 0 (the others contribute exactly 0, even where a local likelihood is 0)
-    std::vector<int> active;
-    for (int s = 0; s < kPatternCount; s++)
-        if (gPatternWeights[s] != 0.0) active.push_back(s);
-    const int activeCount = (int) active.size();
-
-    // block size B from the scratch budget (the zdot matrix G holds m K B S doubles); X tiles of TX slots
-    size_t budget = (size_t) 64 << 20;
-    if (const char* env = getenv("BEAGLE_HESSIAN_SCRATCH_BYTES")) {
-        const unsigned long long v = strtoull(env, NULL, 10);
-        if (v > 0) budget = (size_t) v;
-    }
-    const size_t perPattern = sizeof(double) * (size_t) m * K * S;
-    const int B = (int) std::max<size_t>(1, std::min<size_t>({budget / perPattern, (size_t) 64,
-                                                              (size_t) std::max(activeCount, 1)}));
-    const size_t perSlot = sizeof(double) * (size_t) K * B * S;
-    const int TX = (int) std::max<size_t>(1, std::min<size_t>(budget / 4 / perSlot, (size_t) m));
-
-    // accumulators: A holds case 1 and case 2 above the diagonal ([i][j], i < j) and sum omega g g^T on and below it
-    std::vector<double> A((size_t) m * m, 0.0), D(m, 0.0), grad(m, 0.0);
+    // accumulators: A holds case 1 and case 2 above the diagonal ([i][j], i < j) and sum omega g g^T on and below it.
     // G: zdot (or pdot) of every slot, element (cat, slot, l, a) at ((cat m + slot) Bk + l) S + a, for pattern
-    // active[s0 + l] of the block; X: the weighted case-2 copy of TX slots (also the lift's temporary)
-    std::vector<double> G((size_t) K * m * B * S), X((size_t) K * TX * B * S);
-    // per-node vectors, element (cat, l, a) at (cat Bk + l) S + a; Pd: P_c of each category as doubles
-    const size_t V = (size_t) K * B * S;
-    std::vector<double> z1(V), z2(V), u(V), pz(V), sv(V), w(V), f1(V), f2(V), Pd((size_t) K * S * S);
-    std::vector<double> g((size_t) m * B), gs((size_t) m * B), lPrime(B), lk(B), rho(B), omega(B);
-    bool floatingPoint = false;
+    // first + s0 + l of the block; X: the weighted case-2 copy of TX slots (also the lift's temporary). Per-node
+    // vectors: element (cat, l, a) at (cat Bk + l) S + a; Pd: P_c of each category as doubles
+    std::vector<double>& A = job.A;
+    std::vector<double>& D = job.D;
+    std::vector<double>& grad = job.grad;
+    std::vector<double>& G = job.G;
+    std::vector<double>& X = job.X;
+    std::vector<double>& z1 = job.z1;
+    std::vector<double>& z2 = job.z2;
+    std::vector<double>& u = job.u;
+    std::vector<double>& pz = job.pz;
+    std::vector<double>& sv = job.sv;
+    std::vector<double>& w = job.w;
+    std::vector<double>& f1 = job.f1;
+    std::vector<double>& f2 = job.f2;
+    std::vector<double>& Pd = job.Pd;
+    std::vector<double>& g = job.g;
+    std::vector<double>& gs = job.gs;
+    std::vector<double>& lPrime = job.lPrime;
+    std::vector<double>& lk = job.lk;
+    std::vector<double>& rho = job.rho;
+    std::vector<double>& omega = job.omega;
+    bool& floatingPoint = job.floatingPoint;
 
     auto bad = [minNormal](double x) { return !(x >= minNormal) || !std::isfinite(x); };
     auto partial = [&](int buffer, int c, int s) { return gPartials[buffer] + ((size_t) c * PP + s) * SP; };
     auto matrix = [&](int index, int c) { return gTransitionMatrices[index] + (size_t) c * kMatrixSize; };
 
-    for (int s0 = 0; s0 < activeCount; s0 += B) {
-        const int Bk = std::min(B, activeCount - s0);
+    for (int s0 = 0; s0 < job.count; s0 += B) {
+        const int Bk = std::min(B, job.count - s0);
         const size_t R = (size_t) Bk * S;           // one slot's row length in one category
         const size_t L = (size_t) K * R;            // one node vector
         auto Grow = [&](int cat, int slot) { return G.data() + ((size_t) cat * m + slot) * R; };
-        auto pattern = [&](int l) { return active[s0 + l]; };
+        auto pattern = [&](int l) { return job.first + s0 + l; };
         bool allNonNegative = true;
         for (int l = 0; l < Bk; l++) {
             omega[l] = gPatternWeights[pattern(l)];
@@ -4273,25 +4375,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessian(const HessianTopology& t,
         }
     }
 
-    // H[i][j] = A[i][j] - A[j][i] (i < j: the case sums minus the outer product), mirrored; H[i][i] = D[i] - A[i][i]
-    for (int x = 0; x < m; x++) {
-        const size_t bx = (size_t) t.branch[x];
-        outHessian[bx * m + bx] = D[x] - A[(size_t) x * m + x];
-        for (int y = x + 1; y < m; y++) {
-            const size_t by = (size_t) t.branch[y];
-            const double v = A[(size_t) x * m + y] - A[(size_t) y * m + x];
-            outHessian[bx * m + by] = v;
-            outHessian[by * m + bx] = v;
-        }
-        if (outSumDerivatives != NULL)
-            outSumDerivatives[bx] = grad[x];
-    }
-    for (size_t x = 0; x < (size_t) m * m; x++)
-        if (!std::isfinite(outHessian[x])) floatingPoint = true;
-    if (outSumDerivatives != NULL)
-        for (int x = 0; x < m; x++)
-            if (!std::isfinite(outSumDerivatives[x])) floatingPoint = true;
-    return floatingPoint ? BEAGLE_ERROR_FLOATING_POINT : BEAGLE_SUCCESS;
+    return BEAGLE_SUCCESS;
 }
 
 BEAGLE_CPU_TEMPLATE

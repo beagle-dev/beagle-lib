@@ -957,16 +957,19 @@ struct Context {
     bool logLValid = true;                                // false: BEAGLE's log L is known wrong in this mode (§8 #7)
     int blockSize = 4;
     double h = 1e-5;
-    std::vector<size_t> budgets;                          // library reruns under these scratch budgets (bytes)
+    // library reruns with one budget changed (BEAGLE_HESSIAN_SCRATCH_BYTES: block size and X tiles;
+    // BEAGLE_HESSIAN_ACCUMULATOR_BYTES: the thread job count), equal within the block tolerance
+    std::vector<std::pair<const char*, size_t>> budgets;
+    bool repeat = false;                                  // a second identical library call must be bitwise equal
 };
 
-// the library's pattern-block scratch budget (BEAGLE_HESSIAN_SCRATCH_BYTES); 0 restores the default
-void setScratchBudget(size_t bytes) {
+// one of the library's Hessian budgets (bytes); 0 restores the default
+void setBudget(const char* name, size_t bytes) {
     const std::string v = bytes ? std::to_string(bytes) : std::string();
 #ifdef _WIN32
-    _putenv_s("BEAGLE_HESSIAN_SCRATCH_BYTES", v.c_str()); // "" removes it
+    _putenv_s(name, v.c_str()); // "" removes it
 #else
-    if (bytes) setenv("BEAGLE_HESSIAN_SCRATCH_BYTES", v.c_str(), 1); else unsetenv("BEAGLE_HESSIAN_SCRATCH_BYTES");
+    if (bytes) setenv(name, v.c_str(), 1); else unsetenv(name);
 #endif
 }
 
@@ -1044,18 +1047,27 @@ Metrics runOne(const Context& cx, const RunSpec& rs, uint64_t seed) {
             if (R1) put("lib-R1", relDiffScaled(libNode, R1->H, R1->HAbs), tol.h1);
             // other pattern-block sizes and X tiles give the same H and gradient within the block tolerance
             double eb = 0.0;
-            for (size_t bytes : cx.budgets) {
+            for (const auto& budget : cx.budgets) {
                 Vec bH((size_t) B * B, NAN), bG(B, NAN);
-                setScratchBudget(bytes);
+                setBudget(budget.first, budget.second);
                 const int brc = beagleCalculateEdgeHessian(x.inst, posts.data(), pres.data(), qs.data(), &w0, B,
                                                            ops.data(), (int) ops.size(), bG.data(), bH.data());
-                setScratchBudget(0);
+                setBudget(budget.first, 0);
                 double bsym = 0.0;
                 for (int i = 0; i < B; ++i) for (int j = 0; j < B; ++j) if (!(bH[(size_t) i*B+j] == bH[(size_t) j*B+i])) bsym = INFINITY;
                 const double d = (brc == BEAGLE_SUCCESS) ? std::max({relDiff(bH, libH), relDiff(bG, libG), bsym}) : INFINITY;
                 eb = std::isfinite(d) ? std::max(eb, d) : INFINITY;
             }
             if (!cx.budgets.empty()) put("lib-budget", eb, tol.block);
+            if (cx.repeat) {
+                Vec rH((size_t) B * B, NAN), rG(B, NAN);
+                const int rrc = beagleCalculateEdgeHessian(x.inst, posts.data(), pres.data(), qs.data(), &w0, B,
+                                                           ops.data(), (int) ops.size(), rG.data(), rH.data());
+                bool same = rrc == BEAGLE_SUCCESS;
+                for (size_t i = 0; same && i < rH.size(); ++i) same = rH[i] == libH[i];
+                for (int i = 0; same && i < B; ++i) same = rG[i] == libG[i];
+                mt.err["lib-repeat"] = same ? 0.0 : INFINITY;
+            }
         }
     }
 
@@ -1458,6 +1470,9 @@ int main(int argc, char** argv) {
             const ProblemSpec ps{is.S, 8, ti ? 1024 : 333, ti ? 1 : 2, true, false, true, 1.0, 4242u + ti, 0, false};
             const Problem pr = makeProblem(ps);
             Context cx; cx.pr = &pr; cx.is = is; cx.t0 = pr.tree.length; cx.blockSize = 64;
+            // threaded jobs reproducible, and equal to one job (accumulator budget 1 byte) and to B = 1 per job
+            cx.repeat = true;
+            cx.budgets = {{"BEAGLE_HESSIAN_ACCUMULATOR_BYTES", 1}, {"BEAGLE_HESSIAN_SCRATCH_BYTES", 1}};
             pickSecond(cx, ps.seed);
             const HostResult R1_0 = hostReference(pr, cx.t0, pr.nodeOrder), R1_1 = hostReference(pr, cx.t1, pr.nodeOrder);
             cx.R1_0 = &R1_0; cx.R1_1 = &R1_1;
@@ -1504,7 +1519,8 @@ int main(int argc, char** argv) {
         if (neg) { pr.patternWeights[2] = -0.75; pr.patternWeights[7] = -2.0; pr.patternWeights[149] = -1.0; }
         Context cx; cx.pr = &pr; cx.is = is; cx.t0 = pr.tree.length; cx.blockSize = 16;
         const size_t m = pr.nodeOrder.size();
-        cx.budgets = {1, 5 * sizeof(double) * m * pr.K * is.S};
+        cx.budgets = {{"BEAGLE_HESSIAN_SCRATCH_BYTES", 1},
+                      {"BEAGLE_HESSIAN_SCRATCH_BYTES", 5 * sizeof(double) * m * pr.K * is.S}};
         pickSecond(cx, ps.seed);
         const HostResult R1_0 = hostReference(pr, cx.t0, pr.nodeOrder), R1_1 = hostReference(pr, cx.t1, pr.nodeOrder);
         cx.R1_0 = &R1_0; cx.R1_1 = &R1_1;
