@@ -2,7 +2,9 @@
 RDNA emulator (test/mockgpu/amd/emu.py at the pinned tree), no hardware: random forests of partials-partials,
 states-partials and states-states operations, without scaling, reading factors and writing them (raw and log), each computed
 by per-operation standard launches, by kernelUpPartialsFused and by kernelUpPartialsFusedLevels (the launches
-BeagleGPUFusedImpl makes, or with the group sizes given). Every partial and every factor must be equal bit for bit.
+BeagleGPUFusedImpl makes, or with the group sizes given), and their pre-order counterparts (no scaling) by per-operation
+kernelPartials{Partials,States}Growing launches and by kernelPrePartialsFusedLevels. Every partial and every factor must be
+equal bit for bit.
 
   amd_fused_emu.py [--arch gfx1100|gfx1201] [--variants SP_4,SP_16,...] [--quick] [--reciprocal 0|1]
 
@@ -181,6 +183,71 @@ def case(prog, prec, S, C, P, mode, log, seed, tips=7, group=None, perGroup=None
                  [head, len(starts) - 1, P, C, pg, g, fl], ((P + pg - 1) // pg, 1, 1), (g, 1, 1))
         compare(f"levels (group {g}, {pg} patterns per group, {len(starts) - 1} levels)")
 
+def pre_case(prog, prec, S, C, P, seed, tips=7):
+    global failures
+    rng = np.random.default_rng(seed)
+    dt = np.float32 if prec == "SP" else np.float64
+    e = dt().nbytes
+    post = forest(rng, tips, tips - 1)
+    nodes = tips + len(post)
+    nstates = [t for t in range(tips) if rng.random() < 0.6]
+    children = {p: (a, b) for p, a, b in post}
+    root, ops = post[-1][0], []          # (self, parent, sibling), parents before children
+    open_ = [root]
+    while open_:
+        p = open_.pop(rng.integers(len(open_)))
+        if p in children:
+            a, b = children[p]
+            ops += [(a, p, b), (b, p, a)]
+            open_ += [a, b]
+    size = P * S * C                     # buffers: nodes of post-order partials, then nodes of pre-order ones
+    def mem(x):
+        m = Mem(x.nbytes); m.array(x.dtype, x.size)[:] = x; return m
+    partials = np.zeros((2 * nodes, size), dt)
+    partials[:nodes] = rng.random((nodes, size)) * 10.0 ** rng.integers(-4, 2, (nodes, size)).astype(dt)
+    partials[nodes + root] = rng.random(size)
+    matrices = rng.random((nodes, C, S, S)).astype(dt)
+    if S > 16:
+        partials.reshape(2 * nodes, C, P, S)[:, :, :, S - 3:] = 0
+        matrices[:, :, S - 3:, :] = 0; matrices[:, :, :, S - 3:] = 0
+    transposed = matrices.transpose(0, 1, 3, 2).copy()
+    both = np.concatenate([matrices.reshape(nodes, -1), transposed.reshape(nodes, -1)]).reshape(-1)   # matrix v, then its transpose
+    states = rng.integers(0, S + 1, (tips, P)).astype(np.int32)
+    mMat, mStates = mem(both), mem(states.reshape(-1))
+    own = (lambda v: v) if S == 4 else (lambda v: nodes + v)   # above 4 states the kernels read the transpose
+    pbs = {4: 16, 128: 4, 192: 2, 256: 2}.get(S, 8)
+    gridPeel = ((P + pbs * 4 - 1) // (pbs * 4), C, 1) if S == 4 else ((P + pbs - 1) // pbs, C, 1)
+    blockPeel = (16, pbs, 1) if S == 4 else (S, pbs, 1)
+    m1 = mem(partials.reshape(-1))
+    pv = lambda b: m1.va + b * size * e
+    mv = lambda v: mMat.va + v * C * S * S * e
+    for v, p, sib in ops:
+        if sib in nstates: prog.run("kernelPartialsStatesGrowing", [pv(nodes + p), mStates.va + sib * P * 4, pv(nodes + v), mv(own(v)), mv(sib)], [P], gridPeel, blockPeel)
+        else: prog.run("kernelPartialsPartialsGrowing", [pv(nodes + p), pv(sib), pv(nodes + v), mv(own(v)), mv(sib)], [P], gridPeel, blockPeel)
+    ref = m1.array(dt, 2 * nodes * size).copy()
+    depth = {root: 0}
+    for v, p, _ in ops: depth[v] = depth[p] + 1
+    order = sorted(ops, key=lambda o: depth[o[0]])
+    starts = [0] + [i for i in range(1, len(order)) if depth[order[i][0]] != depth[order[i - 1][0]]] + [len(order)]
+    head = (len(starts) + 7) // 8
+    words = np.zeros((head + len(ops)) * 8, np.uint32)
+    words[:len(starts)] = starts
+    for i, (v, p, sib) in enumerate(order):
+        words[(head + i) * 8:(head + i + 1) * 8] = [2 if sib in nstates else 1, 0, (nodes + p) * size, sib * P if sib in nstates else sib * size,
+                                                    (nodes + v) * size, own(v) * C * S * S, sib * C * S * S, 0]
+    table = mem(words)
+    tiles = 1 if S == 4 else S // 4
+    for g, pg in [(64 if S == 4 else max(1, 64 // tiles) * tiles, 3), (32 if S == 4 else tiles, 1)]:
+        m2 = mem(partials.reshape(-1))
+        prog.run("kernelPrePartialsFusedLevels", [m2.va, mStates.va, mMat.va, table.va], [head, len(starts) - 1, P, C, pg, g],
+                 ((P + pg - 1) // pg, 1, 1), (g, 1, 1))
+        u = np.uint32 if prec == "SP" else np.uint64
+        bad = int((ref.view(u) != m2.array(dt, 2 * nodes * size).view(u)).sum())
+        finite = bool(np.isfinite(ref).all() and all((ref.reshape(2 * nodes, size)[nodes + o[0]] != 0).any() for o in ops))
+        if bad or not finite: failures += 1
+        print(f"{'ok  ' if not bad and finite else 'FAIL'} {opt.arch} {prec}_{S} C {C} P {P} pre-order seed {seed} (group {g}, {pg} patterns per group, "
+              f"{len(starts) - 1} levels)" + (f": {bad} values differ" if bad else "") + ("" if finite else ": not a usable reference"), flush=True)
+
 for v in opt.variants.split(","):
     prec, S = v.split("_")[0], int(v.split("_")[1])
     prog = Program(f"{opt.dir}/FUSED_{v}_{opt.arch}.hsaco")
@@ -188,5 +255,6 @@ for v in opt.variants.split(","):
     for C in ((1,) if opt.quick else (1, 2)):
         for mode, log in ((0, 0), (1, 0), (2, 0), (2, 1)):
             case(prog, prec, S, C, P, mode, log, seed=100 * C + 10 * mode + log)
+        for seed in (7, 8): pre_case(prog, prec, S, C, P, seed + C)
 print("amd_fused_emu:", "all equal" if not failures else f"{failures} FAILED")
 sys.exit(1 if failures else 0)

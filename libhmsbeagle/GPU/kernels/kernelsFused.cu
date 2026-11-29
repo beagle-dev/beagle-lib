@@ -37,6 +37,16 @@
  * of a level, which are independent, share the group's work-items without a barrier between them (above 4 states, unless
  * some operation of the call writes factors); a group fence closes each level. Its table starts with the first operation
  * of every level (levels + 1 ints, padded to whole records) and goes on with the records above in level order.
+ *
+ * kernelPrePartialsFusedLevels is the one launch of BeagleGPUFusedImpl::updatePrePartials: the pre-order operations of
+ * kernelPartials{Partials,States}Growing (no scaling) by level from the root, with the table and the fences of
+ * kernelUpPartialsFusedLevels. A record:
+ *   0  kind: 1 the sibling has partials, 2 states
+ *   2  the parent's pre-order partials offset
+ *   3  the sibling's offset (post-order partials, or states)
+ *   4  self's pre-order partials offset
+ *   5  self's matrix offset (4 states: as updatePartials uses it, read transposed here; above: transposed)
+ *   6  the sibling's matrix offset
  */
 
 #ifndef FW_OPENCL_CPU
@@ -183,6 +193,7 @@ kernelUpPartialsFused(KW_GLOBAL_VAR REAL* partials,
    operands are loaded in their natural order, as vectors, and rotated by selects: a dynamic index into a private array
    would put the array in memory. For HIP each row is loaded where it is used, at its rotated address: two matrices and their
    rotated copies in double precision exceed the 256 vector registers, and the kernel would spill */
+#define FUSED_LEVEL_PICK(I, A0, A1, A2, A3) ((I) == 0 ? (A0) : (I) == 1 ? (A1) : (I) == 2 ? (A2) : (A3))
 #ifdef FW_TINYGPU_AMD
 #define FUSED_LEVEL_APPLY(OUT, M, X, PAT) \
     { for (int t = 0; t < 4; t++) { \
@@ -193,7 +204,6 @@ kernelUpPartialsFused(KW_GLOBAL_VAR REAL* partials,
               if (t == 0) OUT[s] = m * xi; \
               else FMA(m, xi, OUT[s]); } } }
 #else
-#define FUSED_LEVEL_PICK(I, A0, A1, A2, A3) ((I) == 0 ? (A0) : (I) == 1 ? (A1) : (I) == 2 ? (A2) : (A3))
 #define FUSED_LEVEL_APPLY(OUT, M, X, PAT) \
     { REAL xl[4], ml[16], xr[4], mr[16]; \
       for (int j = 0; j < 4; j++) xl[j] = (X)[j]; \
@@ -280,6 +290,74 @@ KW_GLOBAL_KERNEL void kernelUpPartialsFusedLevels(KW_GLOBAL_VAR REAL* partials,
             if (k < totalPatterns)
                 fusedLevelStep(partials, states, matrices, scaleFactors, table + (headRecords + first + op) * 8,
                                k, totalPatterns, categoryCount, fusedFlags);
+        }
+        KW_GLOBAL_FENCE;                               /* this level's outputs to the group's next levels */
+    }
+}
+/* OUT[s] = sum_i M(i, s) V[i], the transpose of FUSED_LEVEL_APPLY with a private V: the pre-order kernels' second sum */
+#ifdef FW_TINYGPU_AMD
+#define FUSED_LEVEL_APPLY_T(OUT, M, V, PAT) \
+    { for (int t = 0; t < 4; t++) { \
+          const int i = ((PAT) + t) & 3; \
+          const REAL vi = FUSED_LEVEL_PICK(i, V[0], V[1], V[2], V[3]); \
+          for (int s = 0; s < 4; s++) { \
+              const REAL m = (M)[s * 4 + i]; \
+              if (t == 0) OUT[s] = m * vi; \
+              else FMA(m, vi, OUT[s]); } } }
+#else
+#define FUSED_LEVEL_APPLY_T(OUT, M, V, PAT) \
+    { REAL ml[16], vr[4], mr[16]; \
+      for (int j = 0; j < 16; j++) ml[j] = (M)[j]; \
+      for (int t = 0; t < 4; t++) { \
+          const int i = ((PAT) + t) & 3; \
+          vr[t] = FUSED_LEVEL_PICK(i, V[0], V[1], V[2], V[3]); \
+          for (int s = 0; s < 4; s++) \
+              mr[t * 4 + s] = FUSED_LEVEL_PICK(i, ml[s * 4], ml[s * 4 + 1], ml[s * 4 + 2], ml[s * 4 + 3]); } \
+      for (int s = 0; s < 4; s++) { \
+          REAL sum = mr[s] * vr[0]; \
+          FMA(mr[4 + s], vr[1], sum); \
+          FMA(mr[8 + s], vr[2], sum); \
+          FMA(mr[12 + s], vr[3], sum); \
+          OUT[s] = sum; } }
+#endif
+
+KW_DEVICE_FUNC void fusedPreStep(KW_GLOBAL_VAR REAL* partials,
+                                 const KW_GLOBAL_VAR int* states,
+                                 const KW_GLOBAL_VAR REAL* matrices,
+                                 const KW_GLOBAL_VAR unsigned int* r,
+                                 int k, int totalPatterns, int categoryCount) {
+    const unsigned int kind = FUSED_KIND(r[0]);
+    KW_NO_UNROLL
+    for (int l = 0; l < categoryCount; l++) {
+        const int category = (l * totalPatterns + k) * 4;
+        const KW_GLOBAL_VAR REAL* m1 = matrices + r[5] + l * 16;
+        const KW_GLOBAL_VAR REAL* m2 = matrices + r[6] + l * 16;
+        const KW_GLOBAL_VAR REAL* parent = partials + r[2] + category;
+        REAL sibling[4], product[4], v[4];
+        if (kind == 1) { const KW_GLOBAL_VAR REAL* p2 = partials + r[3] + category; FUSED_LEVEL_APPLY(sibling, m2, p2, k & 3) }
+        else           { const int s2 = states[r[3] + k]; FUSED_LEVEL_STATE(sibling, m2, s2) }
+        for (int i = 0; i < 4; i++) product[i] = parent[i] * sibling[i];
+        FUSED_LEVEL_APPLY_T(v, m1, product, k & 3)
+        for (int i = 0; i < 4; i++) partials[r[4] + category + i] = v[i];
+    }
+}
+
+KW_GLOBAL_KERNEL void kernelPrePartialsFusedLevels(KW_GLOBAL_VAR REAL* partials,
+                                                   KW_GLOBAL_VAR int* KW_RESTRICT states,
+                                                   KW_GLOBAL_VAR REAL* KW_RESTRICT matrices,
+                                                   const KW_GLOBAL_VAR unsigned int* KW_RESTRICT table,
+                                                   int headRecords, int levelCount, int totalPatterns, int categoryCount,
+                                                   int patternsPerGroup, int groupSize) {
+    const int firstPattern = KW_GROUP_ID_0 * patternsPerGroup;
+    for (int p = 0; p < levelCount; p++) {             /* uniform trip count */
+        const int first = table[p];
+        const int items = ((int) table[p + 1] - first) * patternsPerGroup;
+        for (int w = KW_LOCAL_ID_0; w < items; w += groupSize) {
+            const int op = w / patternsPerGroup;
+            const int k = firstPattern + (w - op * patternsPerGroup);
+            if (k < totalPatterns)
+                fusedPreStep(partials, states, matrices, table + (headRecords + first + op) * 8, k, totalPatterns,
+                             categoryCount);
         }
         KW_GLOBAL_FENCE;                               /* this level's outputs to the group's next levels */
     }
@@ -522,6 +600,103 @@ KW_GLOBAL_KERNEL void kernelUpPartialsFusedLevels(KW_GLOBAL_VAR REAL* partials,
                     fusedLevelScale(partials, r, k, tile, totalPatterns, categoryCount, fusedFlags,
                                     fsTileMax[slot * FUSED_LEVEL_TILES]);
                 KW_LOCAL_FENCE;                        /* the next round rewrites fsTileMax */
+            }
+        }
+        KW_GLOBAL_FENCE;                               /* this level's outputs to the group's next levels */
+    }
+}
+/* As fusedPreStep's two halves, a tile of four states each: fusedPreProduct the parent's partials times the sibling's sums,
+   which go to the pair's row of local memory, fusedPreSum the sums over that row with self's matrix, which the record has
+   transposed (as kernelPartials{Partials,States}Growing have it). The base's sums, in its order (from zero, one FMA per
+   state) */
+KW_DEVICE_FUNC void fusedPreProduct(KW_GLOBAL_VAR REAL* partials,
+                                    const KW_GLOBAL_VAR int* states,
+                                    const KW_GLOBAL_VAR REAL* matrices,
+                                    const KW_GLOBAL_VAR unsigned int* r,
+                                    KW_LOCAL_VAR REAL* row,
+                                    int k, int l, int tile, int totalPatterns, int readAhead) {
+    const unsigned int kind = FUSED_KIND(r[0]);
+    const int category = (l * totalPatterns + k) * PADDED_STATE_COUNT;
+    const KW_GLOBAL_VAR REAL* m1 = matrices + r[5] + l * PADDED_STATE_COUNT * PADDED_STATE_COUNT + tile * 4;
+    const KW_GLOBAL_VAR REAL* m2 = matrices + r[6] + l * PADDED_STATE_COUNT * PADDED_STATE_COUNT + tile * 4;
+    const KW_GLOBAL_VAR REAL* parent = partials + r[2] + category + tile * 4;
+    const KW_GLOBAL_VAR REAL* p2 = partials + r[3] + category;   /* read for partials only */
+    REAL sibling[4], above[4];
+    unsigned int touched = 0;
+    if (readAhead) {
+        FUSED_LEVEL_TOUCH(m1)
+        if (kind == 1) {
+            FUSED_LEVEL_TOUCH(m2)
+            touched |= FUSED_LEVEL_WORD(p2 + (tile * 4 * FUSED_LEVEL_SHARE) % PADDED_STATE_COUNT);
+        }
+    }
+    for (int s = 0; s < 4; s++) sibling[s] = 0;
+    if (touched == 1 && k < 0) sibling[0] = 1;         /* never: it keeps the reads */
+    if (kind == 1) {
+        for (int i = 0; i < PADDED_STATE_COUNT; i += 4) FUSED_LEVEL_SUM4(sibling, m2, p2, i)
+    } else {
+        const int s2 = states[r[3] + k];
+        if (s2 < PADDED_STATE_COUNT) FUSED_LEVEL_LOAD4(sibling, m2 + s2 * PADDED_STATE_COUNT)
+        else                         { for (int s = 0; s < 4; s++) sibling[s] = 1; }
+    }
+    FUSED_LEVEL_LOAD4(above, parent)
+    for (int s = 0; s < 4; s++) row[tile * 4 + s] = above[s] * sibling[s];
+}
+
+KW_DEVICE_FUNC void fusedPreSum(KW_GLOBAL_VAR REAL* partials,
+                                const KW_GLOBAL_VAR REAL* matrices,
+                                const KW_GLOBAL_VAR unsigned int* r,
+                                KW_LOCAL_VAR REAL* row,
+                                int k, int l, int tile, int totalPatterns) {
+    const KW_GLOBAL_VAR REAL* m1 = matrices + r[5] + l * PADDED_STATE_COUNT * PADDED_STATE_COUNT + tile * 4;
+    KW_GLOBAL_VAR REAL* out = partials + r[4] + (l * totalPatterns + k) * PADDED_STATE_COUNT + tile * 4;
+    REAL v[4];
+    for (int s = 0; s < 4; s++) v[s] = 0;
+    for (int i = 0; i < PADDED_STATE_COUNT; i += 4) {
+        REAL product[4];
+        for (int j = 0; j < 4; j++) product[j] = row[i + j];
+        for (int j = 0; j < 4; j++) {
+            REAL rowOf[4];
+            FUSED_LEVEL_LOAD4(rowOf, m1 + (i + j) * PADDED_STATE_COUNT)
+            for (int s = 0; s < 4; s++) FMA(rowOf[s], product[j], v[s]);
+        }
+    }
+    for (int s = 0; s < 4; s++) out[s] = v[s];
+}
+
+#define FUSED_PRE_MAX_GROUP 256
+/* The levels, rounds and pairs of kernelUpPartialsFusedLevels above 4 states, a fence per category of a round: the rows of
+   local memory are double-buffered, so a step rewrites rows only after the fence of the step before it, which follows
+   every read of them */
+KW_GLOBAL_KERNEL void kernelPrePartialsFusedLevels(KW_GLOBAL_VAR REAL* partials,
+                                                   KW_GLOBAL_VAR int* KW_RESTRICT states,
+                                                   KW_GLOBAL_VAR REAL* KW_RESTRICT matrices,
+                                                   const KW_GLOBAL_VAR unsigned int* KW_RESTRICT table,
+                                                   int headRecords, int levelCount, int totalPatterns, int categoryCount,
+                                                   int patternsPerGroup, int groupSize) {
+    KW_LOCAL_MEM REAL fsProduct[FUSED_PRE_MAX_GROUP * 4];
+    const int firstPattern = KW_GROUP_ID_0 * patternsPerGroup;
+    const int tile = KW_LOCAL_ID_0 % FUSED_LEVEL_TILES, slot = KW_LOCAL_ID_0 / FUSED_LEVEL_TILES;
+    const int slots = groupSize / FUSED_LEVEL_TILES;
+    for (int p = 0; p < levelCount; p++) {             /* uniform trip counts */
+        const int first = table[p];
+        const int items = ((int) table[p + 1] - first) * patternsPerGroup;
+        const int readAhead = (items <= slots);
+        for (int base = 0; base < items; base += slots) {
+            const int w = base + slot;
+            const int op = w / patternsPerGroup;
+            const int k = firstPattern + (w - op * patternsPerGroup);
+            const int active = (w < items && k < totalPatterns);
+            const KW_GLOBAL_VAR unsigned int* r = table + (headRecords + first + op) * 8;   /* read when active */
+            KW_NO_UNROLL
+            for (int l = 0; l < categoryCount; l++) {
+                KW_LOCAL_VAR REAL* row = fsProduct + slot * PADDED_STATE_COUNT;
+                if (active)
+                    fusedPreProduct(partials, states, matrices, r, row, k, l, tile, totalPatterns, readAhead);
+                KW_LOCAL_FENCE;
+                if (active)
+                    fusedPreSum(partials, matrices, r, row, k, l, tile, totalPatterns);
+                KW_LOCAL_FENCE;
             }
         }
         KW_GLOBAL_FENCE;                               /* this level's outputs to the group's next levels */

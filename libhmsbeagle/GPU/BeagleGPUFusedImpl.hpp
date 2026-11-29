@@ -35,8 +35,9 @@ namespace gpu {
 
 BEAGLE_GPU_TEMPLATE
 BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::BeagleGPUFusedImpl()
-    : fFused(0), fFusedLevels(0), kLevelsMode(-1), kPatternsPerGroup(0), kLevelGroupSize(128),
-      kReciprocal(true), dFusedOps(0), kOpCapacity(0), hFusedOps(NULL), kFusedOpsBytes(0), kFusedOpsPos(0) {
+    : fFused(0), fFusedLevels(0), fPreLevels(0), kLevelsMode(-1), kPatternsPerGroup(0), kLevelGroupSize(128), kPreGroupSize(128),
+      kPreWideGroupSize(128), kReciprocal(true), dFusedOps(0), kOpCapacity(0), hFusedOps(NULL), kFusedOpsBytes(0),
+      kFusedOpsPos(0) {
     this->kDeviceFlags = BEAGLE_FLAG_PARALLELOPS_FUSED;   // TinyGPU AMD: the FUSED_ variant
 }
 
@@ -63,6 +64,46 @@ void BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::allocateOpTable(int capacity) {
 #endif
     hFusedOps = (unsigned char*) this->gpu->MallocHost(kFusedOpsBytes);
     kFusedOpsPos = 0;
+}
+
+BEAGLE_GPU_TEMPLATE
+unsigned int* BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::reserveOpTable(int records) {
+    GPUInterface* gpuIf = this->gpu;
+    if (records > kOpCapacity) {
+        gpuIf->SynchronizeHost();   // the uploads from hFusedOps and the launches reading dFusedOps have completed
+        gpuIf->FreeMemory(dFusedOps);
+        gpuIf->FreeHostMemory(hFusedOps);
+        allocateOpTable(records > 2 * kOpCapacity ? records : 2 * kOpCapacity);
+    }
+#ifdef FW_OPENCL
+    if (kFusedOpsPos + (size_t) records * kOpTableWords * sizeof(unsigned int) > kFusedOpsBytes) {
+        gpuIf->SynchronizeHost();   // every earlier upload from hFusedOps has completed
+        kFusedOpsPos = 0;
+    }
+#endif
+    return (unsigned int*) (hFusedOps + kFusedOpsPos);
+}
+
+BEAGLE_GPU_TEMPLATE
+void BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::uploadOpTable(const unsigned int* table, int records) {
+    const size_t tableBytes = (size_t) records * kOpTableWords * sizeof(unsigned int);
+#ifdef FW_OPENCL
+    this->gpu->MemcpyHostToDeviceNoWait(dFusedOps, table, tableBytes);
+    kFusedOpsPos += tableBytes;
+#else
+    // TinyGPU: copied into the staging ring at once, so the one host buffer is reused at the next call; the copy runs
+    // after the previous launch and before this one (GPUInterfaceTinyGPUNV.cpp's NvMemcpyHostToDevice)
+    this->gpu->MemcpyHostToDevice(dFusedOps, table, tableBytes);
+#endif
+}
+
+BEAGLE_GPU_TEMPLATE
+int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::patternsPerGroup() const {
+    if (kPatternsPerGroup > 0)
+        return kPatternsPerGroup;
+    if (this->kPaddedStateCount == 4)
+        return std::min(32, std::max(2, this->kPaddedPatternCount / 64));
+    return std::min(8, std::max(1, this->kPaddedPatternCount / 24));   // the patterns of a group share its matrix reads
 }
 
 BEAGLE_GPU_TEMPLATE
@@ -105,6 +146,7 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::createInstance(
         const char* reciprocal = getenv("BEAGLE_FUSED_RECIPROCAL");
         kReciprocal = (reciprocal == NULL || atoi(reciprocal) != 0);
         fFusedLevels = this->gpu->GetFunction("kernelUpPartialsFusedLevels");
+        fPreLevels = this->gpu->GetFunction("kernelPrePartialsFusedLevels");
         const char* patterns = getenv("BEAGLE_FUSED_LEVELS_PATTERNS");
         kPatternsPerGroup = (patterns != NULL ? atoi(patterns) : 0);
 #ifdef FW_OPENCL
@@ -115,11 +157,17 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::createInstance(
         const char* block = getenv("BEAGLE_FUSED_LEVELS_BLOCK");
         kLevelGroupSize = (block != NULL ? atoi(block) : defaultGroup);
         kLevelGroupSize = std::min(512, std::max(32, kLevelGroupSize / 32 * 32));
-        // above 4 states, whole (operation, pattern) pairs of a quarter work-item per state
+        // above 4 states, whole (operation, pattern) pairs of a quarter work-item per state, the pre-order kernel's at most
+        // FUSED_PRE_MAX_GROUP (kernelsFused.cu) in all
         if (this->kPaddedStateCount != 4) {
             const int tiles = this->kPaddedStateCount / 4;
             kLevelGroupSize = std::max(1, kLevelGroupSize / tiles) * tiles;
+            kPreGroupSize = std::min(kLevelGroupSize, 256 / tiles * tiles);
+        } else {
+            kPreGroupSize = kLevelGroupSize;
         }
+        // at 4 states with many patterns a wide pre-order list fills larger groups (measured on the RTX 4060)
+        kPreWideGroupSize = (block == NULL && this->kPaddedStateCount == 4 && this->kPaddedPatternCount >= 1000 ? 256 : kPreGroupSize);
     }
 
     int capacity = partialsBufferCount + compactBufferCount;
@@ -158,21 +206,7 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::updatePartials(const int* operations
     // the level table's head: the first operation of each level, padded to whole records
     const int headRecords = levels ? (hLevelSchedule.phaseCount() + 1 + kOpTableWords - 1) / kOpTableWords : 0;
 
-    if (operationCount + headRecords > kOpCapacity) {
-        gpuIf->SynchronizeHost();   // the uploads from hFusedOps and the launches reading dFusedOps have completed
-        gpuIf->FreeMemory(dFusedOps);
-        gpuIf->FreeHostMemory(hFusedOps);
-        allocateOpTable(operationCount + headRecords > 2 * kOpCapacity ? operationCount + headRecords : 2 * kOpCapacity);
-    }
-
-    const size_t tableBytes = (size_t) (headRecords + operationCount) * kOpTableWords * sizeof(unsigned int);
-#ifdef FW_OPENCL
-    if (kFusedOpsPos + tableBytes > kFusedOpsBytes) {
-        gpuIf->SynchronizeHost();   // every earlier upload from hFusedOps has completed
-        kFusedOpsPos = 0;
-    }
-#endif
-    unsigned int* table = (unsigned int*) (hFusedOps + kFusedOpsPos);
+    unsigned int* table = reserveOpTable(headRecords + operationCount);
     if (levels)
         for (size_t p = 0; p < (size_t) headRecords * kOpTableWords; p++)
             table[p] = p < hLevelSchedule.phaseStart.size() ? (unsigned int) hLevelSchedule.phaseStart[p] : 0;
@@ -238,14 +272,7 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::updatePartials(const int* operations
         encode(operations + source * BEAGLE_OP_COUNT, table + (headRecords + op) * kOpTableWords);
     }
 
-#ifdef FW_OPENCL
-    gpuIf->MemcpyHostToDeviceNoWait(dFusedOps, table, tableBytes);
-    kFusedOpsPos += tableBytes;
-#else
-    // TinyGPU: copied into the staging ring at once, so the one host buffer is reused at the next call; the copy runs
-    // after the previous launch and before this one (GPUInterfaceTinyGPUNV.cpp's NvMemcpyHostToDevice)
-    gpuIf->MemcpyHostToDevice(dFusedOps, table, tableBytes);
-#endif
+    uploadOpTable(table, headRecords + operationCount);
 
     int cumulativeOffset = 0;
     int fusedFlags = 0;   // FUSED_HAS_CUMULATIVE 1, FUSED_SCALERS_LOG 2 (kernelsFused.cu)
@@ -278,11 +305,7 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::updatePartials(const int* operations
     GPUPtr statesOrigin   = this->getStatesOrigin();
     GPUPtr scaleOrigin    = this->getScalingFactorsOriginRaw();
     if (levels) {
-        int perGroup = kPatternsPerGroup;
-        if (perGroup <= 0 && this->kPaddedStateCount == 4)
-            perGroup = std::min(32, std::max(2, this->kPaddedPatternCount / 64));
-        else if (perGroup <= 0)   // the patterns of a group share its matrix reads
-            perGroup = std::min(8, std::max(1, this->kPaddedPatternCount / 24));
+        const int perGroup = patternsPerGroup();
         if (anyWrite)
             fusedFlags |= 4;   // FUSED_HAS_WRITES
         if (kReciprocal)
@@ -309,6 +332,77 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::updatePartials(const int* operations
 
 #ifdef BEAGLE_DEBUG_SYNCH
     gpuIf->SynchronizeHost();
+#endif
+
+    return BEAGLE_SUCCESS;
+}
+
+/* The pre-order operations by level from the root in one launch; the standard path makes one launch per operation. Above 4
+ * states the kernel reads transposed matrices, the caller's or (PREORDER_TRANSPOSE_AUTO) made here first, as the standard
+ * path's kernels do. */
+BEAGLE_GPU_TEMPLATE
+int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::updatePrePartials(const int* operations,
+                                                               int operationCount,
+                                                               int cumulativeScaleIndex,
+                                                               BeaglePartialsType partialsType) {
+    if (!fPreLevels || operationCount == 0 || partialsType != BEAGLE_PARTIALS_BOTTOM)
+        return BeagleGPUImpl<Real>::updatePrePartials(operations, operationCount, cumulativeScaleIndex, partialsType);
+    int rc = this->checkSingleChild(operations, operationCount, BEAGLE_OP_COUNT);
+    if (rc != BEAGLE_SUCCESS) return rc;
+
+    std::vector<int> transposedOperations;
+    if (this->usesAutoTranspose()) {   // more than 4 states
+        rc = this->transposeTransitionMatricesOnTheFly(operations, operationCount, transposedOperations);
+        if (rc != BEAGLE_SUCCESS) return rc;
+        operations = transposedOperations.data();
+    }
+
+    hPreReads.resize(2 * (size_t) operationCount);
+    hPreWrites.resize(operationCount);
+    for (int op = 0; op < operationCount; op++) {
+        const int* o = operations + (size_t) op * BEAGLE_OP_COUNT;
+        hPreWrites[op]        = o[0];
+        hPreReads[2 * op]     = o[3];
+        hPreReads[2 * op + 1] = o[5];
+    }
+    const int levelCount = this->scheduleLevels(operationCount, 2, hPreReads.data(), hPreWrites.data(), this->getBufferCount(),
+                                                hPreLevelOf, hPreLevelStart, hPreOrder, hPreLastWrite, hPreLastRead);
+    const int headRecords = (levelCount + 1 + kOpTableWords - 1) / kOpTableWords;
+    unsigned int* table = reserveOpTable(headRecords + operationCount);
+    for (size_t p = 0; p < (size_t) headRecords * kOpTableWords; p++)
+        table[p] = p < hPreLevelStart.size() ? (unsigned int) hPreLevelStart[p] : 0;
+
+    const unsigned int matrixStride = this->getMatrixStrideElements();
+    for (int i = 0; i < operationCount; i++) {
+        const int* o = operations + (size_t) hPreOrder[i] * BEAGLE_OP_COUNT;
+        unsigned int* r = table + (size_t) (headRecords + i) * kOpTableWords;
+        const bool siblingStates = (this->dStates[o[5]] != 0);
+        r[0] = siblingStates ? 2 : 1;
+        r[1] = 0;
+        r[2] = this->getPartialsOffsetElements(o[3]);
+        r[3] = siblingStates ? this->getStatesOffsetElements(o[5]) : this->getPartialsOffsetElements(o[5]);
+        r[4] = this->getPartialsOffsetElements(o[0]);
+        r[5] = o[4] * matrixStride;
+        r[6] = o[6] * matrixStride;
+        r[7] = 0;
+    }
+    uploadOpTable(table, headRecords + operationCount);
+
+    const int perGroup = patternsPerGroup();
+    const int groupSize = (operationCount >= 12 * levelCount ? kPreWideGroupSize : kPreGroupSize);
+    GPUPtr partialsOrigin = this->getPartialsOrigin();
+    GPUPtr statesOrigin   = this->getStatesOrigin();
+    this->gpu->LaunchKernel(fPreLevels, Dim3Int(groupSize),
+                            Dim3Int((this->kPaddedPatternCount + perGroup - 1) / perGroup), 4, 10,
+                            partialsOrigin,
+                            statesOrigin ? statesOrigin : partialsOrigin,   // never read without state tips
+                            this->getMatricesOrigin(),
+                            dFusedOps,
+                            headRecords, levelCount, this->kPaddedPatternCount, this->kCategoryCount,
+                            perGroup, groupSize);
+
+#ifdef BEAGLE_DEBUG_SYNCH
+    this->gpu->SynchronizeHost();
 #endif
 
     return BEAGLE_SUCCESS;

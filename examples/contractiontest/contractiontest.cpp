@@ -46,6 +46,16 @@
  *             log likelihood, minus t_sync, the minimum over --reps passes; totals and means for full traversals and paths.
  *             Every buffer the lists write is checked against a CPU double reference at the end of the last pass.
  *
+ *   --tinygpu --gradient --replay FILE (repeats): the gradient evaluations of a recorded HMC run. Each is a full post-order
+ *             list and the pre-order list that followed it; per evaluation, the post-order call, the upload of the root's
+ *             pre-order partials, the pre-order call and the edge derivatives (the sums only), timed one by one (each call with one
+ *             root log likelihood, minus t_sync) and together, the three as BEAST issues them. Scale factors are not used. Every
+ *             pre-order partials buffer (of every evaluation, within 256 MB) is checked against a CPU double reference, and the fused implementation against the standard one
+ *             bit for bit, with the derivative sums. --framework opencl runs it on the first OpenCL GPU, --double in double
+ *             precision. --poison first fills the GPU memory each instance will get with NaN, through a larger instance that is
+ *             then finalized, so that a value read before it is written shows. Without --replay: synthetic trees of --n
+ *             tips (default 40), every shape, a third of the tips as partials.
+ *
  * Options: --n N, --patterns P, --categories C, --states S, --threads T, --reps R, --min-chain K (bench, tinygpu),
  * --seed X.
  */
@@ -56,6 +66,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <functional>
 #include <map>
 #include <random>
@@ -90,6 +101,10 @@ struct Options {
     std::string dump;                      // --dump FILE: per-call times of the fused kernel and of its level path (--replay)
     std::vector<std::string> replayFiles;  // --replay
     int calls = 1000;                      // --calls
+    bool gradient = false;                 // --gradient (with --replay)
+    std::string framework = "tinygpu";     // --framework tinygpu|opencl (--gradient)
+    bool dbl = false;                      // --double (--gradient)
+    bool poison = false;                   // --poison (--gradient)
 } gOpt;
 
 struct Instance {
@@ -1004,6 +1019,386 @@ int replay(int resource, long long pref, long long req, long long cpuPref) {
     return failures ? 1 : 0;
 }
 
+// a recorded run's gradient evaluations: a full post-order list and the pre-order list that follows it
+struct Gradients {
+    std::string name;
+    int tips = 0, partials = 0, patterns = 0, matrices = 0;
+    std::vector<std::vector<int> > post, pre;
+};
+
+bool readGradients(const std::string& file, Gradients& g) {
+    FILE* f = fopen(file.c_str(), "rb");
+    if (!f)
+        return false;
+    g.name = file.substr(file.find_last_of('/') + 1);
+    std::map<int, std::vector<int> > info, last;
+    std::map<int, std::vector<std::pair<std::vector<int>, std::vector<int> > > > pairs;
+    std::vector<int> v;
+    int h;
+    auto read = [&](int n) { v.resize(n); return fread(v.data(), sizeof(int), n, f) == (size_t) n; };
+    while (fread(&h, sizeof(int), 1, f) == 1) {
+        if (h == 1) {
+            if (!read(9))
+                break;
+            info[v[0]] = v;
+            continue;
+        }
+        if (!read(4))
+            break;
+        const int instance = v[0], count = v[2];
+        if (!read(count * BEAGLE_OP_COUNT))
+            break;
+        if (h == 2) {
+            last[instance] = v;
+        } else {
+            const std::vector<int>& post = last[instance];
+            std::vector<int> written;   // the buffers the post-order list writes, which the pre-order list reads
+            for (size_t u = 0; u < post.size(); u += BEAGLE_OP_COUNT)
+                written.push_back(post[u]);
+            std::sort(written.begin(), written.end());
+            bool complete = callOps(post) == info[instance][1] - 1;
+            for (int u = 0; complete && u < count; u++) {
+                const int sibling = v[u * BEAGLE_OP_COUNT + 5];
+                complete = sibling < info[instance][1] || std::binary_search(written.begin(), written.end(), sibling);
+            }
+            if (complete)
+                pairs[instance].push_back({post, v});
+        }
+    }
+    fclose(f);
+    int pick = -1;
+    double best = 0;
+    for (const auto& x : pairs) {
+        const double w = (double) x.second.size() * info[x.first][5];
+        if (w > best) {
+            best = w;
+            pick = x.first;
+        }
+    }
+    if (pick < 0)
+        return false;
+    g.tips = info[pick][1];
+    g.partials = info[pick][2];
+    g.patterns = info[pick][5];
+    g.matrices = info[pick][6];
+    const auto& all = pairs[pick];
+    for (size_t i = all.size() / 2; i < all.size() && (int) g.pre.size() < gOpt.calls; i++) {
+        g.post.push_back(all[i].first);
+        g.pre.push_back(all[i].second);
+        for (size_t u = 0; u < g.post.back().size(); u += BEAGLE_OP_COUNT)
+            g.post.back()[u + 1] = g.post.back()[u + 2] = BEAGLE_OP_NONE;
+    }
+    return !g.pre.empty();
+}
+
+// one evaluation of a synthetic tree: tips 0..n-1, the post-order buffer of node v is v and its pre-order one 2n - 1 + v,
+// its matrix v; the pre-order operations in a random order with parents before children
+Gradients syntheticGradients(const std::string& shape, int n) {
+    Gradients g;
+    g.name = shape;
+    g.tips = n;
+    g.partials = 2 * (2 * n - 1);
+    g.patterns = 100;
+    g.matrices = 2 * n - 1;
+    const Tree t = makeTree(shape, n);
+    std::vector<int> post, pre, open;
+    t.postOrder(t.root, post);
+    g.post.push_back(operationsFor(t, post, 0));
+    auto expand = [&](int v) {
+        if (v >= n) {
+            open.push_back(t.left[v]);
+            open.push_back(t.right[v]);
+        }
+    };
+    expand(t.root);
+    while (!open.empty()) {
+        std::swap(open[uniformInt((int) open.size())], open.back());
+        const int v = open.back();
+        open.pop_back();
+        const int up = t.parent[v], sibling = t.left[up] == v ? t.right[up] : t.left[up];
+        pre.insert(pre.end(), {2 * n - 1 + v, BEAGLE_OP_NONE, BEAGLE_OP_NONE, 2 * n - 1 + up, v, sibling, sibling});
+        expand(v);
+    }
+    g.pre.push_back(pre);
+    return g;
+}
+
+// the buffer a list reads but does not write, among the operations' first (post-order: the root's, read by none) buffers
+int rootOf(const std::vector<int>& ops) {
+    std::vector<int> children;
+    for (size_t u = 0; u < ops.size(); u += BEAGLE_OP_COUNT) {
+        children.push_back(ops[u + 3]);
+        children.push_back(ops[u + 5]);
+    }
+    std::sort(children.begin(), children.end());
+    for (size_t u = 0; u < ops.size(); u += BEAGLE_OP_COUNT)
+        if (!std::binary_search(children.begin(), children.end(), ops[u]))
+            return ops[u];
+    return -1;
+}
+
+// --tinygpu --gradient --replay
+int gradients() {
+    const bool openCL = (gOpt.framework == "opencl");
+    int resource = -1;
+    if (openCL) {
+        const BeagleResourceList* rl = beagleGetResourceList();
+        for (int i = 0; i < rl->length && resource < 0; i++)
+            if ((rl->list[i].supportFlags & BEAGLE_FLAG_FRAMEWORK_OPENCL) && (rl->list[i].supportFlags & BEAGLE_FLAG_PROCESSOR_GPU))
+                resource = i;
+    } else {
+        resource = findTinyGPUResource();
+    }
+    if (resource < 0) {
+        printf("no %s resource\n", gOpt.framework.c_str());
+        return 77;
+    }
+    int failures = 0;
+    const int S = gOpt.states, C = gOpt.categories;
+    const long long transpose = BEAGLE_FLAG_PREORDER_TRANSPOSE_AUTO;
+    const bool synthetic = gOpt.replayFiles.empty();
+    const std::vector<std::string> sources = !synthetic ? gOpt.replayFiles : !gOpt.shapes.empty() ? gOpt.shapes :
+        std::vector<std::string>{"balanced", "random", "serial", "pectinate"};
+    for (const std::string& file : sources) {
+        Gradients g;
+        if (synthetic) {
+            g = syntheticGradients(file, gOpt.n > 0 ? gOpt.n : 40);
+        } else if (!readGradients(file, g)) {
+            printf("FAIL no gradient evaluations in %s\n", file.c_str());
+            failures++;
+            continue;
+        }
+        const int n = g.tips, P = gOpt.patternList.empty() ? g.patterns : gOpt.patterns, K = (int) g.pre.size();
+        const int compact = synthetic ? n - n / 3 : n;   // the tips after them have partials
+        Model m(S, C);
+        std::vector<std::vector<int> > tipStates(n, std::vector<int>(P));
+        for (auto& tip : tipStates)
+            for (int& x : tip)
+                x = uniform() < (synthetic ? 0.9 : 0.98) ? S : uniformInt(S);   // mostly missing: no underflow without factors
+        double preOps = 0, preLevels = 0;
+        for (const auto& ops : g.pre) {
+            preOps += (double) callOps(ops) / K;
+            std::map<int, int> depth;
+            int deepest = 0;
+            for (size_t u = 0; u < ops.size(); u += BEAGLE_OP_COUNT)
+                deepest = std::max(deepest, depth[ops[u]] = depth.count(ops[u + 3]) ? depth[ops[u + 3]] + 1 : 1);
+            preLevels += (double) deepest / K;
+        }
+        printf("gradient %s n %d S %d P %d C %d evaluations %d pre-order ops %.1f levels %.1f\n", g.name.c_str(), n, S, P, C, K, preOps, preLevels);
+        printf("     %-9s | %10s %10s %10s %10s %10s | %s\n", "variant", "post us", "root us", "pre us", "edges us", "gradient us", "check");
+        const char* names[] = {"standard", "", "", "cpu1", "cpuT", "fused", "", "", "", "", "", "", "fusedPre"};
+        const std::vector<int> order = !gOpt.kinds.empty() ? gOpt.kinds : std::vector<int>{3, 4, 0, 5, 12};
+        std::vector<double> refPre, refSums, stdPre, stdSums;
+        std::vector<double> rootPre((size_t) P * C * S);
+        for (size_t x = 0; x < rootPre.size(); x++)
+            rootPre[x] = m.freqs[x % S];
+        for (int kind : order) {
+            const bool gpu = (kind != 3 && kind != 4);
+            if (kind == 4 && !gOpt.cpu)
+                continue;
+            setenv("BEAGLE_FUSED_LEVELS", kind == 5 ? "0" : "-1", 1);   // 5: fused, pre-order as the standard one; 12: level kernels
+            const long long framework = gpu ? (openCL ? BEAGLE_FLAG_FRAMEWORK_OPENCL : BEAGLE_FLAG_FRAMEWORK_TINYGPU) : BEAGLE_FLAG_FRAMEWORK_CPU;
+            const long long precision = gOpt.dbl ? BEAGLE_FLAG_PRECISION_DOUBLE : BEAGLE_FLAG_PRECISION_SINGLE;
+            const long long pref = gpu ? (precision | BEAGLE_FLAG_SCALING_MANUAL | BEAGLE_FLAG_SCALERS_RAW) :
+                (BEAGLE_FLAG_PRECISION_DOUBLE | BEAGLE_FLAG_VECTOR_SSE | (kind == 4 ? BEAGLE_FLAG_THREADING_CPP : 0));
+            BeagleInstanceDetails details;
+            if (gOpt.poison && gpu) {   // twice the patterns, every partials buffer NaN: over the memory the instance below gets
+                const int big = beagleCreateInstance(n, g.partials, compact, S, 2 * P, 1, g.matrices + 1, C, 1, &resource, 1, pref,
+                                                     framework | precision, &details);
+                const std::vector<double> nan((size_t) 2 * P * C * S, NAN);
+                for (int b = n; b < g.partials && big >= 0; b++)
+                    beagleSetPartials(big, b, nan.data());
+                if (big >= 0)
+                    beagleFinalizeInstance(big);
+            }
+            const int id = beagleCreateInstance(n, g.partials, compact, S, P, 1, g.matrices + 1, C, 1, gpu ? &resource : NULL, gpu ? 1 : 0,
+                                                pref | transpose, framework | (gpu ? precision : 0) | (kind == 5 || kind == 12 ? BEAGLE_FLAG_PARALLELOPS_FUSED : 0),
+                                                &details);
+            unsetenv("BEAGLE_FUSED_LEVELS");
+            if (id < 0) {
+                printf("FAIL %s unavailable (%d)\n", names[kind], id);
+                failures++;
+                continue;
+            }
+            if (kind == 4)
+                beagleSetCPUThreadCount(id, gOpt.threads);
+            std::vector<double> ones(P, 1.0), p;
+            beagleSetCategoryRates(id, m.rates.data());
+            beagleSetCategoryWeights(id, 0, m.weights.data());
+            beagleSetStateFrequencies(id, 0, m.freqs.data());
+            beagleSetPatternWeights(id, ones.data());
+            for (int i = 0; i < n; i++) {
+                std::vector<double> tip;
+                for (int k = 0; k < P && i >= compact; k++)
+                    for (int x = 0; x < S; x++)
+                        tip.push_back(tipStates[i][k] == S || tipStates[i][k] == x ? 1.0 : 0.0);
+                if (i < compact)
+                    beagleSetTipStates(id, i, tipStates[i].data());
+                else
+                    beagleSetTipPartials(id, i, tip.data());
+            }
+            for (int x = 0; x < g.matrices; x++) {
+                m.matrices(0.02 + 0.16 * ((x * 37) % 101) / 101.0, p);
+                beagleSetTransitionMatrix(id, x, p.data(), 1.0);
+            }
+            std::vector<double> q((size_t) S * S);   // the generator of m.matrices, the edges' derivative matrix
+            for (int i = 0; i < S; i++)
+                for (int j = 0; j < S; j++)
+                    q[(size_t) i * S + j] = m.beta * (m.freqs[j] - (i == j ? 1.0 : 0.0));
+            std::vector<double> qc;
+            for (int c = 0; c < C; c++)
+                for (double x : q)
+                    qc.push_back(x * m.rates[c]);
+            beagleSetDifferentialMatrix(id, g.matrices, qc.data());
+            const int zero = 0, none = BEAGLE_OP_NONE;
+            std::vector<int> postBuffers, preBuffers, derivatives;
+            auto edges = [&](int i) {   // self's post-order buffer: what its sibling's operation reads, with self's matrix
+                std::map<int, int> postOf;
+                const std::vector<int>& ops = g.pre[i];
+                for (size_t u = 0; u < ops.size(); u += BEAGLE_OP_COUNT)
+                    postOf[ops[u + 6]] = ops[u + 5];
+                postBuffers.clear();
+                preBuffers.clear();
+                for (int tips = 1; tips >= 0; tips--)   // the state tips first, as BEAST's: the GPU returns the sums in that order
+                    for (size_t u = 0; u < ops.size(); u += BEAGLE_OP_COUNT)
+                        if ((postOf.at(ops[u + 4]) < compact) == (tips == 1)) {
+                            postBuffers.push_back(postOf.at(ops[u + 4]));
+                            preBuffers.push_back(ops[u]);
+                        }
+                derivatives.assign(preBuffers.size(), g.matrices);
+            };
+            auto logL = [&](int i) {
+                double out = 0;
+                const int root = rootOf(g.post[i]);
+                beagleCalculateRootLogLikelihoods(id, &root, &zero, &zero, &none, 1, &out);
+                return out;
+            };
+            auto preRoot = [&](int i) {   // the pre-order buffer the list reads and does not write
+                std::vector<int> dests;
+                for (size_t u = 0; u < g.pre[i].size(); u += BEAGLE_OP_COUNT)
+                    dests.push_back(g.pre[i][u]);
+                std::sort(dests.begin(), dests.end());
+                for (size_t u = 0; u < g.pre[i].size(); u += BEAGLE_OP_COUNT)
+                    if (!std::binary_search(dests.begin(), dests.end(), g.pre[i][u + 3]))
+                        return g.pre[i][u + 3];
+                return -1;
+            };
+            auto post = [&](int i) { return beagleUpdatePartials(id, (const BeagleOperation*) g.post[i].data(), callOps(g.post[i]), BEAGLE_OP_NONE); };
+            auto setRoot = [&](int i) { return beagleSetPartials(id, preRoot(i), rootPre.data()); };
+            auto pre = [&](int i) { return beagleUpdatePrePartials(id, (const BeagleOperation*) g.pre[i].data(), callOps(g.pre[i]), BEAGLE_OP_NONE); };
+            std::vector<double> sums;
+            auto edge = [&]() {
+                sums.assign(preBuffers.size(), 0.0);
+                return beagleCalculateEdgeDerivatives(id, postBuffers.data(), preBuffers.data(), derivatives.data(), &zero, (int) preBuffers.size(),
+                                                      NULL, sums.data(), NULL);
+            };
+            double tSync = 1e300;
+            post(0);
+            for (int rep = 0; rep < gOpt.reps * 5; rep++) {
+                auto s0 = std::chrono::steady_clock::now();
+                logL(0);
+                tSync = std::min(tSync, elapsedUs(s0));
+            }
+            std::vector<double> all, allSums, one((size_t) P * S * C);
+            size_t keep = 0;
+            double t[5] = {0, 0, 0, 0, 0};
+            std::string verdict = "ok";
+            int rc = 0;
+            for (int i = 0; i < K; i++) {
+                edges(i);
+                double best[5] = {1e300, 1e300, 1e300, 1e300, 1e300};
+                for (int rep = 0; rep < gOpt.reps; rep++) {
+                    auto timed = [&](int slot, const std::function<int()>& call, bool sync) {
+                        auto s0 = std::chrono::steady_clock::now();
+                        rc |= call();
+                        if (sync && gpu)
+                            logL(i);
+                        best[slot] = std::min(best[slot], elapsedUs(s0) - (sync && gpu ? tSync : 0));
+                    };
+                    timed(0, [&] { return post(i); }, true);
+                    timed(1, [&] { return setRoot(i); }, true);
+                    timed(2, [&] { return pre(i); }, true);
+                    timed(3, [&] { return edge(); }, false);
+                    timed(4, [&] { return setRoot(i) | pre(i) | edge(); }, false);
+                }
+                for (int x = 0; x < 5; x++)
+                    t[x] += best[x] / K;
+                // this evaluation's pre-order partials (evenly spaced ones, at most 256 MB over the evaluations) and sums
+                const size_t bytes = one.size() * sizeof(double);
+                keep = std::max<size_t>(1, std::min(preBuffers.size(), (size_t) (256e6 / (bytes * K))));
+                for (size_t k = 0; k < keep; k++) {
+                    beagleGetPartials(id, preBuffers[k * preBuffers.size() / keep], BEAGLE_OP_NONE, one.data());
+                    all.insert(all.end(), one.begin(), one.end());
+                }
+                allSums.insert(allSums.end(), sums.begin(), sums.end());
+            }
+            if (rc != 0) {
+                verdict = "FAIL rc " + std::to_string(rc);
+            } else if (kind == 3) {
+                refPre = all;
+                refSums = allSums;
+                verdict = "reference";
+            } else {
+                double dp = 0, ds = 0, scale = 0;
+                size_t nans = 0;   // a comparison with NaN is false, so max would skip it
+                for (double x : all)
+                    nans += std::isnan(x);
+                for (double x : allSums)
+                    nans += std::isnan(x);
+                for (size_t b = 0; b < all.size() / one.size(); b++)
+                    for (int k = 0; k < P; k++) {
+                        double mx = 0;
+                        for (int c = 0; c < C; c++)
+                            for (int x = 0; x < S; x++)
+                                mx = std::max(mx, refPre[((b * C + c) * P + k) * S + x]);
+                        for (int c = 0; c < C; c++)
+                            for (int x = 0; x < S; x++) {
+                                const size_t y = ((b * C + c) * P + k) * S + x;
+                                dp = std::max(dp, std::fabs(refPre[y] - all[y]) / mx);
+                            }
+                    }
+                for (size_t e = 0; e < refSums.size(); e++) {
+                    ds = std::max(ds, std::fabs(refSums[e] - allSums[e]));
+                    scale = std::max(scale, std::fabs(refSums[e]));
+                }
+                char text[160];
+                const double tolerance = gpu && !gOpt.dbl ? 2e-3 : 1e-9;
+                const bool close = nans == 0 && dp < tolerance && ds <= tolerance * scale + (gpu && !gOpt.dbl ? 1e-5 * P : 1e-9);
+                snprintf(text, sizeof(text), "%s (partials %.1e, sums %.1e of %.1e)", close ? "ok" : "FAIL", dp, ds, scale);
+                verdict = text;
+                if (nans > 0)
+                    verdict += " " + std::to_string(nans) + " NaN";
+                if (kind == 0 && stdPre.empty()) {   // a second standard instance (--kinds 3,0,0,...) is compared with the first
+                    stdPre = all;
+                    stdSums = allSums;
+                } else if (gpu && !stdPre.empty()) {
+                    size_t partialsDiffer = 0, sumsDiffer = 0, firstPartial = 0;
+                    for (size_t x = 0; x < all.size(); x++)
+                        if (memcmp(&stdPre[x], &all[x], sizeof(double)) != 0 && partialsDiffer++ == 0)
+                            firstPartial = x;
+                    double worst = 0;
+                    for (size_t x = 0; x < allSums.size(); x++)
+                        if (memcmp(&stdSums[x], &allSums[x], sizeof(double)) != 0) {
+                            sumsDiffer++;
+                            worst = std::max(worst, std::fabs(stdSums[x] - allSums[x]));
+                        }
+                    char text[200];
+                    snprintf(text, sizeof(text), ", FAIL differs from standard (%zu of %zu partials, the first at %zu: %.9g, %.9g; %zu of %zu sums, worst %.3g)",
+                             partialsDiffer, all.size(), firstPartial, stdPre[firstPartial], all[firstPartial], sumsDiffer, allSums.size(), worst);
+                    verdict += partialsDiffer + sumsDiffer == 0 ? ", equal to standard" : text;
+                }
+            }
+            if (verdict.find("FAIL") != std::string::npos)
+                failures++;
+            printf("     %-9s | %10.1f %10.1f %10.1f %10.1f %10.1f | %s %s\n", names[kind], t[0], t[1], t[2], t[3], t[4], verdict.c_str(), details.implName);
+            fflush(stdout);
+            beagleFinalizeInstance(id);
+        }
+    }
+    printf("%s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
+    return failures ? 1 : 0;
+}
+
 int tinygpu() {
     const bool cpuOnly = gOpt.cpuOnly;
     const bool withCpu = gOpt.cpu || cpuOnly;
@@ -1257,6 +1652,14 @@ int main(int argc, char** argv) {
             gOpt.replayFiles.push_back(next());
         else if (a == "--calls")
             gOpt.calls = atoi(next());
+        else if (a == "--gradient")
+            gOpt.gradient = true;
+        else if (a == "--framework")
+            gOpt.framework = next();
+        else if (a == "--double")
+            gOpt.dbl = true;
+        else if (a == "--poison")
+            gOpt.poison = true;
         else if (a == "--dump")
             gOpt.dump = next();
         else if (a == "--kinds") {
@@ -1294,7 +1697,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (gOpt.mode == "tinygpu")
-        return tinygpu();
+        return gOpt.gradient ? gradients() : tinygpu();
     if (gOpt.mode == "bench") {
         bench();
         return 0;

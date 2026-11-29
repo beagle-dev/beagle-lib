@@ -593,6 +593,14 @@ protected:
     // BeagleGPUSpectralImpl's adjoint: the patterns summed (unpadded), which choose the low-rank kernels
     int getPatternCount() const { return kPatternCount; }
 
+    // PREORDER_TRANSPOSE_AUTO: transposes each operation's own matrix into scratch matrices, which newOperation names
+    int transposeTransitionMatricesOnTheFly(const int *operations,
+                                            int operationCount,
+                                            std::vector<int>& newOperation);
+
+    // BeagleGPUFusedImpl's pre-order: the matrices are transposed on the fly (PREORDER_TRANSPOSE_AUTO, more than 4 states)
+    bool usesAutoTranspose() const { return kUsingAutoTranspose; }
+
     // Gives each of count operations a level from 0: one past every earlier operation that writes a buffer it reads or
     // writes, or reads the buffer it writes, so that a level's operations may run together after the levels before it.
     // An operation reads readsPerOperation buffers (reads, BEAGLE_OP_NONE for none) and writes one (writes), all in
@@ -1074,10 +1082,6 @@ private:
     // a buffer of pattern weights, those of the padding patterns 0: setPatternWeights and the reordering write the first
     // kPatternCount, and calcEdgeFirstDerivatives and calcCrossProducts read kPaddedPatternCount
     GPUPtr allocatePatternWeights();
-
-    int transposeTransitionMatricesOnTheFly(const int *operations,
-                                            int operationCount,
-                                            std::vector<int>& newOperation);
 
     int setMatrixBufferImpl(int matrixIndex,
                             const double* inMatrix,

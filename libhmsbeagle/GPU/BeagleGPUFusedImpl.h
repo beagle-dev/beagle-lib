@@ -48,12 +48,16 @@ private:
      * a call takes it when the list is wide or the patterns many (takesLevels), and otherwise the fused kernel above.
      * BEAGLE_FUSED_LEVELS = 0 never, 1 whenever the call allows it, unset (auto) by takesLevels. */
     GPUFunction    fFusedLevels;
+    GPUFunction    fPreLevels;          // kernelPrePartialsFusedLevels: updatePrePartials, one launch (BEAGLE_FUSED_LEVELS = 0: off)
     int            kLevelsMode;
     int            kPatternsPerGroup;   // BEAGLE_FUSED_LEVELS_PATTERNS, 0: by the pattern count
     int            kLevelGroupSize;     // BEAGLE_FUSED_LEVELS_BLOCK
+    int            kPreGroupSize;       // of the pre-order kernel (the same variable), and for a wide list
+    int            kPreWideGroupSize;
     bool           kReciprocal;         // scale by a corrected reciprocal, where the kernel can (BEAGLE_FUSED_RECIPROCAL = 0: divide)
     beagle::contraction::Scheduler hLevelScheduler;
     beagle::contraction::Schedule  hLevelSchedule;
+    std::vector<int> hPreReads, hPreWrites, hPreLevelOf, hPreLevelStart, hPreOrder, hPreLastWrite, hPreLastRead;
     GPUPtr         dFusedOps;    // the op table of the current call
     int            kOpCapacity;  // records dFusedOps holds
     /* The host bytes the op tables are uploaded from. On OpenCL an event-free arena: each call encodes its table into
@@ -64,6 +68,9 @@ private:
     size_t         kFusedOpsPos;
 
     void allocateOpTable(int capacity);
+    unsigned int* reserveOpTable(int records);                 // host bytes for the call's table, in an arena (above)
+    void uploadOpTable(const unsigned int* table, int records);
+    int patternsPerGroup() const;                              // of the level kernels
     bool takesLevels(int operationCount, int levelCount) const;
 
 public:
@@ -88,6 +95,11 @@ public:
                        int operationCount,
                        int cumulativeScalingIndex,
                        BeaglePartialsType partialsType) override;
+
+    int updatePrePartials(const int* operations,
+                          int operationCount,
+                          int cumulativeScaleIndex,
+                          BeaglePartialsType partialsType) override;
 
     char* getInstanceName() override;
     int getInstanceDetails(BeagleInstanceDetails* returnInfo) override;
