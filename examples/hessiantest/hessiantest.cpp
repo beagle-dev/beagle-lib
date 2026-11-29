@@ -27,8 +27,10 @@
 // Exit: 0 pass, 1 failure, 77 no CPU instance could be created (skipped).
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -44,6 +46,7 @@ namespace {
 typedef std::vector<double> Vec;
 const double kPi = 3.14159265358979323846;
 bool gVerbose = false;
+bool gBig = false;     // -big: the large timed problems (bigTests)
 int gBeagleErrors = 0;
 
 int chk(int rc, const char* what) {
@@ -954,7 +957,18 @@ struct Context {
     bool logLValid = true;                                // false: BEAGLE's log L is known wrong in this mode (§8 #7)
     int blockSize = 4;
     double h = 1e-5;
+    std::vector<size_t> budgets;                          // library reruns under these scratch budgets (bytes)
 };
+
+// the library's pattern-block scratch budget (BEAGLE_HESSIAN_SCRATCH_BYTES); 0 restores the default
+void setScratchBudget(size_t bytes) {
+    const std::string v = bytes ? std::to_string(bytes) : std::string();
+#ifdef _WIN32
+    _putenv_s("BEAGLE_HESSIAN_SCRATCH_BYTES", v.c_str()); // "" removes it
+#else
+    if (bytes) setenv("BEAGLE_HESSIAN_SCRATCH_BYTES", v.c_str(), 1); else unsetenv("BEAGLE_HESSIAN_SCRATCH_BYTES");
+#endif
+}
 
 struct Metrics {
     bool ran = false, implOk = false; std::string impl, why;
@@ -1028,6 +1042,20 @@ Metrics runOne(const Context& cx, const RunSpec& rs, uint64_t seed) {
             put("lib-R5", relDiff(libNode, mt.Hnode), tol.scaled);
             put("libgrad-BEAGLE", R1 ? relDiffScaled(libGNode, bgNode, R1->gAbs) : relDiff(libG, e.g), tol.gradBeagle);
             if (R1) put("lib-R1", relDiffScaled(libNode, R1->H, R1->HAbs), tol.h1);
+            // other pattern-block sizes and X tiles give the same H and gradient within the block tolerance
+            double eb = 0.0;
+            for (size_t bytes : cx.budgets) {
+                Vec bH((size_t) B * B, NAN), bG(B, NAN);
+                setScratchBudget(bytes);
+                const int brc = beagleCalculateEdgeHessian(x.inst, posts.data(), pres.data(), qs.data(), &w0, B,
+                                                           ops.data(), (int) ops.size(), bG.data(), bH.data());
+                setScratchBudget(0);
+                double bsym = 0.0;
+                for (int i = 0; i < B; ++i) for (int j = 0; j < B; ++j) if (!(bH[(size_t) i*B+j] == bH[(size_t) j*B+i])) bsym = INFINITY;
+                const double d = (brc == BEAGLE_SUCCESS) ? std::max({relDiff(bH, libH), relDiff(bG, libG), bsym}) : INFINITY;
+                eb = std::isfinite(d) ? std::max(eb, d) : INFINITY;
+            }
+            if (!cx.budgets.empty()) put("lib-budget", eb, tol.block);
         }
     }
 
@@ -1240,10 +1268,49 @@ void contractTests(const std::vector<ImplSpec>& impls) {
     }
 }
 
+// -big (not run by ctest): large problems under the default scratch budget, timed. The diagonal and gradient are
+// checked against R3 and BEAGLE's gradient, and H must be bitwise symmetric
+void bigTests(const std::vector<ImplSpec>& impls) {
+    struct Big { int N, S, K, C; };
+    for (const Big& bg : {Big{1000, 61, 4, 8}, Big{200, 4, 4, 1000}}) {
+        // the fastest double class for S: 4-state SSE for S = 4, else generic SSE (both when built), else impls[0]
+        ImplSpec is = impls[0];
+        const std::string want = (bg.S == 4) ? "CPU-4State-SSE-Double" : "CPU-SSE-Double";
+        for (const ImplSpec& c : impls) if (want == c.name) { is = c; break; }
+        const ProblemSpec ps{bg.S, bg.N, bg.C, bg.K, false, false, false, 1.0, 7700u + bg.N, 0, false};
+        const Problem pr = makeProblem(ps);
+        Run x; RunSpec rs; rs.mode = M_RAW; rs.preScale = true;
+        const std::string impl = setup(x, pr, is, rs, ps.seed);
+        ++gRuns;
+        if (impl.empty()) { ++gFailures; printf("big: no instance\n"); continue; }
+        const Eval e = fullEvaluate(x, pr.tree.length);
+        const int B = (int) x.branches.size(), w0 = 0;
+        std::vector<int> posts, pres, qs(B, x.kQ);
+        for (int n : x.branches) { posts.push_back(x.buf[n]); pres.push_back(x.preBuf[n]); }
+        Vec H((size_t) B * B, NAN), G(B, NAN);
+        const auto t0 = std::chrono::steady_clock::now();
+        const int rc = beagleCalculateEdgeHessian(x.inst, posts.data(), pres.data(), qs.data(), &w0, B,
+                                                  x.lastPre.data(), (int) x.lastPre.size(), G.data(), H.data());
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        Vec hd(B), r3(B); for (int b = 0; b < B; ++b) { hd[b] = H[(size_t) b * B + b]; r3[b] = e.g2[b] - e.gsq[b]; }
+        bool sym = true;
+        for (int i = 0; i < B && sym; ++i) for (int j = 0; j < i; ++j) if (!(H[(size_t) i*B+j] == H[(size_t) j*B+i])) { sym = false; break; }
+        const double eDiag = relDiff(hd, r3), eGrad = relDiff(G, e.g);
+        const bool ok = rc == BEAGLE_SUCCESS && sym && eDiag <= 1e-9 && eGrad <= 1e-11;
+        if (!ok) ++gFailures;
+        printf("big %-22s N=%d S=%d K=%d C=%d: rc %d, %.2f s, diag-R3 %.2g, grad %.2g, %s%s\n", impl.c_str(), bg.N, bg.S,
+               bg.K, bg.C, rc, sec, eDiag, eGrad, sym ? "symmetric" : "NOT symmetric", ok ? "" : "  FAIL");
+        beagleFinalizeInstance(x.inst);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
-    for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "-v") gVerbose = true;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "-v") gVerbose = true;
+        if (std::string(argv[i]) == "-big") gBig = true;
+    }
 
     // the six dense CPU classes (HESSIAN_PLAN.md section 6.2); the SSE plugin is optional
     std::vector<ImplSpec> impls = {
@@ -1428,7 +1495,28 @@ int main(int argc, char** argv) {
         }
     }
 
+    // ---- pattern blocks: C = 150 with zero, fractional and (second variant) negative pattern weights; the library again
+    //      with B = 1 and TX = 1, and with B = 5 and TX = m / 4 (several blocks, a short last block, partial X tiles) ----
+    for (const ImplSpec& is : impls) for (int neg = 0; neg < 2; ++neg) {
+        if (is.S == 6) continue;
+        const ProblemSpec ps{is.S, 9, 150, 3, true, false, false, 1.0, 5100u + 7u * is.S + neg, 0, false};
+        Problem pr = makeProblem(ps);
+        if (neg) { pr.patternWeights[2] = -0.75; pr.patternWeights[7] = -2.0; pr.patternWeights[149] = -1.0; }
+        Context cx; cx.pr = &pr; cx.is = is; cx.t0 = pr.tree.length; cx.blockSize = 16;
+        const size_t m = pr.nodeOrder.size();
+        cx.budgets = {1, 5 * sizeof(double) * m * pr.K * is.S};
+        pickSecond(cx, ps.seed);
+        const HostResult R1_0 = hostReference(pr, cx.t0, pr.nodeOrder), R1_1 = hostReference(pr, cx.t1, pr.nodeOrder);
+        cx.R1_0 = &R1_0; cx.R1_1 = &R1_1;
+        char prob[64]; snprintf(prob, sizeof prob, "rnd9 S=%d K=3 C=150%s", is.S, neg ? " neg-weights" : "");
+        for (RunSpec rs : modes) {
+            if (skipMode(is, rs) || !(rs.mode == M_NONE || rs.mode == M_RAW || rs.mode == M_LOG)) continue;
+            report("blocks", prob, rs, is, runOne(cx, rs, ps.seed));
+        }
+    }
+
     contractTests(impls);
+    if (gBig) bigTests(impls);
 
     printf("\nworst error / tolerance per class (<= 1 passes; 0 for sym means bitwise symmetric):\n%-22s", "class");
     std::set<std::string> metrics; for (const auto& kv : gWorst) metrics.insert(kv.first.substr(kv.first.find('|') + 1));

@@ -52,26 +52,77 @@ namespace cpu {
 
 namespace adjoint_batched {
 
-// Row-major C (m x n) = alpha op(A) B + beta C, op(A) = A (m x k, row stride lda) or A^T (A stored k x m)
-inline void gemm(bool transA, int m, int n, int k, double alpha, const double* A, int lda,
+// Row-major C (m x n) = alpha op(A) op(B) + beta C. op(A) = A (m x k, row stride lda) or A^T (A stored k x m);
+// op(B) = B (k x n, row stride ldb) or B^T (B stored n x k). Returns at once when m or n is 0. Also used by
+// beagleCalculateEdgeHessian (BeagleCPUImpl.hpp).
+inline void gemm(bool transA, bool transB, int m, int n, int k, double alpha, const double* A, int lda,
                  const double* B, int ldb, double beta, double* C, int ldc) {
+    if (m <= 0 || n <= 0)
+        return;
 #if defined(__APPLE__) && defined(BEAGLE_HAVE_ACCELERATE)
-    cblas_dgemm(CblasRowMajor, transA ? CblasTrans : CblasNoTrans, CblasNoTrans,
+    cblas_dgemm(CblasRowMajor, transA ? CblasTrans : CblasNoTrans, transB ? CblasTrans : CblasNoTrans,
                 m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
 #else
     for (int i = 0; i < m; ++i) {
-        double* c = C + i * ldc;
+        double* c = C + (size_t) i * ldc;
+        if (transB && !transA) { // rows of A against rows of B: contiguous dot products
+            const double* a = A + (size_t) i * lda;
+            for (int j = 0; j < n; ++j) {
+                const double* b = B + (size_t) j * ldb;
+                double dot = 0.0;
+                for (int p = 0; p < k; ++p) {
+                    dot += a[p] * b[p];
+                }
+                c[j] = ((beta == 0.0) ? 0.0 : beta * c[j]) + alpha * dot;
+            }
+            continue;
+        }
         for (int j = 0; j < n; ++j) {
             c[j] = (beta == 0.0) ? 0.0 : beta * c[j];
         }
         for (int p = 0; p < k; ++p) {
-            const double a = alpha * (transA ? A[p * lda + i] : A[i * lda + p]);
+            const double a = alpha * (transA ? A[(size_t) p * lda + i] : A[(size_t) i * lda + p]);
             if (a != 0.0) {
-                const double* b = B + p * ldb;
-                for (int j = 0; j < n; ++j) {
-                    c[j] += a * b[j];
+                if (transB) {
+                    for (int j = 0; j < n; ++j) {
+                        c[j] += a * B[(size_t) j * ldb + p];
+                    }
+                } else {
+                    const double* b = B + (size_t) p * ldb;
+                    for (int j = 0; j < n; ++j) {
+                        c[j] += a * b[j];
+                    }
                 }
             }
+        }
+    }
+#endif
+}
+
+// Row-major C (m x n) = alpha op(A) B + beta C, op(A) = A (m x k, row stride lda) or A^T (A stored k x m)
+inline void gemm(bool transA, int m, int n, int k, double alpha, const double* A, int lda,
+                 const double* B, int ldb, double beta, double* C, int ldc) {
+    gemm(transA, false, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
+}
+
+// The lower triangle, diagonal included, of row-major C (n x n) += alpha A A^T, with A n x k (row stride lda).
+// The strict upper triangle is not touched.
+inline void syrkLower(int n, int k, double alpha, const double* A, int lda, double* C, int ldc) {
+    if (n <= 0 || k <= 0)
+        return;
+#if defined(__APPLE__) && defined(BEAGLE_HAVE_ACCELERATE)
+    cblas_dsyrk(CblasRowMajor, CblasLower, CblasNoTrans, n, k, alpha, A, lda, 1.0, C, ldc);
+#else
+    for (int i = 0; i < n; ++i) {
+        const double* a = A + (size_t) i * lda;
+        double* c = C + (size_t) i * ldc;
+        for (int j = 0; j <= i; ++j) {
+            const double* b = A + (size_t) j * lda;
+            double dot = 0.0;
+            for (int p = 0; p < k; ++p) {
+                dot += a[p] * b[p];
+            }
+            c[j] += alpha * dot;
         }
     }
 #endif
