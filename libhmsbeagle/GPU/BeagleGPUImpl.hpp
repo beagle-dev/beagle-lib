@@ -1292,7 +1292,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::createInstance(int tipCount,
 
     dIntegrationTmp = gpu->AllocateMemory((kPaddedPatternCount + kResultPaddedPatterns) * sizeof(Real));
 
-    dPatternWeights = gpu->AllocateMemory(kPatternCount * sizeof(Real));
+    dPatternWeights = allocatePatternWeights();
 
     dSumLogLikelihood = gpu->AllocateMemory(kSumSitesBlockCount * sizeof(Real));
 
@@ -1435,7 +1435,8 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::createInstance(int tipCount,
             hPartitionOffsets[i*2 + 1] = (i+1)*kSitesPerBlock;
         }
         hPartitionOffsets[i*2    ] = i*kSitesPerBlock;
-        hPartitionOffsets[i*2 + 1] = kPatternCount;
+        // the padding patterns too: the pre-order and derivative kernels read their partials
+        hPartitionOffsets[i*2 + 1] = kPaddedPatternCount;
 
         // size_t transferSize = sizeof(unsigned int) * kNumPatternBlocks * 2;
         // gpu->MemcpyHostToDevice(dPartitionOffsets, hPartitionOffsets, transferSize);
@@ -2462,6 +2463,18 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::setCategoryRatesWithIndex(int categoryRat
 }
 
 BEAGLE_GPU_TEMPLATE
+GPUPtr BeagleGPUImpl<BEAGLE_GPU_GENERIC>::allocatePatternWeights() {
+    GPUPtr weights = gpu->AllocateMemory(kPaddedPatternCount * sizeof(Real));
+    if (kPaddedPatternCount > kPatternCount) {
+        Real* zeroes = (Real*) gpu->CallocHost(kPaddedPatternCount, sizeof(Real));
+        checkHostMemory(zeroes);
+        gpu->MemcpyHostToDevice(weights, zeroes, sizeof(Real) * kPaddedPatternCount);
+        gpu->FreeHostMemory(zeroes);
+    }
+    return weights;
+}
+
+BEAGLE_GPU_TEMPLATE
 int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::setPatternWeights(const double* inPatternWeights) {
 
 #ifdef BEAGLE_DEBUG_FLOW
@@ -2730,7 +2743,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::reorderPatternsByPartition() {
         dTipOffsets  = gpu->AllocateMemory(tipOffsetsSize);
         gpu->MemcpyHostToDevice(dTipOffsets, hTipOffsets, tipOffsetsSize);
 
-        dPatternWeightsSort = gpu->AllocateMemory(kPatternCount * sizeof(Real));
+        dPatternWeightsSort = allocatePatternWeights();
 
         gpu->MemcpyHostToDevice(dTipTypes, hTipTypes, kTipCount * sizeof(int));
         free(hTipTypes);
