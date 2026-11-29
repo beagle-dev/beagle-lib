@@ -6,8 +6,8 @@
 #     factory offers) that prefers SPECTRAL is refused by the standard factory: BEAGLE_ERROR_NO_RESOURCE (-6), no boot, and
 #     no spectral kernel looked up in a standard variant;
 #   - the routing (S8): BEAST's pre-order requests at 61 states with no resource list, preferring GPU and DOUBLE and
-#     requiring PREORDER_TRANSPOSE_AUTO, then the same also requiring SPECTRAL: without spectral variants neither picks
-#     TinyGPU; with them the first still does not and the second picks TinyGPU-Double-Spectral.
+#     requiring PREORDER_TRANSPOSE_AUTO, then the same also requiring SPECTRAL: the first picks TinyGPU-Double, the second
+#     TinyGPU-Double-Spectral, or without spectral variants no TinyGPU implementation.
 # With the build's SPEC_ HSACOs, also:
 #   - every s1_runs.txt line: one C++ boot, its SPEC_ variants' programs only, nothing missing, no failed step and no lost
 #     GPU, exactly the line's kernels (amd_spectral_verdict, env.sh), the guard exiting at the plugin's own fini and the fake
@@ -140,8 +140,8 @@ pwait
 check "the refusal on $CHIP: a standard request preferring SPECTRAL gets BEAGLE_ERROR_NO_RESOURCE, with no boot and no spectral kernel looked up" \
     "grep -q '^4:s:std rc=-6 impl=none' $W/s2_refusal.out && ! booted s2_refusal && ! grep -q 'not found in the build' $W/s2_refusal.err"
 if [ $SPECTRAL = 1 ]; then
-    check "the routing (S8) on $CHIP: BEAST's pre-order request picks no TinyGPU implementation, and with SPECTRAL required TinyGPU-Double-Spectral" \
-        "grep -q '^61:d:std rc=' $W/s2_route.out && ! grep '^61:d:std rc=' $W/s2_route.out | grep -q TinyGPU \
+    check "the routing (S8) on $CHIP: BEAST's pre-order request picks TinyGPU-Double, and with SPECTRAL required TinyGPU-Double-Spectral" \
+        "grep -q '^61:d:std rc=[0-9]* impl=TinyGPU-Double$' $W/s2_route.out \
          && grep -q '^61:d:spec rc=[0-9]* impl=TinyGPU-Double-Spectral$' $W/s2_route.out"
     while IFS='|' read -r label cmd kernels; do
         l=s2_$label
@@ -166,9 +166,9 @@ if [ $SPECTRAL = 1 ]; then
     check "S7 on $CHIP, the refusal under failure: -2 with exactly one failed instance (the spectral attempt's; the standard factory does not retry)" \
         "grep -q '^4:s:std rc=-2 impl=none' $W/s2_s7.out && [ \"\$(grep -c 'this instance fails' $W/s2_s7.err)\" -eq 1 ]"
 else
-    check "the routing (S8) on $CHIP: BEAST's pre-order requests, with and without SPECTRAL, pick no TinyGPU implementation" \
-        "grep -q '^61:d:std rc=' $W/s2_route.out && grep -q '^61:d:spec rc=' $W/s2_route.out \
-         && ! grep -E '^61:d:(std|spec) rc=' $W/s2_route.out | grep -q TinyGPU"
+    check "the routing (S8) on $CHIP: BEAST's pre-order request picks TinyGPU-Double, and with SPECTRAL required no TinyGPU implementation" \
+        "grep -q '^61:d:std rc=[0-9]* impl=TinyGPU-Double$' $W/s2_route.out && grep -q '^61:d:spec rc=' $W/s2_route.out \
+         && ! grep '^61:d:spec rc=' $W/s2_route.out | grep -q TinyGPU"
 fi
 
 left=$(tracked_alive)   # this stage's own processes only: other stages' fakes and guards may be running
