@@ -998,6 +998,8 @@ kernelMatrixMulADBComplexMulti(KW_GLOBAL_VAR REAL* dMatrices,
         }
 
 
+        KW_LOCAL_FENCE; // the other threads have read the first entries, which are overwritten next
+
         // Move last entries in B0 and E0 to first entries in Bs and Es
         if (ty == 0) {
             Bm1[tx] = Bm1[MULTIPLY_BLOCK_SIZE*MULTIPLY_BLOCK_SIZE + tx];
@@ -1231,6 +1233,8 @@ kernelMatrixMulADBComplex(KW_GLOBAL_VAR REAL* dMatrices,
 			);
 		}
 
+
+        KW_LOCAL_FENCE; // the other threads have read the first entries, which are overwritten next
 
         // Move last entries in B0 and E0 to first entries in Bs and Es
         if (ty == 0) {
