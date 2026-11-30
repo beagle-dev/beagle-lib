@@ -15,6 +15,9 @@
  * entries to cancellation (in single precision up to all of their digits); I + V (exp(D t) - I) V^{-1} does not. The models are
  * circulant, with rates that spread over orders of magnitude (real eigenvalues when symmetric, else complex pairs), so that their
  * eigen decompositions are known; the reference is their uniformization series, whose terms are positive.
+ *
+ * Then the matrices alone, dense and fused, with two rate categories: of one model and of several, and of one with its first and
+ * with both derivatives (real eigenvalues only; compared relative to their largest entry): on a GPU, a kernel each.
  */
 
 #include <algorithm>
@@ -84,6 +87,80 @@ std::vector<double> reference(const Model& m, const double t) {
         term = next;
     }
     return sum;
+}
+
+// the order-th derivative of exp(Q rate t) with respect to t, its first row
+std::vector<double> derivative(const Model& m, const double t, const double rate, const int order) {
+    const int n = m.n;
+    std::vector<double> p = reference(m, t * rate);
+    for (int o = 0; o < order; ++o) {
+        std::vector<double> next(n);
+        for (int i = 0; i < n; ++i) {
+            next[i] -= rate * p[i];
+            for (int d = 1; d < n; ++d) next[(i + d) % n] += rate * p[i] * m.rate[d];
+        }
+        p = next;
+    }
+    return p;
+}
+
+bool matrices(int resource, const long long form, const bool single, const int S, const bool symmetric, int& runs) {
+    std::mt19937 rng(S);
+    const Model models[] = {circulant(rng, S, symmetric), circulant(rng, S, symmetric)};
+    const double rates[] = {0.5, 2.0}, weights[] = {0.5, 0.5};
+    BeagleInstanceDetails details;
+    const int inst = beagleCreateInstance(3, 5, 3, S, 4, 2, 24, 2, 0, &resource, 1, 0,
+                                          form | (single ? BEAGLE_FLAG_PRECISION_SINGLE : BEAGLE_FLAG_PRECISION_DOUBLE) | BEAGLE_FLAG_VECTOR_NONE |
+                                          (symmetric ? BEAGLE_FLAG_EIGEN_REAL : BEAGLE_FLAG_EIGEN_COMPLEX), &details);
+    if (inst < 0) return true;
+    int rc = beagleSetCategoryRates(inst, rates);
+    rc |= beagleSetCategoryWeights(inst, 0, weights);
+    for (int m = 0; m < 2; ++m)
+        rc |= beagleSetEigenDecomposition(inst, m, models[m].evec.data(), models[m].ivec.data(), models[m].eval.data());
+    printf("%-34s %2d states, %-7s:", details.implName, S, symmetric ? "real" : "complex");
+
+    bool pass = true;
+    // the largest error of these matrices, the order-th derivatives
+    auto compare = [&](const char* name, const int* indices, const int* eigens, const double* lengths, const int count, const int order) {
+        double worst = 0.0;
+        for (int b = 0; b < count; ++b) {
+            std::vector<double> out(2 * S * S);
+            rc |= beagleGetTransitionMatrix(inst, indices[b], out.data());
+            for (int c = 0; c < 2; ++c) {
+                const std::vector<double> row = derivative(models[eigens[b]], lengths[b], rates[c], order);
+                double largest = 0.0;
+                for (double x : row) largest = std::max(largest, std::fabs(x));
+                for (int i = 0; i < S; ++i) for (int j = 0; j < S; ++j) {
+                    const double p = row[(j - i + S) % S], x = out[(c * S + i) * S + j];
+                    worst = std::max(worst, std::isfinite(x) ? std::fabs(x - p) / (order ? largest : p) : INFINITY);
+                }
+            }
+        }
+        printf(" %s %.1e", name, worst);
+        pass = pass && worst < (order ? (single ? 1e-5 : 1e-12) : S > 61 ? (single ? 4e-3 : 1e-9) : (single ? 2e-3 : 1e-10));
+    };
+
+    const double lengths[] = {1e-5, 1e-3, 0.05, 1.0, 1e-5, 1e-3, 0.05, 1.0};
+    const int first[] = {0, 0, 0, 0}, second[] = {1, 1, 1, 1}, mixed[] = {0, 1, 0, 1, 1, 0, 1, 0}, rateSets[8] = {0};
+    const int p[] = {0, 1, 2, 3}, d1[] = {4, 5, 6, 7}, d2[] = {8, 9, 10, 11}, p2[] = {12, 13, 14, 15}, several[] = {16, 17, 18, 19, 20, 21, 22, 23};
+    rc |= beagleUpdateTransitionMatrices(inst, 0, p, NULL, NULL, lengths, 4);
+    compare("one model", p, first, lengths, 4, 0);
+    rc |= beagleUpdateTransitionMatricesWithMultipleModels(inst, mixed, rateSets, several, NULL, NULL, lengths, 8);
+    compare("several", several, mixed, lengths, 8, 0);
+    if (symmetric) {
+        rc |= beagleUpdateTransitionMatrices(inst, 1, p2, d1, NULL, lengths, 4);
+        compare("with d1", p2, second, lengths, 4, 0);
+        compare("d1", d1, second, lengths, 4, 1);
+        rc |= beagleUpdateTransitionMatrices(inst, 1, p, d1, d2, lengths, 4);
+        compare("with d1, d2", p, second, lengths, 4, 0);
+        compare("d1", d1, second, lengths, 4, 1);
+        compare("d2", d2, second, lengths, 4, 2);
+    }
+    pass = pass && rc == BEAGLE_SUCCESS;
+    printf("%s\n", pass ? "" : rc == BEAGLE_SUCCESS ? "  FAIL" : "  FAIL (return code)");
+    runs++;
+    beagleFinalizeInstance(inst);
+    return pass;
 }
 
 }   // namespace
@@ -175,7 +252,13 @@ int main(int, char**) {
             beagleFinalizeInstance(inst);
         }
     }
-    printf("%s (%d instances, largest relative error of an entry below 2e-3 in single and 1e-10 in double precision)\n",
+    for (int r = 0; r < resources->length; ++r) for (const long long form : {0LL, BEAGLE_FLAG_PARALLELOPS_FUSED}) for (const bool single : {true, false}) {
+        const long long needed = form | (single ? BEAGLE_FLAG_PRECISION_SINGLE : BEAGLE_FLAG_PRECISION_DOUBLE) | BEAGLE_FLAG_VECTOR_NONE;
+        if ((resources->list[r].supportFlags & needed) != needed) continue;
+        for (const int S : {4, 20, 61, 128}) for (const bool symmetric : {true, false})
+            ok = matrices(r, form, single, S, symmetric, runs) && ok;
+    }
+    printf("%s (%d instances, largest relative error of an entry below 2e-3 in single and 1e-10 in double precision, 4e-3 and 1e-9 at 128 states)\n",
            ok && runs > 0 ? "PASS" : "FAIL", runs);
     return ok && runs > 0 ? 0 : 1;
 }
