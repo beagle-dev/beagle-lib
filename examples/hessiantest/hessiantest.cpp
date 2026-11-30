@@ -1282,12 +1282,75 @@ void contractTests(const std::vector<ImplSpec>& impls) {
     }
 }
 
+// A tree large enough (m = 298 branches) that the m x m work after the jobs (the jobs' sum, H in tiles, the scatter
+// into branch order) is split over the 4 threads: H and the gradient with 4 threads, also as two jobs and with every
+// node's slots split, against one thread; H must be bitwise symmetric. The 4-state case with 150 patterns is below
+// the partials' least pattern count for threads (256), which the Hessian does not have
+void largeThreadTests(const std::vector<ImplSpec>& impls) {
+    std::vector<std::pair<ImplSpec, int>> cases = {{impls[1], 150}, {impls[0], 1024}};
+#ifdef HESSIANTEST_HAVE_SSE
+    cases.push_back({{"CPU-4State-SSE-Double", 4, BEAGLE_FLAG_VECTOR_SSE, false}, 1024});
+    cases.push_back({{"CPU-4State-SSE-Double", 4, BEAGLE_FLAG_VECTOR_SSE, false}, 150});
+#endif
+    for (const auto& cs : cases) {
+        const ImplSpec& is = cs.first;
+        const ProblemSpec ps{is.S, 150, cs.second, 2, false, false, false, 1.0, 9150u + is.S, 0, false};
+        const Problem pr = makeProblem(ps);
+        const size_t m = pr.nodeOrder.size();
+        // H and the gradient with `threads` threads under the given budgets; false if no instance or a call failed
+        auto hessian = [&](int threads, size_t accumulatorBytes, size_t slotFlops, Vec& H, Vec& G, std::string& impl) {
+            Run x; RunSpec rs; rs.mode = M_RAW; rs.preScale = true; rs.threads = threads;
+            impl = setup(x, pr, is, rs, ps.seed);
+            if (impl.empty()) return false;
+            fullEvaluate(x, pr.tree.length);
+            const int B = (int) x.branches.size(), w0 = 0;
+            std::vector<int> posts, pres, qs(B, x.kQ);
+            for (int b : x.branches) { posts.push_back(x.buf[b]); pres.push_back(x.preBuf[b]); }
+            H.assign((size_t) B * B, NAN); G.assign(B, NAN);
+            setBudget("BEAGLE_HESSIAN_ACCUMULATOR_BYTES", accumulatorBytes);
+            setBudget("BEAGLE_HESSIAN_SLOT_FLOPS", slotFlops);
+            const int rc = beagleCalculateEdgeHessian(x.inst, posts.data(), pres.data(), qs.data(), &w0, B,
+                                                      x.lastPre.data(), (int) x.lastPre.size(), G.data(), H.data());
+            setBudget("BEAGLE_HESSIAN_ACCUMULATOR_BYTES", 0);
+            setBudget("BEAGLE_HESSIAN_SLOT_FLOPS", 0);
+            beagleFinalizeInstance(x.inst);
+            return rc == BEAGLE_SUCCESS;
+        };
+        Vec H1, G1;
+        std::string impl1;
+        ++gRuns;
+        if (!hessian(1, 0, 0, H1, G1, impl1)) {
+            ++gFailures;
+            printf("large-threads %s: one thread failed  FAIL\n", is.name);
+            continue;
+        }
+        const size_t twoJobs = 2 * sizeof(double) * m * m;
+        struct Variant { const char* label; size_t accumulator, slot; };
+        const Variant variants[] = {{"4 threads", 0, 0}, {"4 threads, 2 jobs", twoJobs, 0},
+                                    {"4 threads, slots split", 1, 1}, {"4 threads, 2 jobs, slots split", twoJobs, 1}};
+        for (const Variant& v : variants) {
+            Vec H, G;
+            std::string impl;
+            ++gRuns;
+            const bool ran = hessian(4, v.accumulator, v.slot, H, G, impl);
+            bool sym = ran;
+            for (size_t i = 0; i < m && sym; ++i)
+                for (size_t j = 0; j < i; ++j) if (!(H[i * m + j] == H[j * m + i])) { sym = false; break; }
+            const double eH = ran ? relDiff(H, H1) : INFINITY, eG = ran ? relDiff(G, G1) : INFINITY;
+            const bool ok = ran && impl == is.name && sym && eH <= 1e-10 && eG <= 1e-11;
+            if (!ok) ++gFailures;
+            printf("large-threads %-22s m=%zu C=%d %-32s H %.2g, grad %.2g, %s%s\n", impl.c_str(), m, pr.C, v.label,
+                   eH, eG, sym ? "symmetric" : "NOT symmetric", ok ? "" : "  FAIL");
+        }
+    }
+}
+
 // -bench (not run by ctest; skips every other test): beagleCalculateEdgeHessian timed on random and ladder trees,
 // N = 100, 500, 2000 tips, S = 4, 20, 61, K = 4, on the plain and the SSE double class, under the default budgets.
 // The pattern count C is chosen so each call does about 4e10 flops. Flop counts per pattern and category: case 2,
 // 2 S per (i, j) pair across a node's children; lifts, 2 S^2 per subtree branch below every branch; case 1, 2 S per
 // branch pair. The time includes the checks.
-// The last column is the speedup with 4 CPU threads (BEAGLE_FLAG_THREADING_CPP, auto-partitioned patterns).
+// The last column is the speedup with 4 CPU threads (BEAGLE_FLAG_THREADING_CPP and setCPUThreadCount).
 void benchTests(const std::vector<ImplSpec>& impls) {
     printf("%-7s %5s %3s %5s %-22s %6s %8s %8s %8s %8s %9s %9s %7s\n", "tree", "N", "S", "C", "class", "sec",
            "case2 GF", "lift GF", "case1 GF", "total GF", "GF/s", "us/pat", "4thr x");
@@ -1328,7 +1391,7 @@ void benchTests(const std::vector<ImplSpec>& impls) {
         const double f2 = 2.0 * pairs * K * S, fl = 2.0 * lifted * K * S * S, f1 = 2.0 * below * K * S;
         ps.C = (int) std::max(4.0, std::min(2000.0, std::floor(4e10 / (f2 + fl + f1))));
         const Problem pr = makeProblem(ps);
-        // the best of two calls, single-threaded and with 4 CPU threads (auto-partitioned patterns)
+        // the best of two calls, single-threaded and with 4 CPU threads
         auto timeCalls = [&](int threads, std::string& impl) -> double {
             Run x; RunSpec rs; rs.mode = M_RAW; rs.preScale = true; rs.threads = threads;
             impl = setup(x, pr, is, rs, ps.seed);
@@ -1621,6 +1684,7 @@ int main(int argc, char** argv) {
     }
 
     contractTests(impls);
+    largeThreadTests(impls);
     if (gBig) bigTests(impls);
 
     printf("\nworst error / tolerance per class (<= 1 passes; 0 for sym means bitwise symmetric):\n%-22s", "class");

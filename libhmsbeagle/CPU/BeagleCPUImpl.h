@@ -27,6 +27,7 @@
 #include "libhmsbeagle/CPU/EigenDecomposition.h"
 #include "libhmsbeagle/CPU/AdjointMethods.h"
 
+#include <memory>
 #include <vector>
 #include <thread>
 #include <future>
@@ -102,7 +103,9 @@ struct HessianWorker {                  // one slot worker's scratch: the X tile
 struct HessianJob {
     int first = 0, count = 0;           // the patterns [first, first + count)
     int B = 1, TX = 1, T = 1;           // pattern block size; X tile and cache pass, in slots
-    std::vector<double> A, D, grad;     // m x m (cases above the diagonal, sum omega g g^T on and below), m, m
+    std::unique_ptr<double[]> A;        // m x m (cases above the diagonal, sum omega g g^T on and below), zeroed
+                                        // by the job itself (calcEdgeHessianRange), so the jobs zero in parallel
+    std::vector<double> D, grad;        // m, m
     std::vector<double> G, z1, z2, u, pz, sv, w, f1, f2, Pd, Qd, pb, qb, g, gs, lPrime, lk, rho, omega;  // scratch
     std::vector<HessianWorker> workers; // slot workers: [0] runs on the job's thread, [w] on pool thread helperBase + w - 1
     int helperBase = 0;
@@ -358,6 +361,13 @@ protected:
     int* gAutoPartitionIndices;
     double* gAutoPartitionOutSumLogLikelihoods;
     std::shared_future<void>* gFutures;
+
+    // beagleCalculateEdgeHessian's own pool: the threads asked for by setCPUThreadCount (THREADING_CPP), whatever the
+    // pattern count, since the Hessian's work grows with the square of the branch count. Started by the first
+    // threaded Hessian call, stopped with the instance or when the thread count changes
+    int kRequestedThreadCount = 1;
+    threadData* gHessianThreads = nullptr;
+    int kHessianThreadCount = 0;
 
 public:
     virtual ~BeagleCPUImpl();
@@ -1393,6 +1403,10 @@ protected:
     // stops and joins the threads of the pool, if there is one, and frees their operation buffers
     void stopThreads();
 
+    // the Hessian pool with `threads` threads (started if needed); stopHessianThreads stops and joins it
+    threadData* hessianThreads(int threads);
+    void stopHessianThreads();
+
     // OPS: the integers per operation (BEAGLE_BASTA_OP_COUNT, or 9 for the _v5 functions)
     template <int OPS = BEAGLE_BASTA_OP_COUNT>
     void updateInnerBastaPartials(const int* operations, // TODO make protected
@@ -1457,8 +1471,10 @@ protected:
     // the per-slot work of the Hessian's passes (HessianSlotPass); the 4-state and SSE classes override it
     virtual void calcHessianSlots(const HessianSlotPass& p);
     // the BLAS threads of work that one thread of this instance does alone (blasThreadsBegin,
-    // BeagleCPUAdjointBatched.hpp): the instance's threads, or 1 when it is single-threaded
-    int blasThreadsOfInstance() const { return (kThreadingEnabled && kNumThreads > 1) ? kNumThreads : 1; }
+    // BeagleCPUAdjointBatched.hpp): the instance's threads (setCPUThreadCount's, or its pool's), or 1
+    int blasThreadsOfInstance() const {
+        return std::max({1, kRequestedThreadCount, (kThreadingEnabled ? kNumThreads : 1)});
+    }
 
 private:
 

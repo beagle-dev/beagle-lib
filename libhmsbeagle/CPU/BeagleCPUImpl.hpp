@@ -239,11 +239,42 @@ BeagleCPUImpl<BEAGLE_CPU_GENERIC>::~BeagleCPUImpl() {
     delete gEigenDecomposition;
 
     stopThreads();
+    stopHessianThreads();
 
     // allocated also when auto-partitioning ends up disabled
     free(gAutoPartitionOperations);
     free(gAutoPartitionIndices);
     free(gAutoPartitionOutSumLogLikelihoods);
+}
+
+BEAGLE_CPU_TEMPLATE
+typename BeagleCPUImpl<BEAGLE_CPU_GENERIC>::threadData* BeagleCPUImpl<BEAGLE_CPU_GENERIC>::hessianThreads(int threads) {
+    if (kHessianThreadCount != threads) {
+        stopHessianThreads();
+        gHessianThreads = new threadData[threads];
+        kHessianThreadCount = threads;
+        for (int i = 0; i < threads; i++)
+            gHessianThreads[i].t = std::thread(&BeagleCPUImpl<BEAGLE_CPU_GENERIC>::threadWaiting, this,
+                                               &gHessianThreads[i]);
+    }
+    return gHessianThreads;
+}
+
+BEAGLE_CPU_TEMPLATE
+void BeagleCPUImpl<BEAGLE_CPU_GENERIC>::stopHessianThreads() {
+    if (gHessianThreads == nullptr)
+        return;
+    for (int i = 0; i < kHessianThreadCount; i++) {
+        threadData* td = &gHessianThreads[i];
+        std::unique_lock<std::mutex> l(td->m);
+        td->stop = true;
+        td->cv.notify_one();
+    }
+    for (int i = 0; i < kHessianThreadCount; i++)
+        gHessianThreads[i].t.join();
+    delete[] gHessianThreads;
+    gHessianThreads = nullptr;
+    kHessianThreadCount = 0;
 }
 
 BEAGLE_CPU_TEMPLATE
@@ -651,6 +682,9 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::setCPUThreadCount(int threadCount) {
 
     if (threadCount < 1)
         return BEAGLE_ERROR_OUT_OF_RANGE;
+
+    // the Hessian takes all of these threads, whatever the pattern count (its pool restarts on its next call)
+    kRequestedThreadCount = (kFlags & BEAGLE_FLAG_THREADING_CPP) ? threadCount : 1;
 
     // the previous pool and auto-partition buffers; setPatternPartitions starts a new pool
     stopThreads();
@@ -3823,14 +3857,17 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calculateCrossProducts(const int *postBuf
  * 4-state class overrides with P_c in registers and every pattern row read and written once, and the SSE classes
  * with SSE2 / NEON (the generic-state SSE class keeps the BLAS lift when the build has a BLAS).
  *
- * With auto-partitioned CPU threads, the patterns are split into J contiguous jobs on the instance's thread pool,
- * each with its own m x m accumulator: J = min(threads, patterns / 16, accumulator budget / 8 m^2), with a budget
+ * With CPU threads (setCPUThreadCount under THREADING_CPP, whatever the pattern count: unlike the partials, the work
+ * per pattern grows with m^2), the Hessian runs on its own pool of that many threads (hessianThreads). The patterns
+ * are split into J contiguous jobs, each with its own m x m accumulator, which it zeroes itself:
+ * J = min(threads, patterns / 16, accumulator budget / 8 m^2), with a budget
  * of 1 GiB (or BEAGLE_HESSIAN_ACCUMULATOR_BYTES). The jobs are summed in order, so a given J is reproducible. The
  * threads the jobs leave become slot workers: each job gets W = threads / J workers (itself and W - 1 pool threads of
  * its own), and a node's passes over its descendant slots (the lifts, case 2 and pdot / case 1) are split over them
  * when each part has at least 2^18 flops (or BEAGLE_HESSIAN_SLOT_FLOPS). The parts write disjoint slots of zdot and
  * disjoint entries of A, so the result does not depend on W beyond the GEMM row tiling. Every job and worker runs its
- * BLAS single-threaded (Accelerate on macOS 15 and later), since they already fill the cores.
+ * BLAS single-threaded (Accelerate on macOS 15 and later), since they already fill the cores. After the jobs, their
+ * sum, H in 64 x 64 tiles and its scatter into branch order are split over the pool too.
  */
 
 // in BeagleCPUAdjointBatched.hpp, included at the end of this file
@@ -4099,16 +4136,19 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessian(const HessianTopology& t,
     // a contiguous range of the patterns, and the jobs are reduced in order (reproducible for a given job count).
     // The threads the jobs leave go to slot workers: each job has W - 1 helper threads of its own, which take parts of
     // a node's slots (the descendant branches) when a node has enough work
+    // The threads are setCPUThreadCount's, on the Hessian's own pool (hessianThreads): unlike the partials, with no
+    // least pattern count, since the work per pattern grows with m^2
     int J = 1, W = 1;
-    const bool threaded = kThreadingEnabled && kAutoPartitioningEnabled && kPartitionCount > 1 && kNumThreads > 1;
+    const int threads = kRequestedThreadCount;
+    const bool threaded = threads > 1;
     if (threaded && kPatternCount > 1) {
         const size_t accumulatorBytes = sizeof(double) * (size_t) m * m;
         // at least 16 patterns per job: fewer leave the GEMMs thin and cost an m x m reduction each
-        J = (int) std::min<size_t>({(size_t) kNumThreads, (size_t) std::max(1, kPatternCount / 16),
+        J = (int) std::min<size_t>({(size_t) threads, (size_t) std::max(1, kPatternCount / 16),
                                     std::max<size_t>(1, accumulatorBudget / accumulatorBytes)});
     }
     if (threaded && m > 1)
-        W = std::min(kNumThreads / J, m); // J = 1 runs on the calling thread, so its helpers are pool threads 0..W-2
+        W = std::min(threads / J, m); // J = 1 runs on the calling thread, so its helpers are pool threads 0..W-2
 
     // everything is allocated here, before any job starts: std::bad_alloc becomes BEAGLE_ERROR_OUT_OF_MEMORY with
     // the outputs untouched
@@ -4124,7 +4164,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessian(const HessianTopology& t,
         // at least 4 slots (the thin case 2 keeps up to 4 there), at most m; the W workers' tiles share a quarter of
         // the budget
         job.TX = (int) std::min<size_t>(std::max<size_t>(4, budget / 4 / W / (sizeof(double) * V)), (size_t) m);
-        job.A.assign((size_t) m * m, 0.0); job.D.assign(m, 0.0); job.grad.assign(m, 0.0);
+        job.A.reset(new double[(size_t) m * m]); job.D.assign(m, 0.0); job.grad.assign(m, 0.0);
         job.G.resize((size_t) m * V);
         for (std::vector<double>* v : {&job.z1, &job.z2, &job.u, &job.pz, &job.sv, &job.w, &job.f1, &job.f2})
             v->resize(V);
@@ -4147,6 +4187,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessian(const HessianTopology& t,
             v->resize(job.B);
     }
 
+    threadData* pool = threaded ? hessianThreads(threads) : nullptr;
     if (J == 1) {
         // BLAS gets the instance's threads that the job leaves: one with helpers (the workers fill the cores, and
         // each runs its BLAS single-threaded), else all of them (one on a single-threaded instance)
@@ -4154,6 +4195,8 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessian(const HessianTopology& t,
         jobs[0].returnCode = calcEdgeHessianRange(t, catW, jobs[0]);
         adjoint_batched::blasThreadingRestore(blasThreading);
     } else {
+        std::vector<std::future<void>> done;
+        done.reserve(J);
         for (int j = 0; j < J; j++) {
             HessianJob* job = &jobs[j];
             std::packaged_task<void()> task([this, &t, catW, job]() {
@@ -4161,15 +4204,15 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessian(const HessianTopology& t,
                 job->returnCode = calcEdgeHessianRange(t, catW, *job);
                 adjoint_batched::blasThreadingRestore(blasThreading);
             });
-            gFutures[j] = task.get_future();
-            threadData* td = &gThreads[j * W]; // its helpers are the next W - 1 pool threads
+            done.push_back(task.get_future());
+            threadData* td = &pool[j * W]; // its helpers are the next W - 1 pool threads
             std::unique_lock<std::mutex> lock(td->m);
             td->jobs.push(std::move(task));
             lock.unlock();
             td->cv.notify_one();
         }
-        for (int j = 0; j < J; j++) // only the futures submitted here
-            gFutures[j].wait();
+        for (std::future<void>& d : done)
+            d.wait();
     }
 
     bool floatingPoint = false;
@@ -4178,32 +4221,103 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessian(const HessianTopology& t,
             return jobs[j].returnCode;
         floatingPoint |= jobs[j].floatingPoint;
     }
-    std::vector<double>& A = jobs[0].A;
+
+    // the m x m work after the jobs, in P parts over the pool threads (part 0 on this thread): part p runs f(p)
+    const int P = threaded ? std::max(1, std::min(threads, m / 64)) : 1;
+    auto inParts = [&](const std::function<void(int)>& f) {
+        std::vector<std::future<void>> done;
+        done.reserve(P - 1);
+        for (int p = 1; p < P; p++) {
+            std::packaged_task<void()> task([&f, p]() { f(p); });
+            done.push_back(task.get_future());
+            threadData* td = &pool[p - 1];
+            std::unique_lock<std::mutex> lock(td->m);
+            td->jobs.push(std::move(task));
+            lock.unlock();
+            td->cv.notify_one();
+        }
+        f(0);
+        for (std::future<void>& d : done)
+            d.wait();
+    };
+    auto rowsOf = [m, P](int p, int& r0, int& r1) {
+        r0 = (int) (((long long) m * p) / P);
+        r1 = (int) (((long long) m * (p + 1)) / P);
+    };
+
+    // the jobs' sums into job 0's, in job order (the rows split over the parts)
+    double* A = jobs[0].A.get();
     std::vector<double>& D = jobs[0].D;
     std::vector<double>& grad = jobs[0].grad;
-    for (int j = 1; j < J; j++) {
-        for (size_t x = 0; x < (size_t) m * m; x++) A[x] += jobs[j].A[x];
-        for (int x = 0; x < m; x++) { D[x] += jobs[j].D[x]; grad[x] += jobs[j].grad[x]; }
+    if (J > 1) {
+        inParts([&](int p) {
+            int r0, r1;
+            rowsOf(p, r0, r1);
+            for (int j = 1; j < J; j++) {
+                const double* Aj = jobs[j].A.get();
+                for (size_t x = (size_t) r0 * m; x < (size_t) r1 * m; x++) A[x] += Aj[x];
+            }
+        });
+        for (int j = 1; j < J; j++) {
+            for (int x = 0; x < m; x++) { D[x] += jobs[j].D[x]; grad[x] += jobs[j].grad[x]; }
+            jobs[j].A.reset();
+        }
     }
 
-    // H[i][j] = A[i][j] - A[j][i] (i < j: the case sums minus the outer product), mirrored; H[i][i] = D[i] - A[i][i]
-    for (int x = 0; x < m; x++) {
-        const size_t bx = (size_t) t.branch[x];
-        outHessian[bx * m + bx] = D[x] - A[(size_t) x * m + x];
-        for (int y = x + 1; y < m; y++) {
-            const size_t by = (size_t) t.branch[y];
-            const double v = A[(size_t) x * m + y] - A[(size_t) y * m + x];
-            outHessian[bx * m + by] = v;
-            outHessian[by * m + bx] = v;
+    // H in slot order, in place: H[i][j] = H[j][i] = A[i][j] - A[j][i] (i < j: the case sums minus the outer product),
+    // H[i][i] = D[i] - A[i][i]. In tiles of 64 x 64, so that A[j][i] is not read down a column; the parts take the
+    // tile rows in turn (row I has the tiles I, I + 1, ...)
+    const int TB = 64, nb = (m + TB - 1) / TB;
+    inParts([&](int p) {
+        for (int I = p; I < nb; I += P) {
+            const int x0 = I * TB, x1 = std::min(m, x0 + TB);
+            for (int x = x0; x < x1; x++) {
+                double* ax = A + (size_t) x * m;
+                ax[x] = D[x] - ax[x];
+                for (int y = x + 1; y < x1; y++) {
+                    const double v = ax[y] - A[(size_t) y * m + x];
+                    ax[y] = v;
+                    A[(size_t) y * m + x] = v;
+                }
+            }
+            for (int y0 = x1; y0 < m; y0 += TB) {
+                const int y1 = std::min(m, y0 + TB);
+                for (int x = x0; x < x1; x++) {
+                    double* ax = A + (size_t) x * m;
+                    for (int y = y0; y < y1; y++) {
+                        const double v = ax[y] - A[(size_t) y * m + x];
+                        ax[y] = v;
+                        A[(size_t) y * m + x] = v;
+                    }
+                }
+            }
         }
-        if (outSumDerivatives != NULL)
-            outSumDerivatives[bx] = grad[x];
-    }
-    for (size_t x = 0; x < (size_t) m * m; x++)
-        if (!std::isfinite(outHessian[x])) floatingPoint = true;
+    });
+
+    // out in branch order, row by row (each row of H scattered within one row of out), with the finiteness check
+    const int* branchOf = t.branch.data();
+    std::vector<char> nonFinite(P, 0);
+    inParts([&](int p) {
+        int r0, r1;
+        rowsOf(p, r0, r1);
+        bool bad = false;
+        for (int x = r0; x < r1; x++) {
+            const double* hx = A + (size_t) x * m;
+            double* out = outHessian + (size_t) branchOf[x] * m;
+            for (int y = 0; y < m; y++) {
+                out[branchOf[y]] = hx[y];
+                bad |= !std::isfinite(hx[y]);
+            }
+        }
+        nonFinite[p] = bad;
+    });
+    for (int p = 0; p < P; p++)
+        if (nonFinite[p]) floatingPoint = true;
     if (outSumDerivatives != NULL)
-        for (int x = 0; x < m; x++)
-            if (!std::isfinite(outSumDerivatives[x])) floatingPoint = true;
+        for (int x = 0; x < m; x++) {
+            outSumDerivatives[branchOf[x]] = grad[x];
+            if (!std::isfinite(grad[x])) floatingPoint = true;
+        }
     return floatingPoint ? BEAGLE_ERROR_FLOATING_POINT : BEAGLE_SUCCESS;
 }
 
@@ -4222,7 +4336,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
     // G: zdot (or pdot) of every slot, element (cat, slot, l, a) at ((cat m + slot) Bk + l) S + a, for pattern
     // first + s0 + l of the block; X: the weighted case-2 copy of TX slots (also the lift's temporary). Per-node
     // vectors: element (cat, l, a) at (cat Bk + l) S + a; Pd: P_c of each category as doubles
-    std::vector<double>& A = job.A;
+    double* A = job.A.get();
     std::vector<double>& D = job.D;
     std::vector<double>& grad = job.grad;
     std::vector<double>& G = job.G;
@@ -4307,7 +4421,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
                 adjoint_batched::blasThreadingRestore(blasThreading);
             });
             done.push_back(task.get_future());
-            threadData* td = &gThreads[job.helperBase + w - 1];
+            threadData* td = &gHessianThreads[job.helperBase + w - 1];
             std::unique_lock<std::mutex> lock(td->m);
             td->jobs.push(std::move(task));
             lock.unlock();
@@ -4317,6 +4431,11 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
         for (std::future<void>& d : done)
             d.wait();
     };
+
+    // zero the accumulator here, in the job's own thread (and its workers'), not before the jobs start
+    forSlots(0, m, job.slotFlops, [&](int lo, int hi, int) {
+        std::fill(A + (size_t) lo * m, A + (size_t) hi * m, 0.0);
+    });
 
     for (int s0 = 0; s0 < job.count; s0 += B) {
         const int Bk = std::min(B, job.count - s0);
@@ -4584,7 +4703,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
                     }
                     for (int cat = 0; cat < K; cat++)
                         adjoint_batched::gemm(false, true, tx, n2, (int) R, 1.0, X + (size_t) cat * TX * R,
-                                              (int) R, Grow(cat, b2), (int) R, 1.0, A.data() + (size_t) i0 * m + b2, m);
+                                              (int) R, Grow(cat, b2), (int) R, 1.0, A + (size_t) i0 * m + b2, m);
                     if (k >= 0)
                         for (int j0 = i0; j0 < i0 + tx; j0 += T) {
                             const int j1 = std::min(j0 + T, i0 + tx);
@@ -4617,7 +4736,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
             for (int x = 0; x < m; x++)
                 for (int l = 0; l < Bk; l++)
                     gs[(size_t) x * Bk + l] = std::sqrt(omega[l]) * g[(size_t) x * Bk + l];
-            adjoint_batched::syrkLower(m, Bk, 1.0, gs.data(), Bk, A.data(), m);
+            adjoint_batched::syrkLower(m, Bk, 1.0, gs.data(), Bk, A, m);
         } else {
             for (int x = 0; x < m; x++)
                 for (int y = 0; y <= x; y++) {
