@@ -38,27 +38,26 @@ namespace cpu {
 namespace spectral_sse {
 
 /*
- * y = exp(D t) u: y_i = e_i u_i for a real eigenvalue; a complex conjugate pair (i, i + 1) is rotated,
- * y_i = c u_i + s u_{i+1} and y_{i+1} = c u_{i+1} - s u_i, with s negated going backward (P^T). imag is null
- * when every eigenvalue is real.
+ * y = (exp(D t) - I) u: y_i = (e_i - 1) u_i for a real eigenvalue; for a complex conjugate pair (i, i + 1),
+ * y_i = (c - 1) u_i + s u_{i+1} and y_{i+1} = (c - 1) u_{i+1} - s u_i, with s negated going backward (P^T). imag is
+ * null when every eigenvalue is real. The caller adds x to V y (BeagleCPUSpectralImpl::expScaledMatrixVector).
  */
 template <bool Backward>
 inline void expScale(double* __restrict y, const double* __restrict u,
-                     const double* __restrict expat,
-                     const double* __restrict expatcosbt, const double* __restrict expatsinbt,
+                     const double* __restrict expm1cosbt, const double* __restrict expatsinbt,
                      const double* __restrict imag, const int S) {
     if (imag == nullptr) {
         for (int i = 0; i < S; ++i) {
-            y[i] = expat[i] * u[i];
+            y[i] = expm1cosbt[i] * u[i];
         }
         return;
     }
     for (int i = 0; i < S; ) {
         if (imag[i] == 0.0) {
-            y[i] = expat[i] * u[i];
+            y[i] = expm1cosbt[i] * u[i];
             ++i;
         } else {
-            const double c = expatcosbt[i];
+            const double c = expm1cosbt[i];
             const double s = Backward ? -expatsinbt[i] : expatsinbt[i];
             const double a = u[i];
             const double b = u[i + 1];
@@ -107,6 +106,11 @@ int BeagleCPUSpectralSSEImpl<T_PAD, P_PAD>::createInstance(int tipCount,
 
     kSimdTmpStride = (kStateCount + 3) & ~1; // at least S + 1, and even
     gSimdTmp.assign(3 * kSimdTmpStride * kPartitionCount, 0.0);
+    gTipPartials.assign((kStateCount + 1) * kSimdTmpStride, 0.0);
+    for (int i = 0; i < kStateCount; ++i) {
+        gTipPartials[i * kSimdTmpStride + i] = 1.0;
+        gTipPartials[kStateCount * kSimdTmpStride + i] = 1.0;
+    }
 
     return returnCode;
 }
@@ -143,8 +147,7 @@ void BeagleCPUSpectralSSEImpl<T_PAD, P_PAD>::forwardEigenBasis(double* y, double
     }
 
     const double* imag = (kFlags & BEAGLE_FLAG_EIGEN_COMPLEX) ? info.eval + S : nullptr;
-    spectral_sse::expScale<false>(y, v, info.expat + catOffset, info.expatcosbt + catOffset,
-                                  info.expatsinbt + catOffset, imag, S);
+    spectral_sse::expScale<false>(y, v, info.expm1cosbt + catOffset, info.expatsinbt + catOffset, imag, S);
 }
 
 template <int T_PAD, int P_PAD>
@@ -158,8 +161,7 @@ void BeagleCPUSpectralSSEImpl<T_PAD, P_PAD>::backwardEigenBasis(double* y, doubl
     simd::axpy(transposeColumns, stride, x, S, [u](int i, V_Real value) { VEC_STOREU(u + i, value); });
 
     const double* imag = (kFlags & BEAGLE_FLAG_EIGEN_COMPLEX) ? info.eval + S : nullptr;
-    spectral_sse::expScale<true>(y, u, info.expat + catOffset, info.expatcosbt + catOffset,
-                                 info.expatsinbt + catOffset, imag, S);
+    spectral_sse::expScale<true>(y, u, info.expm1cosbt + catOffset, info.expatsinbt + catOffset, imag, S);
 }
 
 template <int T_PAD, int P_PAD>
@@ -203,9 +205,10 @@ void BeagleCPUSpectralSSEImpl<T_PAD, P_PAD>::preOrder(double* destP, SpectralPre
                 } else {
                     forwardEigenBasis(y, u, partials2 ? partials2 + v : nullptr, states2 ? states2[k] : 0,
                                       *info2, catOffset);
+                    const double* x2 = partials2 ? partials2 + v : tipPartials(states2[k]);
                     simd::axpy(columns2, stride, y, S, [w, zero](int i, V_Real value) {
                         VEC_STOREU(w + i, VEC_MAX(zero, value));
-                    });
+                    }, x2);
                     cache.computedMessage(v, w, S);
                 }
             }
@@ -238,14 +241,14 @@ void BeagleCPUSpectralSSEImpl<T_PAD, P_PAD>::preOrder(double* destP, SpectralPre
                         const V_Real pushDown = VEC_MAX(zero, value);
                         simd::storeVector(u, i, S, pushDown);
                         simd::storeVector(dest, i, S, VEC_MULT(pushDown, VEC_LOADU(w + i)));
-                    });
+                    }, x);
                     cache.computedPushDown(v, u, S);
                 }
             } else {
                 backwardEigenBasis(y, u, x, *info1, catOffset);
                 simd::axpy(transposeColumns1, stride, y, S, [&](int i, V_Real value) {
                     simd::storeVector(dest, i, S, VEC_MAX(zero, value));
-                });
+                }, x);
             }
         }
     }
@@ -321,30 +324,32 @@ void BeagleCPUSpectralSSEImpl<T_PAD, P_PAD>::postOrder(double* destP,
             double* dest = destP + v;
 
             forwardEigenBasis(y, u, partials1 ? partials1 + v : nullptr, states1 ? states1[k] : 0, info1, catOffset);
+            const double* x1 = partials1 ? partials1 + v : tipPartials(states1[k]);
 
             if (singleChild) {
                 if (scaleFactors != nullptr) {
                     const V_Real oneOverScaleFactor = VEC_SPLAT(1.0 / scaleFactors[k]);
                     simd::axpy(columns1, stride, y, S, [&](int i, V_Real value) {
                         simd::storeVector(dest, i, S, VEC_MULT(VEC_MAX(zero, value), oneOverScaleFactor));
-                    });
+                    }, x1);
                 } else {
                     simd::axpy(columns1, stride, y, S, [&](int i, V_Real value) {
                         simd::storeVector(dest, i, S, VEC_MAX(zero, value));
-                    });
+                    }, x1);
                 }
                 continue;
             }
 
             simd::axpy(columns1, stride, y, S, [z1, zero](int i, V_Real value) {
                 VEC_STOREU(z1 + i, VEC_MAX(zero, value));
-            });
+            }, x1);
             if (cache.message1 != nullptr) {
                 std::memcpy(cache.message1 + v, z1, S * sizeof(double));
             }
 
             forwardEigenBasis(y, u, partials2 ? partials2 + v : nullptr, states2 ? states2[k] : 0, info2, catOffset);
 
+            const double* x2 = partials2 ? partials2 + v : tipPartials(states2[k]);
             double* m2 = (cache.message2 != nullptr) ? cache.message2 + v : nullptr;
             if (scaleFactors != nullptr) {
                 const V_Real oneOverScaleFactor = VEC_SPLAT(1.0 / scaleFactors[k]);
@@ -355,7 +360,7 @@ void BeagleCPUSpectralSSEImpl<T_PAD, P_PAD>::postOrder(double* destP,
                     }
                     simd::storeVector(dest, i, S,
                             VEC_MULT(VEC_MULT(VEC_LOADU(z1 + i), message), oneOverScaleFactor));
-                });
+                }, x2);
             } else {
                 simd::axpy(columns2, stride, y, S, [&](int i, V_Real value) {
                     const V_Real message = VEC_MAX(zero, value);
@@ -363,7 +368,7 @@ void BeagleCPUSpectralSSEImpl<T_PAD, P_PAD>::postOrder(double* destP,
                         simd::storeVector(m2, i, S, message);
                     }
                     simd::storeVector(dest, i, S, VEC_MULT(VEC_LOADU(z1 + i), message));
-                });
+                }, x2);
             }
         }
     }

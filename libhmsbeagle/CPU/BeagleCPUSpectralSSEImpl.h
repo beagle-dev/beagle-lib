@@ -125,6 +125,10 @@ private:
     // Per partition: u, y and a third vector (z1 or w), each kSimdTmpStride doubles, room for a full last vector
     // when S is odd; the stride is 0 until createInstance sets it (its base may set the pattern partitions first)
     std::vector<double> gSimdTmp;
+    std::vector<double> gTipPartials;  // a tip's partials by state, rows of kSimdTmpStride: e_0 ... e_{S-1}, then all ones (missing)
+    const double* tipPartials(int state) const {
+        return gTipPartials.data() + (state < kStateCount ? state : kStateCount) * kSimdTmpStride;
+    }
     int kSimdTmpStride = 0;
 
     double* simdTmp(int currentPartition) { return gSimdTmp.data() + currentPartition * 3 * kSimdTmpStride; }

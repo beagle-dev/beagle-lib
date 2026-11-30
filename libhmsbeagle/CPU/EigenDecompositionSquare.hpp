@@ -177,7 +177,7 @@ void EigenDecompositionSquare<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatrice
 			const REALTYPE distance = static_cast<REALTYPE>(categoryRates[l] * edgeLength);
         	for(int i=0; i<kStateCount; i++) {
         		if (!isComplex || EvalImag[i] == 0) {
-        			const REALTYPE tmp = exp(Eval[i] * distance);
+        			const REALTYPE tmp = expm1(Eval[i] * distance);
         			for(int j=0; j<kStateCount; j++) {
         				matrixTmp[i*kStateCount+j] = Ievc[i*kStateCount+j] * tmp;
         			}
@@ -186,7 +186,8 @@ void EigenDecompositionSquare<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatrice
         			int i2 = i + 1;
         			const REALTYPE b = EvalImag[i];
         			const REALTYPE expat = exp(Eval[i] * distance);
-        			const REALTYPE expatcosbt = expat * cos(b * distance);
+        			const REALTYPE sinHalf = sin((REALTYPE) 0.5 * b * distance); // cos(bt) = 1 - 2 sin(bt/2)^2
+        			const REALTYPE expatcosbt = expm1(Eval[i] * distance) - 2 * expat * sinHalf * sinHalf; // less 1
         			const REALTYPE expatsinbt = expat * sin(b * distance);
         			for(int j=0; j<kStateCount; j++) {
         				matrixTmp[ i*kStateCount+j] = expatcosbt * Ievc[ i*kStateCount+j] +
@@ -212,6 +213,7 @@ void EigenDecompositionSquare<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatrice
                     REALTYPE sum = 0.0;
                     for (int k = 0; k < kStateCount; k++)
                         sum += Evec[i*kStateCount+k] * matrixTmp[k*kStateCount+j];
+                    if (i == j) sum += 1;
                     if (sum > 0)
                         transitionMat[n] = sum;
                     else
@@ -298,7 +300,7 @@ void EigenDecompositionSquare<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatrice
 
             for (int i = 0; i < kStateCount; i++) {
                 if (!isComplex || EvalImag[i] == 0) {
-                    const REALTYPE tmp = exp(Eval[i] * distance);
+                    const REALTYPE tmp = expm1(Eval[i] * distance);
 
                     for (int j = 0; j < kStateCount; j++) {
                         matrixTmp_local[i * kStateCount + j] = Ievc[i * kStateCount + j] * tmp;
@@ -307,7 +309,8 @@ void EigenDecompositionSquare<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatrice
                     int i2 = i + 1;
                     const REALTYPE b            = EvalImag[i];
                     const REALTYPE expat        = exp(Eval[i] * distance);
-                    const REALTYPE expatcosbt   = expat * cos(b * distance);
+                    const REALTYPE sinHalf = sin((REALTYPE) 0.5 * b * distance); // cos(bt) = 1 - 2 sin(bt/2)^2
+                    const REALTYPE expatcosbt   = expm1(Eval[i] * distance) - 2 * expat * sinHalf * sinHalf; // less 1
                     const REALTYPE expatsinbt   = expat * sin(b * distance);
 
                     for (int j = 0; j < kStateCount; j++) {
@@ -327,6 +330,7 @@ void EigenDecompositionSquare<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatrice
                     for (int k = 0; k < kStateCount; k++) {
                         sum += Evec[i * kStateCount + k] * matrixTmp_local[k * kStateCount + j];
                     }
+                    if (i == j) sum += 1;
                     transitionMat[n++] = (sum > 0) ? sum : 0;
                 }
                 if (T_PAD != 0) {
@@ -370,7 +374,7 @@ void EigenDecompositionSquare<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatrice
             const REALTYPE* EvalImag = Eval + kStateCount;
             for(int i=0; i<kStateCount; i++) {
                 if (!isComplex || EvalImag[i] == 0) {
-                    const REALTYPE tmp = exp(Eval[i] * distance);
+                    const REALTYPE tmp = expm1(Eval[i] * distance);
                     for(int j=0; j<kStateCount; j++) {
                         matrixTmp[i*kStateCount+j] = Ievc[i*kStateCount+j] * tmp;
                     }
@@ -379,7 +383,8 @@ void EigenDecompositionSquare<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatrice
                     int i2 = i + 1;
                     const REALTYPE b = EvalImag[i];
                     const REALTYPE expat = exp(Eval[i] * distance);
-                    const REALTYPE expatcosbt = expat * cos(b * distance);
+                    const REALTYPE sinHalf = sin((REALTYPE) 0.5 * b * distance); // cos(bt) = 1 - 2 sin(bt/2)^2
+                    const REALTYPE expatcosbt = expm1(Eval[i] * distance) - 2 * expat * sinHalf * sinHalf; // less 1
                     const REALTYPE expatsinbt = expat * sin(b * distance);
                     for(int j=0; j<kStateCount; j++) {
                         matrixTmp[ i*kStateCount+j] = expatcosbt * Ievc[ i*kStateCount+j] +
@@ -405,6 +410,7 @@ void EigenDecompositionSquare<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatrice
                     REALTYPE sum = 0.0;
                     for (int k = 0; k < kStateCount; k++)
                         sum += Evec[i*kStateCount+k] * matrixTmp[k*kStateCount+j];
+                    if (i == j) sum += 1;
                     if (sum > 0)
                         transitionMat[n] = sum;
                     else

@@ -206,6 +206,16 @@ if(BUILD_SPECTRAL)
     add_test(gpudensetest-fused gpuspectraltest --dense --fused)
     set_tests_properties(gpudensetest gpudensetest-fused PROPERTIES SKIP_RETURN_CODE 77)
 
+    # the small entries of short branches' transition probabilities, on every resource
+    add_executable(shortbranchtest
+            spectraltest/shortbranchtest.cpp)
+    target_link_libraries(shortbranchtest
+            hmsbeagle
+            hmsbeagle-cpu
+            hmsbeagle-cpu-spectral
+            ${CMAKE_DL_LIBS})
+    add_test(shortbranchtest shortbranchtest)
+
     # spectral adjoint gradients against finite differences on the CPU (17 and 56 states), and on a GPU against the CPU
     target_link_libraries(adjointtest4 hmsbeagle-cpu-spectral)
     add_test(adjointtest4 adjointtest4 --all)
@@ -392,7 +402,7 @@ foreach(GPU_PLUGIN hmsbeagle-opencl hmsbeagle-opencl-spectral hmsbeagle-cuda hms
 endforeach()
 if(ALL_GPU_PLUGIN_DIRS)
 	string(REPLACE ";" ":" ALL_GPU_PLUGIN_DIRS "${ALL_GPU_PLUGIN_DIRS}")
-	foreach(GPU_TEST buffergrowthtest-gpu gpuspectraltest gpudensetest gpudensetest-fused gpuspectraldensetest adjointtest4-gpu bastav5test-gpu)
+	foreach(GPU_TEST buffergrowthtest-gpu gpuspectraltest gpudensetest gpudensetest-fused gpuspectraldensetest shortbranchtest adjointtest4-gpu bastav5test-gpu)
 		if(TEST ${GPU_TEST})
 			set_property(TEST ${GPU_TEST} APPEND PROPERTY ENVIRONMENT
 				"DYLD_LIBRARY_PATH=${ALL_GPU_PLUGIN_DIRS}" "LD_LIBRARY_PATH=${ALL_GPU_PLUGIN_DIRS}")

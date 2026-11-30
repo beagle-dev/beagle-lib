@@ -584,19 +584,20 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::createInstance(int tipCount,
     gPartialTmp1.resize(kPartialsPaddedStateCount * kPartitionCount);
     gPartialTmp2.resize(kPartialsPaddedStateCount * kPartitionCount);
 
-    // chunk layout: time[32 * C], then expat, cosbt, sinbt, expatcosbt and expatsinbt, each [32 * C * (S + P_PAD)],
+    // chunk layout: time[32 * C], then expat, cosbt, sinbt, expatcosbt, expatsinbt and expm1cosbt, each [32 * C * (S + P_PAD)],
     // every sub-array starting at a multiple of 64 bytes from the chunk base
     const size_t chunkMatrices = size_t(1) << kEigenInfoChunkShift;
     const size_t alignedLength = 64 / sizeof(REALTYPE);
-    const size_t subArrayLength[6] = {
+    const size_t subArrayLength[7] = {
             chunkMatrices * kCategoryCount,
+            chunkMatrices * kCategoryCount * kPartialsPaddedStateCount,
             chunkMatrices * kCategoryCount * kPartialsPaddedStateCount,
             chunkMatrices * kCategoryCount * kPartialsPaddedStateCount,
             chunkMatrices * kCategoryCount * kPartialsPaddedStateCount,
             chunkMatrices * kCategoryCount * kPartialsPaddedStateCount,
             chunkMatrices * kCategoryCount * kPartialsPaddedStateCount};
     size_t chunkLength = 0;
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 7; i++) {
         kEigenInfoChunkOffset[i] = chunkLength;
         chunkLength += (subArrayLength[i] + alignedLength - 1) / alignedLength * alignedLength;
     }
@@ -1702,6 +1703,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::updateBranchEigenInfo(int eigenIndex,
         REALTYPE* BEAGLE_RESTRICT sinbt = chunk + kEigenInfoChunkOffset[3] + slotOffset;
         REALTYPE* BEAGLE_RESTRICT expatcosbt = chunk + kEigenInfoChunkOffset[4] + slotOffset;
         REALTYPE* BEAGLE_RESTRICT expatsinbt = chunk + kEigenInfoChunkOffset[5] + slotOffset;
+        REALTYPE* BEAGLE_RESTRICT expm1cosbt = chunk + kEigenInfoChunkOffset[6] + slotOffset;
         const REALTYPE* BEAGLE_RESTRICT eval = gEigenDecomposition->getEigenValuesPtr(eigenIndex);
 
         const bool isComplex = kFlags & BEAGLE_FLAG_EIGEN_COMPLEX;
@@ -1713,18 +1715,22 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::updateBranchEigenInfo(int eigenIndex,
             const int offset = j * kPartialsPaddedStateCount;
 
             for (int k = 0; k < kStateCount; ++k) {
-                const REALTYPE e = std::exp(time * eval[k]);
+                const REALTYPE em1 = std::expm1(time * eval[k]);
+                const REALTYPE e = (em1 > REALTYPE(-0.5)) ? em1 + REALTYPE(1) : std::exp(time * eval[k]);
                 expat[offset + k] = e;
 
                 const REALTYPE imag = isComplex ? eval[kStateCount + k] : REALTYPE(0);
                 if (std::abs(imag) != REALTYPE(0)){
-                    const REALTYPE c = std::cos(time * imag);
-                    const REALTYPE s = std::sin(time * imag);
+                    const REALTYPE h = std::sin(REALTYPE(0.5) * time * imag);
+                    const REALTYPE c = REALTYPE(1) - REALTYPE(2) * h * h;
+                    const REALTYPE s = REALTYPE(2) * h * std::cos(REALTYPE(0.5) * time * imag);
                     cosbt[offset + k]      = c;
                     sinbt[offset + k]      = s;
                     expatcosbt[offset + k] = e * c;
                     expatsinbt[offset + k] = e * s;
+                    expm1cosbt[offset + k] = em1 - REALTYPE(2) * e * h * h;
                     ++k;
+                    expm1cosbt[offset + k] = expm1cosbt[offset + k - 1];
                     expat[offset + k]      = e;
                     cosbt[offset + k]      = c;
                     sinbt[offset + k]      = -s;
@@ -1735,6 +1741,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::updateBranchEigenInfo(int eigenIndex,
                     sinbt[offset + k]      = REALTYPE(0);
                     expatcosbt[offset + k] = e;
                     expatsinbt[offset + k] = REALTYPE(0);
+                    expm1cosbt[offset + k] = em1;
                 }
             }
         }
@@ -1746,6 +1753,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::updateBranchEigenInfo(int eigenIndex,
         info.sinbt = sinbt;
         info.expatcosbt = expatcosbt;
         info.expatsinbt = expatsinbt;
+        info.expm1cosbt = expm1cosbt;
     }
 
     return BEAGLE_SUCCESS;
