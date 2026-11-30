@@ -95,7 +95,7 @@ for p in $PREFIX_LIST; do
 			[ "$p" != "${p#SPEC_}" ] && gates="Spectral\$=$((s * pbs))"
 			[ "$p" != "${p#SPEC_}" ] && [ $s != 4 ] && gates="${gates} Level\$=$((s * pbs)) ^kernelSpectral(Product|Bottom)Levels\$=$((s * pbs))"
 			[ -n "${FUSED}" ] && gates="${gates} ^kernelUpPartialsFused\$=$([ $s = 4 ] && echo 256 || echo $((s * pbs)))"
-			[ -n "${FUSED}" ] && gates="${gates} ^kernelUpPartialsFusedLevels\$=512 ^kernelPrePartialsFusedLevels\$=512"   # BEAGLE_FUSED_LEVELS_BLOCK
+			[ -n "${FUSED}" ] && gates="${gates} ^kernelUpPartialsFusedLevels\$=512 ^kernelPrePartialsFusedLevels\$=512 ^kernelEdgeDerivativesFused\$=256"   # BEAGLE_FUSED_LEVELS_BLOCK
 			if [ -n "${gates}" ]; then   # NV_GATE on a second, --verbose run, whose cubin is not kept: on sm_120 --verbose
 				# changes the cubin's bytes, which must equal the daemon's compile_ptx (test_c1_cubins.py). ptxas prints its info
 				# lines on stderr; pipefail in a subshell keeps a ptxas failure

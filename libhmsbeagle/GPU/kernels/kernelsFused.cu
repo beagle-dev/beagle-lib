@@ -48,6 +48,14 @@
  *   5  self's matrix offset (4 states: as updatePartials uses it, read transposed here; above: transposed)
  *   6  the sibling's matrix offset
  *   7  the scale factors' offset
+ *
+ * kernelEdgeDerivativesFused is the one launch of BeagleGPUFusedImpl::calculateEdgeDerivatives: the branches' derivatives of
+ * kernelPartials{Partials,States}EdgeFirstDerivatives with the sums over the patterns of
+ * kernelMultipleNodeSite{,Squared}Reduction, bit for bit. A branch's record is 4 unsigned ints:
+ *   0  the post-order end: 1 partials, 2 states
+ *   1  its offset
+ *   2  the pre-order partials offset
+ *   3  the derivative matrix's offset
  */
 
 #ifndef FW_OPENCL_CPU
@@ -115,6 +123,22 @@ KW_DEVICE_FUNC __noinline__ REAL fusedLevelSlowDivide(REAL v, REAL f) { return v
 #define FUSED_LEVEL_FAST(A) 0
 #define FUSED_LEVEL_DIVIDE4(V, F, R, FAST) { for (int d = 0; d < 4; d++) V[d] = V[d] / (F); }
 #endif
+
+#ifndef CUDA
+#define FUSED_LEVEL_LOAD4(OUT, IN) { for (int e = 0; e < 4; e++) OUT[e] = (IN)[e]; }
+#elif defined(DOUBLE_PRECISION)
+#define FUSED_LEVEL_LOAD4(OUT, IN) \
+    { const double2 a = *(const double2*) (IN), b = *(const double2*) ((IN) + 2); \
+      OUT[0] = a.x; OUT[1] = a.y; OUT[2] = b.x; OUT[3] = b.y; }
+#else
+#define FUSED_LEVEL_LOAD4(OUT, IN) \
+    { const float4 a = *(const float4*) (IN); OUT[0] = a.x; OUT[1] = a.y; OUT[2] = a.z; OUT[3] = a.w; }
+#endif
+
+/* kernelEdgeDerivativesFused's sums, and a pattern's derivative from its numerator and denominator, summed over the states */
+#define FUSED_EDGE_SUM     1
+#define FUSED_EDGE_SQUARED 2
+#define FUSED_EDGE_RATIO(N, D) ((D) != 0 ? (N) / (D) : (REAL) 0)
 
 #if (PADDED_STATE_COUNT == 4)
 /* Block (16, R = 16 / C, C): each group computes all C categories of its 4 * R patterns, so a write operation needs no
@@ -366,6 +390,60 @@ KW_GLOBAL_KERNEL void kernelPrePartialsFusedLevels(KW_GLOBAL_VAR REAL* partials,
         KW_GLOBAL_FENCE;                               /* this level's outputs to the group's next levels */
     }
 }
+
+#define FUSED_EDGE_REDUCE(VALUE, AT) \
+    { fsReduce[KW_LOCAL_ID_0] = VALUE; \
+      KW_LOCAL_FENCE; \
+      for (int s = MULTI_NODE_SUM_BLOCK_SIZE / 2; s > 0; s >>= 1) { \
+          if (KW_LOCAL_ID_0 < s) fsReduce[KW_LOCAL_ID_0] += fsReduce[KW_LOCAL_ID_0 + s]; \
+          KW_LOCAL_FENCE; } \
+      if (KW_LOCAL_ID_0 == 0) out[AT] = fsReduce[0]; \
+      KW_LOCAL_FENCE; }
+
+/* Block (MULTI_NODE_SUM_BLOCK_SIZE), grid (edgeCount): a work-item computes every MULTI_NODE_SUM_BLOCK_SIZE-th pattern */
+KW_GLOBAL_KERNEL void kernelEdgeDerivativesFused(KW_GLOBAL_VAR REAL* KW_RESTRICT partials,
+                                                 KW_GLOBAL_VAR int* KW_RESTRICT states,
+                                                 KW_GLOBAL_VAR REAL* KW_RESTRICT matrices,
+                                                 const KW_GLOBAL_VAR unsigned int* KW_RESTRICT table,
+                                                 KW_GLOBAL_VAR REAL* KW_RESTRICT weights,
+                                                 KW_GLOBAL_VAR REAL* KW_RESTRICT patternWeights,
+                                                 KW_GLOBAL_VAR REAL* KW_RESTRICT out,
+                                                 int totalPatterns, int categoryCount, int groupSize, int patternsPerEdge,
+                                                 int edgeCount, int squaredOffset, int edgeFlags) {
+    KW_LOCAL_MEM REAL fsReduce[MULTI_NODE_SUM_BLOCK_SIZE];
+    const KW_GLOBAL_VAR unsigned int* r = table + KW_GROUP_ID_0 * 4;
+    const int isStates = (r[0] == 2);
+    REAL sum = 0, squared = 0;
+    for (int k = KW_LOCAL_ID_0; k < totalPatterns; k += MULTI_NODE_SUM_BLOCK_SIZE) {
+        const int state = isStates ? states[r[1] + k] : 0;
+        REAL numerator[4], denominator[4], below[4];
+        for (int s = 0; s < 4; s++) {
+            numerator[s] = denominator[s] = 0;
+            below[s] = (state >= 4 || state == s) ? (REAL) 1 : (REAL) 0;
+        }
+        KW_NO_UNROLL
+        for (int l = 0; l < categoryCount; l++) {
+            const int category = (l * totalPatterns + k) * 4;
+            const KW_GLOBAL_VAR REAL* d = matrices + r[3] + l * 16;
+            const REAL weight = weights[l];
+            REAL above[4], q[4];
+            if (!isStates) FUSED_LEVEL_LOAD4(below, partials + r[1] + category)
+            FUSED_LEVEL_LOAD4(above, partials + r[2] + category)
+            FUSED_LEVEL_APPLY_T(q, d, above, k & 3)
+            for (int s = 0; s < 4; s++) {
+                FMA(below[s], above[s] * weight, denominator[s]);
+                FMA(below[s], q[s] * weight, numerator[s]);
+            }
+        }
+        const REAL n = (numerator[0] + numerator[2]) + (numerator[1] + numerator[3]);
+        const REAL m = (denominator[0] + denominator[2]) + (denominator[1] + denominator[3]);
+        const REAL ratio = FUSED_EDGE_RATIO(n, m);
+        FMA(ratio, patternWeights[k], sum);
+        FMA(ratio * ratio, patternWeights[k], squared);
+    }
+    if (edgeFlags & FUSED_EDGE_SUM)     FUSED_EDGE_REDUCE(sum, KW_GROUP_ID_0)
+    if (edgeFlags & FUSED_EDGE_SQUARED) FUSED_EDGE_REDUCE(squared, squaredOffset + KW_GROUP_ID_0)
+}
 #else
 /* Block (S, PBS), grid (ceil(P / PBS), categoryStride): a group computes categories KW_GROUP_ID_1,
    KW_GROUP_ID_1 + categoryStride, ... of its PBS patterns. The host passes categoryStride = 1 (grid.y = 1) when some
@@ -447,16 +525,6 @@ kernelUpPartialsFused(KW_GLOBAL_VAR REAL* partials,
    vectors: nothing goes through local memory and an operation has no barrier. Returns the tile's largest value of a write
    operation, which stores its partials unscaled for fusedLevelScale */
 #define FUSED_LEVEL_TILES (PADDED_STATE_COUNT / 4)     /* the work-items of an (operation, pattern) pair */
-#ifndef CUDA
-#define FUSED_LEVEL_LOAD4(OUT, IN) { for (int e = 0; e < 4; e++) OUT[e] = (IN)[e]; }
-#elif defined(DOUBLE_PRECISION)
-#define FUSED_LEVEL_LOAD4(OUT, IN) \
-    { const double2 a = *(const double2*) (IN), b = *(const double2*) ((IN) + 2); \
-      OUT[0] = a.x; OUT[1] = a.y; OUT[2] = b.x; OUT[3] = b.y; }
-#else
-#define FUSED_LEVEL_LOAD4(OUT, IN) \
-    { const float4 a = *(const float4*) (IN); OUT[0] = a.x; OUT[1] = a.y; OUT[2] = a.z; OUT[3] = a.w; }
-#endif
 /* child states I ... I + 3 of OUT[0..3] += sum_i M[i][tile] X[i] */
 #define FUSED_LEVEL_SUM4(OUT, M, X, I) \
     { REAL xs[4]; \
@@ -707,6 +775,129 @@ KW_GLOBAL_KERNEL void kernelPrePartialsFusedLevels(KW_GLOBAL_VAR REAL* partials,
             }
         }
         KW_GLOBAL_FENCE;                               /* this level's outputs to the group's next levels */
+    }
+}
+
+/* A tile of four states of a branch's numerators and denominators at pattern k: the sums of the partials above with the
+   derivative matrix, in the base's order (from zero, one FMA per state). A known state below needs one state's sum only, and
+   the other tiles have nothing to add */
+KW_DEVICE_FUNC void fusedEdgeTile(const KW_GLOBAL_VAR REAL* partials,
+                                  const KW_GLOBAL_VAR int* states,
+                                  const KW_GLOBAL_VAR REAL* matrices,
+                                  const KW_GLOBAL_VAR REAL* weights,
+                                  const KW_GLOBAL_VAR unsigned int* r,
+                                  REAL* numerator, REAL* denominator,
+                                  int k, int tile, int totalPatterns, int categoryCount) {
+    const int isStates = (r[0] == 2);
+    int only = -1;                                     /* the known state's place in the tile */
+    REAL below[4];
+    if (isStates) {
+        const int state = states[r[1] + k];
+        if (state < PADDED_STATE_COUNT) {
+            if (state / 4 != tile) return;
+            only = state - tile * 4;
+        }
+        for (int s = 0; s < 4; s++) below[s] = (state >= PADDED_STATE_COUNT || state == tile * 4 + s) ? (REAL) 1 : (REAL) 0;
+    }
+    KW_NO_UNROLL
+    for (int l = 0; l < categoryCount; l++) {
+        const int category = (l * totalPatterns + k) * PADDED_STATE_COUNT;
+        const KW_GLOBAL_VAR REAL* d = matrices + r[3] + l * PADDED_STATE_COUNT * PADDED_STATE_COUNT + tile * 4;
+        const KW_GLOBAL_VAR REAL* above = partials + r[2] + category;
+        const REAL weight = weights[l];
+        REAL own[4], q[4];
+        if (!isStates) FUSED_LEVEL_LOAD4(below, partials + r[1] + category + tile * 4)
+        FUSED_LEVEL_LOAD4(own, above + tile * 4)
+        for (int s = 0; s < 4; s++) q[s] = 0;
+        if (only >= 0) {
+            REAL sum = 0;
+            for (int i = 0; i < PADDED_STATE_COUNT; i += 4) {
+                REAL xs[4];
+                FUSED_LEVEL_LOAD4(xs, above + i)
+                for (int j = 0; j < 4; j++) FMA(d[(i + j) * PADDED_STATE_COUNT + only], xs[j], sum);
+            }
+            for (int s = 0; s < 4; s++) if (s == only) q[s] = sum;
+        } else {
+            for (int i = 0; i < PADDED_STATE_COUNT; i += 4) FUSED_LEVEL_SUM4(q, d, above, i)
+        }
+        for (int s = 0; s < 4; s++) {
+            FMA(below[s], own[s] * weight, denominator[s]);
+            FMA(below[s], q[s] * weight, numerator[s]);
+        }
+    }
+}
+
+#define FUSED_EDGE_MAX_GROUP 256
+#ifdef IS_POWER_OF_TWO
+#define FUSED_EDGE_HALF (PADDED_STATE_COUNT / 2)
+#else
+#define FUSED_EDGE_HALF (SMALLEST_POWER_OF_TWO / 2)
+#endif
+/* Block (groupSize), grid (ceil(edgeCount / the group's branches)): a group computes patternsPerEdge patterns at a time of each
+   of groupSize / FUSED_LEVEL_TILES / patternsPerEdge branches (one, unless patternsPerEdge is the pattern count), the sums
+   over the states and then over the patterns through local memory, in the base's order: a pattern adds to the sum of its
+   place in a block of MULTI_NODE_SUM_BLOCK_SIZE patterns */
+KW_GLOBAL_KERNEL void kernelEdgeDerivativesFused(KW_GLOBAL_VAR REAL* KW_RESTRICT partials,
+                                                 KW_GLOBAL_VAR int* KW_RESTRICT states,
+                                                 KW_GLOBAL_VAR REAL* KW_RESTRICT matrices,
+                                                 const KW_GLOBAL_VAR unsigned int* KW_RESTRICT table,
+                                                 KW_GLOBAL_VAR REAL* KW_RESTRICT weights,
+                                                 KW_GLOBAL_VAR REAL* KW_RESTRICT patternWeights,
+                                                 KW_GLOBAL_VAR REAL* KW_RESTRICT out,
+                                                 int totalPatterns, int categoryCount, int groupSize, int patternsPerEdge,
+                                                 int edgeCount, int squaredOffset, int edgeFlags) {
+    KW_LOCAL_MEM REAL fsNumerator[FUSED_EDGE_MAX_GROUP * 4], fsDenominator[FUSED_EDGE_MAX_GROUP * 4];
+    KW_LOCAL_MEM REAL fsSum[MULTI_NODE_SUM_BLOCK_SIZE], fsSquared[MULTI_NODE_SUM_BLOCK_SIZE];
+    const int tile = KW_LOCAL_ID_0 % FUSED_LEVEL_TILES;
+    const int itemsPerEdge = patternsPerEdge * FUSED_LEVEL_TILES;
+    const int place = KW_LOCAL_ID_0 / itemsPerEdge;                 /* the branch's place in the group */
+    const int item = KW_LOCAL_ID_0 - place * itemsPerEdge;          /* and the work-item's among the branch's */
+    const int edge = KW_GROUP_ID_0 * (groupSize / itemsPerEdge) + place;
+    const KW_GLOBAL_VAR unsigned int* r = table + edge * 4;         /* read when the branch is one */
+    const int width = (totalPatterns < MULTI_NODE_SUM_BLOCK_SIZE) ? totalPatterns : MULTI_NODE_SUM_BLOCK_SIZE;
+    KW_LOCAL_VAR REAL* rowN = fsNumerator + KW_LOCAL_ID_0 * 4;
+    KW_LOCAL_VAR REAL* rowD = fsDenominator + KW_LOCAL_ID_0 * 4;
+    KW_LOCAL_VAR REAL* sums = fsSum + place * width;
+    KW_LOCAL_VAR REAL* squares = fsSquared + place * width;
+    for (int i = item; i < width; i += itemsPerEdge) sums[i] = squares[i] = 0;
+    for (int base = 0; base < totalPatterns; base += patternsPerEdge) {   /* uniform trip count */
+        const int k = base + item / FUSED_LEVEL_TILES;
+        const int active = (edge < edgeCount && k < totalPatterns);
+        REAL numerator[4], denominator[4];
+        for (int s = 0; s < 4; s++) numerator[s] = denominator[s] = 0;
+        if (active)
+            fusedEdgeTile(partials, states, matrices, weights, r, numerator, denominator, k, tile, totalPatterns, categoryCount);
+        for (int s = 0; s < 4; s++) { rowN[s] = numerator[s]; rowD[s] = denominator[s]; }
+        KW_LOCAL_FENCE;
+        for (int apart = FUSED_EDGE_HALF; apart >= 4; apart >>= 1) {
+            if (tile * 4 < apart && tile * 4 + apart < PADDED_STATE_COUNT)
+                for (int s = 0; s < 4; s++) {
+                    numerator[s] += rowN[apart + s];    rowN[s] = numerator[s];
+                    denominator[s] += rowD[apart + s];  rowD[s] = denominator[s];
+                }
+            KW_LOCAL_FENCE;
+        }
+        if (tile == 0 && active) {
+            const REAL n = (numerator[0] + numerator[2]) + (numerator[1] + numerator[3]);
+            const REAL m = (denominator[0] + denominator[2]) + (denominator[1] + denominator[3]);
+            const REAL ratio = FUSED_EDGE_RATIO(n, m);
+            const int at = k % MULTI_NODE_SUM_BLOCK_SIZE;
+            REAL sum = sums[at], squared = squares[at];
+            FMA(ratio, patternWeights[k], sum);
+            FMA(ratio * ratio, patternWeights[k], squared);
+            sums[at] = sum;
+            squares[at] = squared;
+        }
+        KW_LOCAL_FENCE;                                /* the next round, or the sums, read what this one wrote */
+    }
+    for (int s = MULTI_NODE_SUM_BLOCK_SIZE / 2; s > 0; s >>= 1)
+        if (s < width) {                               /* uniform; beyond width the base adds zeros */
+            for (int i = item; i < s && i + s < width; i += itemsPerEdge) { sums[i] += sums[i + s]; squares[i] += squares[i + s]; }
+            KW_LOCAL_FENCE;
+        }
+    if (item == 0 && edge < edgeCount) {
+        if (edgeFlags & FUSED_EDGE_SUM)     out[edge] = sums[0];
+        if (edgeFlags & FUSED_EDGE_SQUARED) out[squaredOffset + edge] = squares[0];
     }
 }
 #endif

@@ -888,6 +888,14 @@ int main(int argc, char** argv) {
                     for (int e = 0; e < 2 && rc == BEAGLE_SUCCESS; e++)
                         rc = beagleCalculateEdgeDerivatives(inst, &edgePost[e ? inner : tip], &edgePre[e ? inner : tip], edgeMatrix.data(), &zero, 1,
                                                             NULL, &alone[e], NULL);
+                    // the sums without the sites: both, and the squares alone
+                    std::vector<double> sums(deepRoot, NAN), sumSquares(deepRoot, NAN), onlySquares(deepRoot, NAN);
+                    if (rc == BEAGLE_SUCCESS)
+                        rc = beagleCalculateEdgeDerivatives(inst, edgePost.data(), edgePre.data(), edgeMatrix.data(), &zero, deepRoot,
+                                                            NULL, sums.data(), sumSquares.data());
+                    if (rc == BEAGLE_SUCCESS)
+                        rc = beagleCalculateEdgeDerivatives(inst, edgePost.data(), edgePre.data(), edgeMatrix.data(), &zero, deepRoot,
+                                                            NULL, NULL, onlySquares.data());
                     const std::string where = onGpu ? "" : run == 1 ? " (CPU)" : " (CPU, dense)";
                     if (run == 0) {
                         deepRef = g;
@@ -900,6 +908,9 @@ int main(int argc, char** argv) {
                         record("deep tree, edge derivatives alone" + where, rc == BEAGLE_SUCCESS ? relativeError(aloneOut, aloneRef, 0) : INFINITY);
                         record("deep tree, edge site derivatives" + where, rc == BEAGLE_SUCCESS ? relativeError(edgeSites, siteRef, 0) : INFINITY);
                         record("deep tree, edge squares" + where, rc == BEAGLE_SUCCESS ? relativeError(squares, squareRef, 0) : INFINITY);
+                        record("deep tree, edge sums without sites" + where, rc == BEAGLE_SUCCESS ? relativeError(sums, edgeRef, 0) : INFINITY);
+                        record("deep tree, edge squares without sites" + where, rc == BEAGLE_SUCCESS ? relativeError(sumSquares, squareRef, 0) : INFINITY);
+                        record("deep tree, edge squares alone" + where, rc == BEAGLE_SUCCESS ? relativeError(onlySquares, squareRef, 0) : INFINITY);
                         record("deep tree, cross products" + where, rc == BEAGLE_SUCCESS ? relativeError(cross, crossRef, 0) : INFINITY);
                         record("deep tree, TOP reads the factors" + where, rc == BEAGLE_SUCCESS ? relativeError(g, deepRef, 0) : INFINITY);
                         record("deep tree, edge derivatives" + where, rc == BEAGLE_SUCCESS ? relativeError(edges, edgeRef, 0) : INFINITY);
