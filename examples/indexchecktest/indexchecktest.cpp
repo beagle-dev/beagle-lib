@@ -243,6 +243,13 @@ static LogLikelihoods run(long long implementation, const Mode& mode, bool rejec
                        mode.name);
             }
             rejected(beagleAccumulateScaleFactors(instance, &bs, 1, kCumulative), "accumulateScaleFactors");
+            if (mode.flag == BEAGLE_FLAG_SCALING_MANUAL) {
+                const BeagleOperation reading[1] = {{kPre + 0, BEAGLE_OP_NONE, scaleCount, kPre + 4, 4, 1, 1}};
+                rejected(beagleUpdatePrePartials_v5(instance, reading, 1, BEAGLE_OP_NONE, BEAGLE_PARTIALS_TOP),
+                         "updatePrePartials TOP scale");
+                rejected(beagleUpdatePrePartials_v5(instance, reading, 1, BEAGLE_OP_NONE, BEAGLE_PARTIALS_BOTTOM),
+                         "updatePrePartials BOTTOM scale");
+            }
         } else {
             // AUTO and ALWAYS keep a node's scale state at its partials index minus the tip count
             const BeagleOperation op[1] = {{0, BEAGLE_OP_NONE, BEAGLE_OP_NONE, 1, 1, 2, 2}};

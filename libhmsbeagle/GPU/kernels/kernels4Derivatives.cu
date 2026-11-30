@@ -63,7 +63,9 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowing(KW_GLOBAL_VAR REAL* KW_RESTR
                                                     KW_GLOBAL_VAR REAL* KW_RESTRICT partials3,
                                                     KW_GLOBAL_VAR REAL* KW_RESTRICT matrices1,
                                                     KW_GLOBAL_VAR REAL* KW_RESTRICT matrices2,
-                                                    int endPattern) {
+                                                    KW_GLOBAL_VAR REAL* KW_RESTRICT scalingFactors,
+                                                    int endPattern,
+                                                    int fixedScale) {
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     todo(); // TODO
 #else // GPU implementation
@@ -74,7 +76,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowing(KW_GLOBAL_VAR REAL* KW_RESTR
     KW_LOCAL_MEM REAL sPartials2[PATTERN_BLOCK_SIZE * 4 * 4];
     /* copy PADDED_STATE_COUNT * PATTERN_BLOCK_SIZE lengthed partials*/
     if (pattern < endPattern) {
-        sPartials1[multBy16(patIdx) | tx] = partials1[y | tx]; /*All coalesced memory*/
+        sPartials1[multBy16(patIdx) | tx] = partials1[y | tx] * GROWING_SCALE_GPU(pattern); /*All coalesced memory*/
         sPartials2[multBy16(patIdx) | tx] = partials2[y | tx];
     } else {
         sPartials1[multBy16(patIdx) | tx] = 0;
@@ -134,7 +136,9 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesGrowing(KW_GLOBAL_VAR REAL* KW_RESTRIC
                                                   KW_GLOBAL_VAR REAL* KW_RESTRICT partials3,
                                                   KW_GLOBAL_VAR REAL* KW_RESTRICT matrices1,
                                                   KW_GLOBAL_VAR REAL* KW_RESTRICT matrices2,
-                                                  int endPattern) {
+                                                  KW_GLOBAL_VAR REAL* KW_RESTRICT scalingFactors,
+                                                  int endPattern,
+                                                  int fixedScale) {
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     todo(); // TODO
 #else // GPU implementation
@@ -145,7 +149,7 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesGrowing(KW_GLOBAL_VAR REAL* KW_RESTRIC
     KW_LOCAL_MEM REAL sPartials1[PATTERN_BLOCK_SIZE * 4 * 4];
     /* copy PADDED_STATE_COUNT * PATTERN_BLOCK_SIZE lengthed partials*/
     if (pattern < endPattern) {
-        sPartials1[multBy16(patIdx) | tx] = partials1[y | tx]; /*All coalesced memory*/
+        sPartials1[multBy16(patIdx) | tx] = partials1[y | tx] * GROWING_SCALE_GPU(pattern); /*All coalesced memory*/
     } else {
         sPartials1[multBy16(patIdx) | tx] = 0;
     }

@@ -410,14 +410,15 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::updatePrePartials(const int* operati
         const int* o = operations + (size_t) hPreOrder[i] * BEAGLE_OP_COUNT;
         unsigned int* r = table + (size_t) (headRecords + i) * kOpTableWords;
         const bool siblingStates = (this->dStates[o[5]] != 0);
-        r[0] = siblingStates ? 2 : 1;
+        const bool fixedScale = (this->kFlags & BEAGLE_FLAG_PREORDER_SCALE_READ) && o[2] >= 0;
+        r[0] = (siblingStates ? 2 : 1) | (fixedScale ? 1 << 2 : 0);
         r[1] = 0;
         r[2] = this->getPartialsOffsetElements(o[3]);
         r[3] = siblingStates ? this->getStatesOffsetElements(o[5]) : this->getPartialsOffsetElements(o[5]);
         r[4] = this->getPartialsOffsetElements(o[0]);
         r[5] = o[4] * matrixStride;
         r[6] = o[6] * matrixStride;
-        r[7] = 0;
+        r[7] = fixedScale ? o[2] * this->getScaleBufferSizeElements() : 0;
     }
     uploadOpTable(table, headRecords + operationCount);
 
@@ -425,11 +426,13 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::updatePrePartials(const int* operati
     const int groupSize = (operationCount >= 12 * levelCount ? kPreWideGroupSize : kPreGroupSize);
     GPUPtr partialsOrigin = this->getPartialsOrigin();
     GPUPtr statesOrigin   = this->getStatesOrigin();
+    GPUPtr scaleOrigin    = this->getScalingFactorsOriginRaw();
     this->gpu->LaunchKernel(fPreLevels, Dim3Int(groupSize),
-                            Dim3Int((this->kPaddedPatternCount + perGroup - 1) / perGroup), 4, 10,
+                            Dim3Int((this->kPaddedPatternCount + perGroup - 1) / perGroup), 5, 11,
                             partialsOrigin,
                             statesOrigin ? statesOrigin : partialsOrigin,   // never read without state tips
                             this->getMatricesOrigin(),
+                            scaleOrigin ? scaleOrigin : partialsOrigin,     // nor without scale factors
                             dFusedOps,
                             headRecords, levelCount, this->kPaddedPatternCount, this->kCategoryCount,
                             perGroup, groupSize);

@@ -1083,6 +1083,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::createInstance(int tipCount,
     } else {
         kFlags |= BEAGLE_FLAG_SCALING_MANUAL;
         kFlags |= BEAGLE_FLAG_SCALERS_RAW;
+        kFlags |= BEAGLE_FLAG_PREORDER_SCALE_READ;
     }
 
     if (preferenceFlags & BEAGLE_FLAG_EIGEN_COMPLEX || requirementFlags & BEAGLE_FLAG_EIGEN_COMPLEX) {
@@ -7128,14 +7129,19 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::upPrePartialsBottom(bool byPartition,
         GPUPtr tipStates1 = dStates[child1Index];
         GPUPtr tipStates2 = dStates[child2Index];
 
+        const bool fixedScale = (kFlags & BEAGLE_FLAG_PREORDER_SCALE_READ) && readScalingIndex >= 0;
+        GPUPtr scalingFactors = fixedScale ? dScalingFactors[readScalingIndex] : partials1;   // never read without
+
         if (tipStates2 != 0) {
             kernels->PartialsStatesGrowing(partials1, tipStates2, partials3,
                                            matrices1, matrices2,
+                                           scalingFactors, fixedScale,
                                            kPaddedPatternCount, kCategoryCount,
                                            sizeof(Real));
         } else {
             kernels->PartialsPartialsGrowing(partials1, partials2, partials3,
                                              matrices1, matrices2,
+                                             scalingFactors, fixedScale,
                                              kPaddedPatternCount, kCategoryCount,
                                              sizeof(Real));
         }
@@ -7330,7 +7336,8 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::topAsPruningOperations(const int* operati
         const int* o = operations + op * BEAGLE_OP_COUNT;
         int* p = &pruning[(size_t) op * BEAGLE_OP_COUNT];
         p[0] = o[0];
-        p[1] = p[2] = BEAGLE_OP_NONE;
+        p[1] = BEAGLE_OP_NONE;
+        p[2] = (kFlags & BEAGLE_FLAG_PREORDER_SCALE_READ) ? o[2] : BEAGLE_OP_NONE;
         p[3] = o[5];
         p[4] = o[6];
         p[5] = o[3];

@@ -4,8 +4,10 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowing(KW_GLOBAL_VAR REAL* KW_RESTR
                                                     KW_GLOBAL_VAR REAL* KW_RESTRICT partials3,
                                                     KW_GLOBAL_VAR REAL* KW_RESTRICT matrices1,
                                                     KW_GLOBAL_VAR REAL* KW_RESTRICT matrices2,
+                                                    KW_GLOBAL_VAR REAL* KW_RESTRICT scalingFactors,
 //                                                    KW_GLOBAL_VAR REAL* KW_RESTRICT tmpAcc,
-                                                    int endPattern) {
+                                                    int endPattern,
+                                                    int fixedScale) {
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     todo(); // TODO
 #else // GPU implementation
@@ -46,7 +48,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowing(KW_GLOBAL_VAR REAL* KW_RESTR
     /* copy PADDED_STATE_COUNT * PATTERN_BLOCK_SIZE lengthed partials*/
     if (pattern < endPattern) {
         // Read in permuted for partials1
-        sPartials1[ GET_SMEM_OFFSET_PARTIALS( tx, ty) ] = partials1[y | tx]; /*All coalesced memory*/
+        sPartials1[ GET_SMEM_OFFSET_PARTIALS( tx, ty) ] = partials1[y | tx] * GROWING_SCALE_GPU(pattern); /*All coalesced memory*/
 //      sPartials1Tmp[ multBy16(patIdx) | tx ] = partials1[y | tx];
         sPartials2[multBy16(patIdx) | tx] = partials2[y | tx];
     } else {

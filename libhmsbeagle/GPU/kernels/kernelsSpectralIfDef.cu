@@ -964,6 +964,16 @@ KW_GLOBAL_KERNEL void kernelPartialsDegree2GrowingSpectral(
     }
 }
 
+/* A pre-order operation's read scale factors (beagleUpdatePrePartials_v5), after its own launch */
+KW_GLOBAL_KERNEL void kernelPartialsDivideSpectral(
+        KW_GLOBAL_VAR REAL* KW_RESTRICT partials3,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT scalingFactors,
+        int totalPatterns) {
+    SPECTRAL_INDICES_GPU()
+    if (pattern < totalPatterns)
+        partials3[u] *= ((REAL)1 / scalingFactors[pattern]);
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * Level-batched traversals (BeagleGPUSpectralImpl::updatePartials and
  * updatePrePartials)
@@ -1066,11 +1076,13 @@ KW_GLOBAL_KERNEL void kernelGrowingLevel(
         KW_GLOBAL_VAR REAL* KW_RESTRICT evecOrigin,
         KW_GLOBAL_VAR REAL* KW_RESTRICT evalOrigin,
         KW_GLOBAL_VAR REAL* KW_RESTRICT distOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT scaleOrigin,
         KW_GLOBAL_VAR unsigned int* KW_RESTRICT levelQueue,
         int queueStart,
         int totalPatterns) {
     SPECTRAL_LEVEL_RECORD_GPU()
     const bool siblingStates = (flags & SPECTRAL_LEVEL_CHILD2_STATES) != 0u;
+    const bool fixedScale    = (flags & SPECTRAL_LEVEL_FIXED_SCALE) != 0u;
     KW_GLOBAL_VAR REAL* partials1    = partialsOrigin + rec[0];
     KW_GLOBAL_VAR REAL* partials2    = partialsOrigin + rec[1];
     KW_GLOBAL_VAR int*  states2      = statesOrigin   + rec[1];
@@ -1083,10 +1095,14 @@ KW_GLOBAL_KERNEL void kernelGrowingLevel(
     KW_GLOBAL_VAR REAL* evec2        = evecOrigin     + rec[6];
     KW_GLOBAL_VAR REAL* eigenValues2 = evalOrigin     + rec[7];
     KW_GLOBAL_VAR REAL* distances2   = distOrigin     + rec[8];
+    KW_GLOBAL_VAR REAL* scalingFactors = scaleOrigin  + rec[10];
     SPECTRAL_INDICES_GPU()
     SPECTRAL_COMMON_SMEM_GPU()
     SPECTRAL_LOAD_PARTIALS1_GPU()           /* sP1 = parent pre-order */
     SPECTRAL_LOAD_PARTIALS_IF_GPU(2, !siblingStates)
+    KW_LOCAL_MEM REAL sScale[PATTERN_BLOCK_SIZE];   /* as kernelPruningLevel */
+    if (fixedScale && patIdx == 0 && state < PATTERN_BLOCK_SIZE)
+        sScale[state] = scalingFactors[KW_GROUP_ID_0 * PATTERN_BLOCK_SIZE + state];
     SPECTRAL_EXP_TERMS_GPU(1)
     SPECTRAL_EXP_TERMS_GPU(2)
     if (siblingStates) {
@@ -1106,7 +1122,7 @@ KW_GLOBAL_KERNEL void kernelGrowingLevel(
         REAL sum = (REAL)0;
         SPECTRAL_FROM_EIGEN_GPU(BACKWARD, 1, sum)
         if (pattern < totalPatterns)
-            partials3[u] = sum;
+            partials3[u] = fixedScale ? sum * ((REAL)1 / sScale[patIdx]) : sum;
     }
 }
 
@@ -1120,11 +1136,13 @@ KW_GLOBAL_KERNEL void kernelGrowingTopLevel(
         KW_GLOBAL_VAR REAL* KW_RESTRICT evecOrigin,
         KW_GLOBAL_VAR REAL* KW_RESTRICT evalOrigin,
         KW_GLOBAL_VAR REAL* KW_RESTRICT distOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT scaleOrigin,
         KW_GLOBAL_VAR unsigned int* KW_RESTRICT levelQueue,
         int queueStart,
         int totalPatterns) {
     SPECTRAL_LEVEL_RECORD_GPU()
     const bool siblingStates = (flags & SPECTRAL_LEVEL_CHILD2_STATES) != 0u;
+    const bool fixedScale    = (flags & SPECTRAL_LEVEL_FIXED_SCALE) != 0u;
     KW_GLOBAL_VAR REAL* partials1    = partialsOrigin + rec[0];
     KW_GLOBAL_VAR REAL* partials2    = partialsOrigin + rec[1];
     KW_GLOBAL_VAR int*  states2      = statesOrigin   + rec[1];
@@ -1137,10 +1155,14 @@ KW_GLOBAL_KERNEL void kernelGrowingTopLevel(
     KW_GLOBAL_VAR REAL* evec2        = evecOrigin     + rec[6];
     KW_GLOBAL_VAR REAL* eigenValues2 = evalOrigin     + rec[7];
     KW_GLOBAL_VAR REAL* distances2   = distOrigin     + rec[8];
+    KW_GLOBAL_VAR REAL* scalingFactors = scaleOrigin  + rec[10];
     SPECTRAL_INDICES_GPU()
     SPECTRAL_COMMON_SMEM_GPU()
     SPECTRAL_LOAD_PARTIALS1_GPU()           /* sP1 = parent pre-order */
     SPECTRAL_LOAD_PARTIALS_IF_GPU(2, !siblingStates)
+    KW_LOCAL_MEM REAL sScale[PATTERN_BLOCK_SIZE];   /* as kernelPruningLevel */
+    if (fixedScale && patIdx == 0 && state < PATTERN_BLOCK_SIZE)
+        sScale[state] = scalingFactors[KW_GROUP_ID_0 * PATTERN_BLOCK_SIZE + state];
     SPECTRAL_EXP_TERMS_GPU(1)
     SPECTRAL_EXP_TERMS_GPU(2)
     if (siblingStates) {
@@ -1151,7 +1173,11 @@ KW_GLOBAL_KERNEL void kernelGrowingTopLevel(
     }
     SPECTRAL_EXP_BOTH_GPU(BACKWARD, FORWARD)
     SPECTRAL_FROM_EIGEN_BOTH_GPU(BACKWARD, FORWARD)
-    SPECTRAL_WRITE_NO_SCALE_GPU()           /* (P_1^T p_par) ⊙ (P_2 x_sib) */
+    if (fixedScale) {                       /* (P_1^T p_par) ⊙ (P_2 x_sib) */
+        SPECTRAL_WRITE_FIXED_SCALE_GPU()
+    } else {
+        SPECTRAL_WRITE_NO_SCALE_GPU()
+    }
 }
 
 /* Pre-order, TOP at the root (no branch 1), as kernelPartials{Partials,States}GrowingTopRootSpectral */
@@ -1164,11 +1190,13 @@ KW_GLOBAL_KERNEL void kernelGrowingTopRootLevel(
         KW_GLOBAL_VAR REAL* KW_RESTRICT evecOrigin,
         KW_GLOBAL_VAR REAL* KW_RESTRICT evalOrigin,
         KW_GLOBAL_VAR REAL* KW_RESTRICT distOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT scaleOrigin,
         KW_GLOBAL_VAR unsigned int* KW_RESTRICT levelQueue,
         int queueStart,
         int totalPatterns) {
     SPECTRAL_LEVEL_RECORD_GPU()
     const bool siblingStates = (flags & SPECTRAL_LEVEL_CHILD2_STATES) != 0u;
+    const bool fixedScale    = (flags & SPECTRAL_LEVEL_FIXED_SCALE) != 0u;
     KW_GLOBAL_VAR REAL* partials1    = partialsOrigin + rec[0];
     KW_GLOBAL_VAR REAL* partials2    = partialsOrigin + rec[1];
     KW_GLOBAL_VAR int*  states2      = statesOrigin   + rec[1];
@@ -1177,10 +1205,14 @@ KW_GLOBAL_KERNEL void kernelGrowingTopRootLevel(
     KW_GLOBAL_VAR REAL* evec2        = evecOrigin     + rec[6];
     KW_GLOBAL_VAR REAL* eigenValues2 = evalOrigin     + rec[7];
     KW_GLOBAL_VAR REAL* distances2   = distOrigin     + rec[8];
+    KW_GLOBAL_VAR REAL* scalingFactors = scaleOrigin  + rec[10];
     SPECTRAL_INDICES_GPU()
     SPECTRAL_COMMON_SMEM_GPU()
     SPECTRAL_LOAD_PARTIALS1_GPU()           /* sP1 = root pre-order (Hadamard factor) */
     SPECTRAL_LOAD_PARTIALS_IF_GPU(2, !siblingStates)
+    KW_LOCAL_MEM REAL sScale[PATTERN_BLOCK_SIZE];   /* as kernelPruningLevel */
+    if (fixedScale && patIdx == 0 && state < PATTERN_BLOCK_SIZE)
+        sScale[state] = scalingFactors[KW_GROUP_ID_0 * PATTERN_BLOCK_SIZE + state];
     SPECTRAL_EXP_TERMS_GPU(2)
     if (siblingStates) {
         SPECTRAL_TO_EIGEN_STATES_GPU(FORWARD, 2, states2)
@@ -1192,6 +1224,7 @@ KW_GLOBAL_KERNEL void kernelGrowingTopRootLevel(
         REAL sibling = (REAL)0;
         SPECTRAL_FROM_EIGEN_GPU(FORWARD, 2, sibling)
         if (pattern < totalPatterns)
-            partials3[u] = sibling * sP1[patIdx][state];
+            partials3[u] = fixedScale ? sibling * sP1[patIdx][state] * ((REAL)1 / sScale[patIdx])
+                                      : sibling * sP1[patIdx][state];
     }
 }

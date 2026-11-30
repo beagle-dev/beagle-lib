@@ -438,6 +438,13 @@ void BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::dispatchPrePartialsOperation(con
     const int child2Index       = operation[5];
     const int child2TransMatIdx = operation[6];
 
+    // the operation's read scale factors, in a launch of its own
+    auto divide = [&]() {
+        if ((this->kFlags & BEAGLE_FLAG_PREORDER_SCALE_READ) && operation[2] >= 0)
+            this->kernels->PartialsDivideSpectral(this->dPartials[parIndex], this->getScalingFactors(operation[2]),
+                                                  this->kPaddedPatternCount);
+    };
+
     if (child2Index == BEAGLE_OP_NONE) {   // degree 2, TOP and BOTTOM alike, as calcDegree2PrePartials
         GPUPtr partials1 = this->dPartials[child1Index];
         GPUPtr partials3 = this->dPartials[parIndex];
@@ -451,6 +458,7 @@ void BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::dispatchPrePartialsOperation(con
                 dEvecT[ei1], dIevcT[ei1], this->dEigenValues[ei1], dSpectralDistances[child1TransMatIdx],
                 this->kPaddedPatternCount, this->kCategoryCount);
         }
+        divide();
         return;
     }
 
@@ -464,6 +472,7 @@ void BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::dispatchPrePartialsOperation(con
                             partials1, c2, sibIsStates,
                             partials3,
                             child1TransMatIdx, child2TransMatIdx);
+    divide();
 }
 
 BEAGLE_GPU_TEMPLATE
@@ -528,6 +537,7 @@ bool BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::launchFusedLevels(FusedKind kind
     if (!fProductLevels || (!enoughPatterns && !(mode != NULL && atoi(mode) == 1)))
         return false;
     const bool manual = (this->kFlags & BEAGLE_FLAG_SCALING_MANUAL) != 0;
+    const bool scaleRead = (this->kFlags & BEAGLE_FLAG_PREORDER_SCALE_READ) != 0;
     int eigen = -1;
     for (int op = 0; op < count; op++) {
         const int* o = operations + op * BEAGLE_OP_COUNT;
@@ -554,7 +564,7 @@ bool BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::launchFusedLevels(FusedKind kind
         const bool root    = (o[4] < 0);
         const bool states1 = (kind == FUSED_POST && this->dStates[o[3]] != 0);
         const bool states2 = (this->dStates[o[5]] != 0);
-        const bool fixed   = (kind == FUSED_POST && manual && o[2] >= 0);
+        const bool fixed   = (kind == FUSED_POST ? manual : scaleRead) && o[2] >= 0;
         r[0] = states1 ? this->getStatesOffsetElements(o[3]) : this->getPartialsOffsetElements(o[3]);
         r[1] = states2 ? this->getStatesOffsetElements(o[5]) : this->getPartialsOffsetElements(o[5]);
         r[2] = this->getPartialsOffsetElements(o[0]);
@@ -578,9 +588,9 @@ bool BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::launchFusedLevels(FusedKind kind
     GPUPtr statesOrigin   = this->getStatesOrigin() ? this->getStatesOrigin() : partialsOrigin;
     GPUPtr scaleOrigin    = this->getScalingFactorsOriginRaw() ? this->getScalingFactorsOriginRaw() : partialsOrigin;
     if (kind == FUSED_BOTTOM)
-        gpuIf->LaunchKernel(fBottomLevels, block, grid, 9, 14,
+        gpuIf->LaunchKernel(fBottomLevels, block, grid, 10, 15,
                             partialsOrigin, statesOrigin, dEvecT[eigen], dIevcT[eigen], this->dIevc[eigen], this->dEvec[eigen],
-                            this->dEigenValues[eigen], dSpectralDistancesOrigin, dLevelQueue,
+                            this->dEigenValues[eigen], dSpectralDistancesOrigin, scaleOrigin, dLevelQueue,
                             headRecords, levelCount, this->kPaddedPatternCount, this->kCategoryCount, perGroup);
     else
         gpuIf->LaunchKernel(fProductLevels, block, grid, 10, 15,
@@ -613,6 +623,8 @@ int BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::updatePrePartials(
     if (launchFusedLevels(isTop ? FUSED_TOP : FUSED_BOTTOM, operations, operationCount, levelCount))
         return BEAGLE_SUCCESS;
     ensureLevelQueue(operationCount);
+    const bool scaleRead = (this->kFlags & BEAGLE_FLAG_PREORDER_SCALE_READ) != 0;
+    const unsigned int scaleSize = this->getScaleBufferSizeElements();
 
     // each level's records: TOP's root operations (no branch 1), then the others; a degree-2 operation has its own
     // launch or copy, in its level. segment[2 * level + root ? 0 : 1] = { first record, records }
@@ -636,8 +648,9 @@ int BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::updatePrePartials(
                 else
                     fillLevelBranch(rec + 3, o[4]);
                 fillLevelBranch(rec + 6, o[6]);
-                rec[9]  = siblingStates ? SPECTRAL_LEVEL_CHILD2_STATES : 0u;
-                rec[10] = 0u;
+                const bool fixedScale = scaleRead && o[2] >= 0;
+                rec[9]  = (siblingStates ? SPECTRAL_LEVEL_CHILD2_STATES : 0u) | (fixedScale ? SPECTRAL_LEVEL_FIXED_SCALE : 0u);
+                rec[10] = fixedScale ? (unsigned int) o[2] * scaleSize : 0u;
             }
             segment[4 * level + 2 * pass + 1] = records - segment[4 * level + 2 * pass];
         }
@@ -649,13 +662,14 @@ int BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::updatePrePartials(
                                       sizeof(unsigned int) * (size_t) records * SPECTRAL_LEVEL_QUEUE_STRIDE);
     GPUPtr partialsOrigin = this->getPartialsOrigin();
     GPUPtr statesOrigin   = this->getStatesOrigin() ? this->getStatesOrigin() : partialsOrigin;
+    GPUPtr scaleOrigin    = this->getScalingFactorsOriginRaw() ? this->getScalingFactorsOriginRaw() : partialsOrigin;
     for (int level = 0; level < levelCount; level++) {
         for (int pass = 0; pass < 2; pass++) {
             const int count = segment[4 * level + 2 * pass + 1];
             if (count > 0)
                 this->kernels->GrowingLevelSpectral(isTop, pass == 0, partialsOrigin, statesOrigin,
                     dEvecTOrigin, dIevcTOrigin, this->dIevcOrigin, this->dEvecOrigin,
-                    this->dEigenValuesOrigin, dSpectralDistancesOrigin,
+                    this->dEigenValuesOrigin, dSpectralDistancesOrigin, scaleOrigin,
                     dLevelQueue, segment[4 * level + 2 * pass], count, this->kPaddedPatternCount);
         }
         for (int i = hLevelStart[level]; i < hLevelStart[level + 1]; i++) {

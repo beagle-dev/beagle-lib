@@ -738,6 +738,36 @@ int main(int argc, char** argv) {
                     record(prefix + "uncorrected misses",
                            computed && relativeError(uncorrected, cpuGradient, 0) > 0.1 ? 0.0 : INFINITY);
                     record(prefix + "all NONE as none", computed ? relativeError(allNone, uncorrected, 0) : INFINITY);
+                    if (scalers == BEAGLE_FLAG_SCALERS_RAW) {   // the TOP pre-order divided by the parents' factors (read as raw)
+                        std::vector<BeagleOperation> readTop = top;
+                        for (BeagleOperation& op : readTop) op.destinationScaleRead = op.child1Partials - 2 * M - N;
+                        if (rc == BEAGLE_SUCCESS)
+                            rc = beagleUpdatePrePartials_v5(inst, readTop.data(), (int) readTop.size(), BEAGLE_OP_NONE,
+                                                            BEAGLE_PARTIALS_TOP);
+                        const std::vector<double> read = adjoint(count, NULL, NULL, BEAGLE_OP_NONE);
+                        record(prefix + "TOP reads the factors", rc == BEAGLE_SUCCESS ? relativeError(read, cpuGradient, 0) : INFINITY);
+                        // BOTTOM: at every node, its post-order and pre-order partials together are the root's scaled likelihoods
+                        std::vector<BeagleOperation> readBottom = bottom;
+                        for (BeagleOperation& op : readBottom) op.destinationScaleRead = op.child1Partials - M - N;
+                        if (rc == BEAGLE_SUCCESS) rc = beagleSetPartials(inst, M + root, prior.data());
+                        if (rc == BEAGLE_SUCCESS)
+                            rc = beagleUpdatePrePartials_v5(inst, readBottom.data(), (int) readBottom.size(), BEAGLE_OP_NONE,
+                                                            BEAGLE_PARTIALS_BOTTOM);
+                        auto likelihoods = [&](int n) {
+                            const std::vector<double> below = n < N ? std::vector<double>() : partials(inst, n), above = partials(inst, M + n);
+                            std::vector<double> sites(C, 0.0);
+                            for (int l = 0; l < K; l++) for (int k = 0; k < C; k++) for (int i = 0; i < S; i++) {
+                                const size_t u = ((size_t) l * C + k) * S + i;
+                                const double x = n >= N ? below[u] : states[n][k] == S || states[n][k] == i ? 1.0 : 0.0;
+                                sites[k] += weights[l] * above[u] * x;
+                            }
+                            return sites;
+                        };
+                        const std::vector<double> atRoot = rc == BEAGLE_SUCCESS ? likelihoods(root) : std::vector<double>(C, NAN);
+                        for (int n = 0; n < M; n++)
+                            if (n != root)
+                                record(prefix + "BOTTOM reads the factors", rc == BEAGLE_SUCCESS ? relativeError(likelihoods(n), atRoot, 1) : INFINITY);
+                    }
                     if (!onGpu) cpuHalf = halfBeast;
                     else record(prefix + "half the branches", computed ? relativeError(halfBeast, cpuHalf, 0) : INFINITY);
                     // the GPU refuses a real index under AUTO (char exponents) and one past its scale buffers
@@ -759,6 +789,99 @@ int main(int argc, char** argv) {
                         record("rescaled adjoint: refused past the buffers, and under AUTO",
                                rcRange == BEAGLE_ERROR_OUT_OF_RANGE && rcAuto == BEAGLE_ERROR_NO_IMPLEMENTATION ?
                                0.0 : INFINITY);
+                    }
+                    if (inst >= 0) beagleFinalizeInstance(inst);
+                }
+            }
+
+            // a deep tree (a caterpillar), where single precision needs the TOP pre-order divided by the parents' factors: an
+            // unscaled pre-order partial underflows well before the root's far end. On the CPU (double) and the GPU, against
+            // the CPU's unscaled TOP pre-order with BEAST's scale indices
+            if (S <= 80) {
+                const int D = 120, E = 2 * D - 1, deepRoot = E - 1, Q = C;
+                std::mt19937 deepRng(S);
+                std::vector<std::vector<int>> deepStates(D, std::vector<int>(Q));
+                for (auto& tip : deepStates) for (int& x : tip) x = std::uniform_int_distribution<int>(0, S - 1)(deepRng);
+                std::vector<int> deepMatrices;
+                std::vector<double> deepLengths, ones(Q, 1.0);
+                for (int n = 0; n < deepRoot; n++) {
+                    deepMatrices.push_back(n);
+                    deepLengths.push_back(0.1 * scale * std::uniform_real_distribution<double>(0.1, 0.5)(deepRng));
+                }
+                // post-order n, TOP and then BOTTOM E + n; node n writes scale buffer n - D. Matrix E: an arbitrary differential matrix
+                std::vector<BeagleOperation> up, down, downBottom;
+                for (int n = D; n < E; n++) up.push_back({n, n - D, BEAGLE_OP_NONE, n == D ? 0 : n - 1, n == D ? 0 : n - 1, n - D + 1, n - D + 1});
+                std::vector<int> deepPost, deepPre, deepNeg(E, BEAGLE_OP_NONE);
+                for (int n = deepRoot; n >= D; n--) for (int k = 0; k < 2; k++) {
+                    const int ch[2] = {up[n - D].child1Partials, up[n - D].child2Partials};
+                    down.push_back({E + ch[k], BEAGLE_OP_NONE, BEAGLE_OP_NONE, E + n, n == deepRoot ? BEAGLE_OP_NONE : n, ch[1 - k], ch[1 - k]});
+                    downBottom.push_back({E + ch[k], BEAGLE_OP_NONE, BEAGLE_OP_NONE, E + n, ch[k], ch[1 - k], ch[1 - k]});
+                    deepPost.push_back(ch[k]);
+                    deepPre.push_back(E + ch[k]);
+                }
+                std::vector<int> edgePost, edgePre, edgeMatrix;   // tips first, the order in which the GPU returns the edges
+                for (int n = 0; n < deepRoot; n++) { edgePost.push_back(n); edgePre.push_back(E + n); edgeMatrix.push_back(E); }
+                std::vector<double> differential((size_t) K * S * S);
+                for (double& x : differential) x = std::uniform_real_distribution<double>(-1.0, 1.0)(deepRng);
+                std::vector<double> deepRef, edgeRef, deepPrior;
+                for (int x = 0; x < K * Q; x++) deepPrior.insert(deepPrior.end(), model.pi.begin(), model.pi.begin() + S);
+                for (const int run : {0, 1, 2, 3}) {   // the reference, the CPU, the CPU with dense matrices, the GPU
+                    const bool onGpu = (run == 3), reads = (run > 0);
+                    const long long flags = (model.complex ? BEAGLE_FLAG_EIGEN_COMPLEX : BEAGLE_FLAG_EIGEN_REAL) |
+                                       (run == 2 || (onGpu && dense) ? 0 : BEAGLE_FLAG_SPECTRAL_REPRESENTATION) | (onGpu && fused ? BEAGLE_FLAG_PARALLELOPS_FUSED : 0) |
+                                       BEAGLE_FLAG_PREORDER_TRANSPOSE_AUTO | (onGpu ? BEAGLE_FLAG_PROCESSOR_GPU : BEAGLE_FLAG_PROCESSOR_CPU) |
+                                       (onGpu && !gpuDouble ? BEAGLE_FLAG_PRECISION_SINGLE : BEAGLE_FLAG_PRECISION_DOUBLE);
+                    int resource = onGpu ? gpuResource : 0;
+                    BeagleInstanceDetails details;
+                    const int inst = beagleCreateInstance(D, 2 * E, D, S, Q, 1, E + 1, K, D + E, &resource, 1,
+                                                          BEAGLE_FLAG_SCALERS_RAW | BEAGLE_FLAG_SCALING_MANUAL, flags, &details);
+                    int rc = inst < 0 ? inst : BEAGLE_SUCCESS;
+                    if (rc == BEAGLE_SUCCESS && !(details.flags & BEAGLE_FLAG_PREORDER_SCALE_READ)) rc = BEAGLE_ERROR_NO_IMPLEMENTATION;
+                    for (int t = 0; t < D && rc == BEAGLE_SUCCESS; t++) rc = beagleSetTipStates(inst, t, deepStates[t].data());
+                    if (rc == BEAGLE_SUCCESS) {
+                        beagleSetCategoryRates(inst, rates);
+                        beagleSetPatternWeights(inst, ones.data());
+                        beagleSetStateFrequencies(inst, 0, model.pi.data());
+                        beagleSetCategoryWeights(inst, 0, weights);
+                        beagleSetEigenDecomposition(inst, 0, model.evec.data(), model.ivec.data(), model.eval.data());
+                        rc = beagleUpdateTransitionMatrices(inst, 0, deepMatrices.data(), NULL, NULL, deepLengths.data(), deepRoot);
+                    }
+                    std::vector<BeagleOperation> ops = down;
+                    if (reads) for (BeagleOperation& op : ops) op.destinationScaleRead = op.child1Partials - E - D;
+                    if (rc == BEAGLE_SUCCESS) rc = beagleUpdatePartials(inst, up.data(), (int) up.size(), BEAGLE_OP_NONE);
+                    if (rc == BEAGLE_SUCCESS) rc = beagleSetPartials(inst, E + deepRoot, deepPrior.data());
+                    if (rc == BEAGLE_SUCCESS)
+                        rc = beagleUpdatePrePartials_v5(inst, ops.data(), (int) ops.size(), BEAGLE_OP_NONE, BEAGLE_PARTIALS_TOP);
+                    std::vector<int> preScale;
+                    for (const BeagleOperation& op : down) {   // BEAST's indices, for the reference
+                        const int c = op.destinationPartials - E, n = op.child1Partials - E, parentScale = n - D;
+                        deepNeg[c] = D + c;
+                        preScale.push_back(D + c);
+                        if (reads || rc != BEAGLE_SUCCESS) continue;
+                        rc = n == deepRoot ? beagleResetScaleFactors(inst, D + c) : beagleCopyScaleFactors(inst, D + c, deepNeg[n]);
+                        if (rc == BEAGLE_SUCCESS) rc = beagleRemoveScaleFactors(inst, &parentScale, 1, D + c);
+                    }
+                    std::vector<double> g(S * S, NAN);
+                    if (rc == BEAGLE_SUCCESS)
+                        rc = beagleCalculateAdjointCrossProductDerivative(inst, deepPost.data(), deepPre.data(), deepPost.data(), &zero, &zero,
+                                deepRoot, 0, (int) deepPost.size(), g.data(), NULL, NULL, reads ? NULL : preScale.data(), BEAGLE_OP_NONE);
+                    ops = downBottom;
+                    if (reads) for (BeagleOperation& op : ops) op.destinationScaleRead = op.child1Partials - E - D;
+                    std::vector<double> edges(deepRoot, NAN);
+                    if (rc == BEAGLE_SUCCESS) rc = beagleSetPartials(inst, E + deepRoot, deepPrior.data());
+                    if (rc == BEAGLE_SUCCESS)
+                        rc = beagleUpdatePrePartials_v5(inst, ops.data(), (int) ops.size(), BEAGLE_OP_NONE, BEAGLE_PARTIALS_BOTTOM);
+                    if (rc == BEAGLE_SUCCESS) rc = beagleSetDifferentialMatrix(inst, E, differential.data());
+                    if (rc == BEAGLE_SUCCESS)
+                        rc = beagleCalculateEdgeDerivatives(inst, edgePost.data(), edgePre.data(), edgeMatrix.data(), &zero, deepRoot,
+                                                            NULL, edges.data(), NULL);
+                    const std::string where = onGpu ? "" : run == 1 ? " (CPU)" : " (CPU, dense)";
+                    if (run == 0) {
+                        deepRef = g;
+                        edgeRef = edges;
+                    } else {
+                        record("deep tree, TOP reads the factors" + where, rc == BEAGLE_SUCCESS ? relativeError(g, deepRef, 0) : INFINITY);
+                        record("deep tree, edge derivatives" + where, rc == BEAGLE_SUCCESS ? relativeError(edges, edgeRef, 0) : INFINITY);
                     }
                     if (inst >= 0) beagleFinalizeInstance(inst);
                 }

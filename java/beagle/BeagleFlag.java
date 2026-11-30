@@ -55,6 +55,7 @@ public enum BeagleFlag {
     PREORDER_TRANSPOSE_MANUAL(1L << 34, "Pre-order transition matrices passed to BEAGLE have been transposed"),
     PREORDER_TRANSPOSE_AUTO(1L << 31, "Automatically transpose pre-order transition matrices"),
     PREORDER_TRANSPOSE_LOW_MEMORY(1L << 32, "Use low-memory automatic transposition of pre-order transition matrices"),
+    PREORDER_SCALE_READ(1L << 48, "Pre-order operations divide by the scale factors they read"),
 
     SPECTRAL_REPRESENTATION(1L << 40, "Use spectral representation for transition probability calculations"),
     SPECTRAL_CACHE(1L << 43, "Cache post-order messages and pre-order push-downs in the spectral representation"),

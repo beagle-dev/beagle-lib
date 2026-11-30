@@ -967,3 +967,13 @@ KW_GLOBAL_KERNEL void kernelPartialsDegree2GrowingSpectral(
             partials3[u] = SPECTRAL_NON_NEGATIVE(sum);
     }
 }
+
+/* A pre-order operation's read scale factors (beagleUpdatePrePartials_v5), after its own launch */
+KW_GLOBAL_KERNEL void kernelPartialsDivideSpectral(
+        KW_GLOBAL_VAR REAL* KW_RESTRICT partials3,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT scalingFactors,
+        int totalPatterns) {
+    SPECTRAL_INDICES_GPU()
+    if (pattern < totalPatterns)
+        partials3[u] *= ((REAL)1 / scalingFactors[pattern]);
+}

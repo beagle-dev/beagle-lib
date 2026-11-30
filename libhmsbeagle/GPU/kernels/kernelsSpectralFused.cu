@@ -170,10 +170,10 @@ KW_GLOBAL_KERNEL void kernelSpectralProductLevels(
                 REAL value;
                 if (root)
                     value = sum2 * p1;
-                else if (flags & SPECTRAL_LEVEL_FIXED_SCALE)
-                    value = sum1 * sum2 * ((REAL)1 / scaleOrigin[rec[6] + pattern]);
                 else
                     value = sum1 * sum2;
+                if (flags & SPECTRAL_LEVEL_FIXED_SCALE)
+                    value *= ((REAL)1 / scaleOrigin[rec[6] + pattern]);
                 partialsOrigin[rec[2] + y + state] = value;
             }
         }
@@ -191,6 +191,7 @@ KW_GLOBAL_KERNEL void kernelSpectralBottomLevels(
         KW_GLOBAL_VAR REAL* KW_RESTRICT evec,
         KW_GLOBAL_VAR REAL* KW_RESTRICT eigenValues,
         KW_GLOBAL_VAR REAL* KW_RESTRICT distOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT scaleOrigin,
         KW_GLOBAL_VAR unsigned int* KW_RESTRICT table,
         int headRecords,
         int levelCount,
@@ -250,8 +251,12 @@ KW_GLOBAL_KERNEL void kernelSpectralBottomLevels(
                     KW_LOCAL_FENCE;
                 }
             }
-            if (valid)
-                partialsOrigin[rec[2] + y + state] = sQ[patIdx][state];
+            if (valid) {
+                REAL value = sQ[patIdx][state];
+                if (flags & SPECTRAL_LEVEL_FIXED_SCALE)
+                    value *= ((REAL)1 / scaleOrigin[rec[6] + pattern]);
+                partialsOrigin[rec[2] + y + state] = value;
+            }
             KW_LOCAL_FENCE;                            /* before the next triples' loads overwrite sQ */
         }
         KW_GLOBAL_FENCE;                               /* this level's outputs to the group's next levels */

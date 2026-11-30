@@ -730,6 +730,9 @@ enum BeagleDeviceImplementationCodes {
 #define REORDER_BLOCK_SIZE           32
 #define REORDER_BLOCK_SIZE_CPU      256
 #define REORDER_BLOCK_SIZE_APPLECPU 128
+// kernelPartials{Partials,States}Growing: an operation's read scale factor for pattern K, on the parent's partials
+#define GROWING_SCALE_GPU(K) (fixedScale ? ((REAL)1 / scalingFactors[K]) : (REAL)1)
+
 // kernelAdjointMergedN's block: 64 threads where FW_OPENCL_AMDGPU is defined (AMD and Apple GPUs; faster
 // there on an AMD gfx906 and an Apple M1 Max), 128 elsewhere (NVIDIA, CUDA: not measured at 64). Host code
 // never has FW_OPENCL_AMDGPU; KernelLauncher picks the same width from the device's implementation code.

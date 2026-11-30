@@ -48,6 +48,7 @@ HIGH_FLAG(SPECTRAL_CACHE, 43)
 HIGH_FLAG(FRAMEWORK_TINYGPU, 45)
 HIGH_FLAG(PARALLELOPS_FUSED, 46)
 HIGH_FLAG(PARALLELOPS_CONTRACT, 47)
+HIGH_FLAG(PREORDER_SCALE_READ, 48)
 
 /* every flag in beagle.h: a new flag goes here too, and one at bit 31 or above also in the HIGH_FLAG list */
 #define ALL_FLAGS(X) \
@@ -58,7 +59,7 @@ HIGH_FLAG(PARALLELOPS_CONTRACT, 47)
     X(PROCESSOR_FPGA) X(PROCESSOR_CELL) X(PROCESSOR_PHI) X(PROCESSOR_OTHER) X(FRAMEWORK_CUDA) \
     X(FRAMEWORK_OPENCL) X(FRAMEWORK_CPU) X(FRAMEWORK_TINYGPU) X(PARALLELOPS_STREAMS) X(PARALLELOPS_GRID) \
     X(PARALLELOPS_FUSED) X(PARALLELOPS_CONTRACT) X(PREORDER_TRANSPOSE_MANUAL) X(PREORDER_TRANSPOSE_AUTO) X(SPECTRAL_REPRESENTATION) \
-    X(SPECTRAL_CACHE) X(ADJOINT_BATCHED)
+    X(SPECTRAL_CACHE) X(ADJOINT_BATCHED) X(PREORDER_SCALE_READ)
 #define FLAG_OR(name) | (long long) BEAGLE_FLAG_##name
 #define FLAG_SUM(name) + (long long) BEAGLE_FLAG_##name
 #define FLAG_ONE_BIT(name) && BEAGLE_FLAG_##name > 0 && (BEAGLE_FLAG_##name & (BEAGLE_FLAG_##name - 1)) == 0
@@ -93,7 +94,7 @@ int main(void) {
     const long long fromBit31 = ~((1LL << 31) - 1);
     const long long required = BEAGLE_FLAG_PREORDER_TRANSPOSE_MANUAL | BEAGLE_FLAG_SPECTRAL_REPRESENTATION |
                                BEAGLE_FLAG_FRAMEWORK_CPU;
-    const long long aboveBit46 = ~((1LL << 47) - 1);
+    const long long aboveBit46 = ~((1LL << 47) - 1) & ~BEAGLE_FLAG_PREORDER_SCALE_READ; /* an instance's, with raw manual scaling */
     BeagleResourceList* resources = beagleGetResourceList();
     BeagleInstanceDetails details;
     BeagleBenchmarkedResourceList* benchmarked;
@@ -125,7 +126,7 @@ int main(void) {
     if (instance >= 0) {
         printf("instance %d: %s on resource %d\n", instance, details.implName, details.resourceNumber);
         check(strstr(details.implName, "Spectral") != NULL, "it is a spectral implementation", details.flags);
-        check((details.flags & aboveBit46) == 0, "its flags have nothing above bit 46", details.flags);
+        check((details.flags & aboveBit46) == 0, "its flags have nothing above bit 46 but PREORDER_SCALE_READ", details.flags);
         check((details.flags & ~DEFINED_FLAGS) == 0, "its flags have no undefined bit", details.flags);
         beagleFinalizeInstance(instance);
     }
@@ -154,7 +155,7 @@ int main(void) {
               b->supportFlags);
         check(b->requiredFlags == resources->list[cpu].requiredFlags, "its requiredFlags are the resource's",
               b->requiredFlags);
-        check((b->benchedFlags & aboveBit46) == 0, "its benchedFlags have nothing above bit 46", b->benchedFlags);
+        check((b->benchedFlags & aboveBit46) == 0, "its benchedFlags have nothing above bit 46 but PREORDER_SCALE_READ", b->benchedFlags);
         check((b->benchedFlags & ~DEFINED_FLAGS) == 0, "its benchedFlags have no undefined bit", b->benchedFlags);
     }
 
