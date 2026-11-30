@@ -52,7 +52,7 @@ if(BUILD_SPECTRAL AND (BUILD_OPENCL OR BUILD_TINYGPU))
 			COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/kernels/${OPENCL_SPECTRAL_KERNELS_CMD_NAME}"
 			WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/kernels"
 			DEPENDS "kernels/kernels4.cu" "kernels/kernels4Derivatives.cu" "kernels/kernelsX.cu" "kernels/kernelsXDerivatives.cu" "kernels/kernelsAdjoint4.cu" "kernels/kernelsAdjoint.cu"
-			        "kernels/kernelsAll.cu" "kernels/kernelsSpectralIfDef.cu" "kernels/kernelsSpectralIfDef4.cu" "GPUImplDefs.h"
+			        "kernels/kernelsAll.cu" "kernels/kernelsSpectralIfDef.cu" "kernels/kernelsSpectralIfDef4.cu" "kernels/kernelsSpectralFused.cu" "GPUImplDefs.h"
 			COMMENT "Building OpenCL spectral kernels"
 			VERBATIM)
 	add_custom_target(_BeagleOpenCLSpectralKernelsFile DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/BeagleOpenCLSpectral_kernels.h")
@@ -147,7 +147,7 @@ if(BUILD_TINYGPU)
 	if(BUILD_SPECTRAL)
 		list(APPEND TINYGPU_PREFIXES SPEC_SP SPEC_DP)
 		set(TINYGPU_SPECTRAL spectral)   # the scripts' switch; unquoted below, so empty drops out
-		set(TINYGPU_SPECTRAL_SOURCES "kernels/kernelsSpectralIfDef.cu" "kernels/kernelsSpectralIfDef4.cu")
+		set(TINYGPU_SPECTRAL_SOURCES "kernels/kernelsSpectralIfDef.cu" "kernels/kernelsSpectralIfDef4.cu" "kernels/kernelsSpectralFused.cu")
 	endif()
 	# BUILD_FUSED: kernelsFused.cu's kernelUpPartialsFused in every module, standard and SPEC_, which the fused implementation
 	# loads as the standard one does (fused-handoff/PLAN-fused-uppartials.md decision D4); unquoted below, so empty drops out

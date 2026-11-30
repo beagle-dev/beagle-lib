@@ -97,6 +97,14 @@ private:
     std::vector<int> hLevelReads, hLevelWrites, hLevelOf, hLevelStart, hLevelOrder;
     std::vector<int> hLevelLastWrite, hLevelLastRead;   // per buffer index
 
+    /* TEST (BEAGLE_FLAG_PARALLELOPS_FUSED, more than 4 states): a call's operations by level in one launch (kernelsSpectralFused.cu)
+     * when they all have the same eigen decomposition and none is of degree 2; else the level-batched launches above.
+     * BEAGLE_FUSED_LEVELS = 0: never; 1: always (by default only with 24 patterns or more, but on OpenCL always). */
+    GPUFunction fProductLevels, fBottomLevels;
+    // The launch of a call whose levels scheduleLevels has made: POST, TOP or BOTTOM. False, nothing launched: not such a call.
+    enum FusedKind { FUSED_POST, FUSED_TOP, FUSED_BOTTOM };
+    bool launchFusedLevels(FusedKind kind, const int* operations, int count, int levelCount);
+
 public:
     BeagleGPUSpectralImpl();
     ~BeagleGPUSpectralImpl() override;

@@ -40,7 +40,7 @@ BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::BeagleGPUSpectralImpl()
       dEvecTOrigin(0), dEvecT(NULL), dIevcTOrigin(0), dIevcT(NULL),
       dGradientOrigin(0), dGradient(NULL), hEigenDecompIsAllReal(NULL),
       kSpectralEigenDecompCount(0),
-      dLevelQueue(0), hLevelQueue(NULL), kLevelQueueCapacity(0) {
+      dLevelQueue(0), hLevelQueue(NULL), kLevelQueueCapacity(0), fProductLevels(NULL), fBottomLevels(NULL) {
 }
 
 BEAGLE_GPU_TEMPLATE
@@ -127,6 +127,19 @@ int BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::createInstance(
     }
 
     hEigenDecompIsAllReal = (bool*) calloc(eigenDecompositionCount, sizeof(bool));
+
+#ifdef BEAGLE_SPECTRAL_FUSED
+    const char* fused = getenv("BEAGLE_FUSED_LEVELS");
+    bool gpuDevice = true;
+#ifdef FW_OPENCL
+    gpuDevice = (this->kFlags & BEAGLE_FLAG_PROCESSOR_GPU) != 0;
+#endif
+    if (((preferenceFlags | requirementFlags) & BEAGLE_FLAG_PARALLELOPS_FUSED) && this->kPaddedStateCount != 4 &&
+        gpuDevice && (fused == NULL || atoi(fused) != 0)) {
+        fProductLevels = gpuIf->GetFunction("kernelSpectralProductLevels");
+        fBottomLevels  = gpuIf->GetFunction("kernelSpectralBottomLevels");
+    }
+#endif
 
     gpuIf->ReportMemory("create spectral"); // BEAGLE_DEBUG_MEMORY only
 
@@ -511,6 +524,85 @@ void BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::fillLevelBranch(unsigned int* fi
 }
 
 BEAGLE_GPU_TEMPLATE
+bool BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::launchFusedLevels(FusedKind kind, const int* operations, int count,
+                                                                  int levelCount) {
+    const int FIELDS = 8;   // SPECTRAL_FUSED_WORDS
+    // With few patterns there are few groups, and the level launches spread a level over the whole card: on the RTX 4060 one
+    // pattern in double precision is 2-4.5 times slower fused. (On the M1 a launch costs more than that.)
+    const char* mode = getenv("BEAGLE_FUSED_LEVELS");
+    bool enoughPatterns = true;
+#ifndef FW_OPENCL
+    enoughPatterns = this->kPaddedPatternCount >= 24;
+#endif
+    if (!fProductLevels || (!enoughPatterns && !(mode != NULL && atoi(mode) == 1)))
+        return false;
+    const bool manual = (this->kFlags & BEAGLE_FLAG_SCALING_MANUAL) != 0;
+    const bool scaleRead = (this->kFlags & BEAGLE_FLAG_PREORDER_SCALE_READ) != 0;
+    int eigen = -1;
+    for (int op = 0; op < count; op++) {
+        const int* o = operations + op * BEAGLE_OP_COUNT;
+        if (o[5] == BEAGLE_OP_NONE || (o[4] < 0 && kind != FUSED_TOP))
+            return false;
+        for (const int matrix : {o[4], o[6]}) {
+            if (matrix < 0)   // TOP at the root
+                continue;
+            if (eigen < 0)
+                eigen = hEigenIndexForMatrix[matrix];
+            if (hEigenIndexForMatrix[matrix] != eigen)
+                return false;
+        }
+    }
+
+    const int headRecords = (levelCount + 1 + FIELDS - 1) / FIELDS;
+    ensureLevelQueue((headRecords + count) * FIELDS / SPECTRAL_LEVEL_QUEUE_STRIDE + 1);
+    for (int w = 0; w < headRecords * FIELDS; w++)
+        hLevelQueue[w] = w <= levelCount ? (unsigned int) hLevelStart[w] : 0u;
+    const unsigned int scaleSize = this->getScaleBufferSizeElements();
+    for (int i = 0; i < count; i++) {
+        const int* o = operations + hLevelOrder[i] * BEAGLE_OP_COUNT;
+        unsigned int* r = hLevelQueue + (size_t) (headRecords + i) * FIELDS;
+        const bool root    = (o[4] < 0);
+        const bool states1 = (kind == FUSED_POST && this->dStates[o[3]] != 0);
+        const bool states2 = (this->dStates[o[5]] != 0);
+        const bool fixed   = (kind == FUSED_POST ? manual : scaleRead) && o[2] >= 0;
+        r[0] = states1 ? this->getStatesOffsetElements(o[3]) : this->getPartialsOffsetElements(o[3]);
+        r[1] = states2 ? this->getStatesOffsetElements(o[5]) : this->getPartialsOffsetElements(o[5]);
+        r[2] = this->getPartialsOffsetElements(o[0]);
+        r[3] = (unsigned int) (root ? o[6] : o[4]) * kSpectralDistanceStrideElements;   // not used at the root
+        r[4] = (unsigned int) o[6] * kSpectralDistanceStrideElements;
+        r[5] = (states1 ? SPECTRAL_LEVEL_CHILD1_STATES : 0u) | (states2 ? SPECTRAL_LEVEL_CHILD2_STATES : 0u) |
+               (fixed ? SPECTRAL_LEVEL_FIXED_SCALE : 0u) | (root ? SPECTRAL_FUSED_ROOT : 0u) |
+               (kind == FUSED_TOP ? SPECTRAL_FUSED_BACKWARD : 0u);
+        r[6] = fixed ? (unsigned int) o[2] * scaleSize : 0u;
+        r[7] = 0u;
+    }
+
+    flushSpectralDistances();
+    GPUInterface* gpuIf = this->gpu;
+    gpuIf->MemcpyHostToDevice(dLevelQueue, hLevelQueue, sizeof(unsigned int) * (size_t) (headRecords + count) * FIELDS);
+    const int patternBlockSize = gpuIf->kernelResource->patternBlockSize;
+    const int perGroup = std::max(1, std::min(8, this->kPaddedPatternCount / 24));   // as BeagleGPUFusedImpl, above 4 states
+    const Dim3Int block(this->kPaddedStateCount, patternBlockSize);
+    const Dim3Int grid((this->kPaddedPatternCount + perGroup - 1) / perGroup);
+    GPUPtr partialsOrigin = this->getPartialsOrigin();
+    GPUPtr statesOrigin   = this->getStatesOrigin() ? this->getStatesOrigin() : partialsOrigin;
+    GPUPtr scaleOrigin    = this->getScalingFactorsOriginRaw() ? this->getScalingFactorsOriginRaw() : partialsOrigin;
+    if (kind == FUSED_BOTTOM)
+        gpuIf->LaunchKernel(fBottomLevels, block, grid, 10, 15,
+                            partialsOrigin, statesOrigin, dEvecT[eigen], dIevcT[eigen], this->dIevc[eigen], this->dEvec[eigen],
+                            this->dEigenValues[eigen], dSpectralDistancesOrigin, scaleOrigin, dLevelQueue,
+                            headRecords, levelCount, this->kPaddedPatternCount, this->kCategoryCount, perGroup);
+    else
+        gpuIf->LaunchKernel(fProductLevels, block, grid, 10, 15,
+                            partialsOrigin, statesOrigin,
+                            kind == FUSED_TOP ? dEvecT[eigen] : this->dIevc[eigen], kind == FUSED_TOP ? dIevcT[eigen] : this->dEvec[eigen],
+                            this->dIevc[eigen], this->dEvec[eigen],
+                            this->dEigenValues[eigen], dSpectralDistancesOrigin, scaleOrigin, dLevelQueue,
+                            headRecords, levelCount, this->kPaddedPatternCount, this->kCategoryCount, perGroup);
+    return true;
+}
+
+BEAGLE_GPU_TEMPLATE
 int BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::updatePrePartials(
         const int* operations, int operationCount,
         int cumulativeScaleIndex, BeaglePartialsType partialsType) {
@@ -528,6 +620,8 @@ int BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::updatePrePartials(
     if (rc != BEAGLE_SUCCESS)
         return rc;
     const int levelCount = scheduleLevels(operationCount);
+    if (launchFusedLevels(isTop ? FUSED_TOP : FUSED_BOTTOM, operations, operationCount, levelCount))
+        return BEAGLE_SUCCESS;
     ensureLevelQueue(operationCount);
     const bool scaleRead = (this->kFlags & BEAGLE_FLAG_PREORDER_SCALE_READ) != 0;
     const unsigned int scaleSize = this->getScaleBufferSizeElements();
@@ -607,6 +701,8 @@ int BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::updatePartials(
     if (rc != BEAGLE_SUCCESS)
         return rc;
     const int levelCount = scheduleLevels(operationCount);
+    if (launchFusedLevels(FUSED_POST, operations, operationCount, levelCount))
+        return BEAGLE_SUCCESS;
     ensureLevelQueue(operationCount);
 
     // each level's records; a degree-2 operation has its own launch, in its level. segment[2 * level] = { first
@@ -860,6 +956,9 @@ const long long BeagleGPUSpectralImplFactory<BEAGLE_GPU_GENERIC>::getFlags() {
                  BEAGLE_FLAG_PREORDER_TRANSPOSE_MANUAL | BEAGLE_FLAG_PREORDER_TRANSPOSE_AUTO |
                  BEAGLE_FLAG_PARALLELOPS_GRID | BEAGLE_FLAG_PARALLELOPS_STREAMS |
                  BEAGLE_FLAG_SPECTRAL_REPRESENTATION;
+#ifdef BEAGLE_SPECTRAL_FUSED
+    flags |= BEAGLE_FLAG_PARALLELOPS_FUSED;
+#endif
 
 #ifdef CUDA
     flags |= BEAGLE_FLAG_FRAMEWORK_CUDA |
@@ -914,6 +1013,8 @@ int BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::getInstanceDetails(BeagleInstance
     int rc = BeagleGPUImpl<Real>::getInstanceDetails(returnInfo);
     if (rc == BEAGLE_SUCCESS && returnInfo != NULL) {
         returnInfo->flags |= BEAGLE_FLAG_SPECTRAL_REPRESENTATION;
+        if (fProductLevels)
+            returnInfo->flags |= BEAGLE_FLAG_PARALLELOPS_FUSED;
         returnInfo->implName = getInstanceName();
     }
     return rc;

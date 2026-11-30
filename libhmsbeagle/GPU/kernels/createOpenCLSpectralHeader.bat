@@ -23,6 +23,7 @@ type kernelsX.cu >> spectral_kernels%%G.cl
 type kernelsXDerivatives.cu >> spectral_kernels%%G.cl
 type kernelsSpectralIfDef.cu >> spectral_kernels%%G.cl
 type kernelsAdjoint.cu >> spectral_kernels%%G.cl
+type kernelsSpectralFused.cu >> spectral_kernels%%G.cl
 
 )
 
@@ -45,6 +46,7 @@ type kernelsX.cu >> spectral_kernels_dp_%%G.cl
 type kernelsXDerivatives.cu >> spectral_kernels_dp_%%G.cl
 type kernelsSpectralIfDef.cu >> spectral_kernels_dp_%%G.cl
 type kernelsAdjoint.cu >> spectral_kernels_dp_%%G.cl
+type kernelsSpectralFused.cu >> spectral_kernels_dp_%%G.cl
 
 )
 

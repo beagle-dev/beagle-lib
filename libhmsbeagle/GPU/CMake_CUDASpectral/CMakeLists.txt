@@ -37,6 +37,7 @@ add_custom_command(
             "../kernels/kernelsAdjoint.cu"
             "../kernels/kernelsAll.cu"
             "../kernels/kernelsSpectralIfDef.cu"
+            "../kernels/kernelsSpectralFused.cu"
             "../kernels/kernelsSpectralIfDef4.cu"
             "../GPUImplDefs.h"
         COMMENT "Building CUDA spectral kernels"
