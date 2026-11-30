@@ -389,10 +389,19 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::updatePrePartials(const int* operati
                                                                int operationCount,
                                                                int cumulativeScaleIndex,
                                                                BeaglePartialsType partialsType) {
-    if (!fPreLevels || operationCount == 0 || partialsType != BEAGLE_PARTIALS_BOTTOM)
+    if (!fPreLevels || operationCount == 0)
         return BeagleGPUImpl<Real>::updatePrePartials(operations, operationCount, cumulativeScaleIndex, partialsType);
     int rc = this->checkSingleChild(operations, operationCount, BEAGLE_OP_COUNT);
     if (rc != BEAGLE_SUCCESS) return rc;
+
+    if (partialsType == BEAGLE_PARTIALS_TOP) {   // the pruning operations, by level or in list order, with the post-order kernels
+        std::vector<int> pruning;
+        rc = this->topAsPruningOperations(operations, operationCount, pruning);
+        if (rc != BEAGLE_SUCCESS) return rc;
+        const int levelCount = scheduleCall(operations, operationCount);
+        const bool levels = fFusedLevels && (kLevelsMode == 1 || takesLevels(operationCount, levelCount));
+        return launchFused(pruning.data(), operationCount, BEAGLE_OP_NONE, levels ? &hLevelStart : NULL, hLevelOrder);
+    }
 
     std::vector<int> transposedOperations;
     if (this->usesAutoTranspose()) {   // more than 4 states

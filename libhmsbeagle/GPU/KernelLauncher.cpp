@@ -381,6 +381,16 @@ void KernelLauncher::LoadKernels() {
         fPartialsDegree2GrowingSpectral        = gpu->GetFunction("kernelPartialsDegree2GrowingSpectral");
         fPartialsDivideSpectral                = gpu->GetFunction("kernelPartialsDivideSpectral");
 
+        if (kPaddedStateCount != 4) {
+            fPruningLevel        = gpu->GetFunction("kernelPruningLevel");
+            fGrowingLevel        = gpu->GetFunction("kernelGrowingLevel");
+            fGrowingTopLevel     = gpu->GetFunction("kernelGrowingTopLevel");
+            fGrowingTopRootLevel = gpu->GetFunction("kernelGrowingTopRootLevel");
+        }
+    }
+
+    kAdjoint = !kCPUImplementation || (kFlags & BEAGLE_FLAG_SPECTRAL_REPRESENTATION) != 0;
+    if (kAdjoint) {
         if (kPaddedStateCount == 4) {
             fAdjointMerged4 = gpu->GetFunction("kernelAdjointMerged4");
         } else {
@@ -388,10 +398,6 @@ void KernelLauncher::LoadKernels() {
             fAdjointLowRankPrepN   = gpu->GetFunction("kernelAdjointLowRankPrepN");
             fAdjointLowRankSlabN   = gpu->GetFunction("kernelAdjointLowRankSlabN");
             fAdjointLowRankReduceN = gpu->GetFunction("kernelAdjointLowRankReduceN");
-            fPruningLevel        = gpu->GetFunction("kernelPruningLevel");
-            fGrowingLevel        = gpu->GetFunction("kernelGrowingLevel");
-            fGrowingTopLevel     = gpu->GetFunction("kernelGrowingTopLevel");
-            fGrowingTopRootLevel = gpu->GetFunction("kernelGrowingTopRootLevel");
         }
         fAdjointScaledSiteLogLk = gpu->GetFunction("kernelAdjointScaledSiteLogLk");
     }

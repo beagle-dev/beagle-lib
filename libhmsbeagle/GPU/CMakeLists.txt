@@ -32,7 +32,7 @@ if(BUILD_OPENCL OR BUILD_TINYGPU)
 			OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/kernels/BeagleOpenCL_kernels.h"
 			COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/kernels/${OPENCL_KERNELS_CMD_NAME}"
 			WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/kernels"
-			DEPENDS "kernels/kernels4.cu" "kernels/kernelsX.cu" "kernels/kernels4Derivatives.cu" "kernels/kernelsXDerivatives.cu" "kernels/kernelsAll.cu" "GPUImplDefs.h" "kernels/${OPENCL_KERNELS_CMD_NAME}"
+			DEPENDS "kernels/kernels4.cu" "kernels/kernelsX.cu" "kernels/kernels4Derivatives.cu" "kernels/kernelsXDerivatives.cu" "kernels/kernelsAdjoint4.cu" "kernels/kernelsAdjoint.cu" "kernels/kernelsAll.cu" "GPUImplDefs.h" "kernels/${OPENCL_KERNELS_CMD_NAME}"
 			COMMENT "Building OpenCL kernels"
 			VERBATIM)
 	add_custom_target(_BeagleOpenCLKernelsFile DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/BeagleOpenCL_kernels.h")
@@ -51,7 +51,7 @@ if(BUILD_SPECTRAL AND (BUILD_OPENCL OR BUILD_TINYGPU))
 			OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/kernels/BeagleOpenCLSpectral_kernels.h"
 			COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/kernels/${OPENCL_SPECTRAL_KERNELS_CMD_NAME}"
 			WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/kernels"
-			DEPENDS "kernels/kernels4.cu" "kernels/kernels4Derivatives.cu" "kernels/kernelsX.cu" "kernels/kernelsXDerivatives.cu"
+			DEPENDS "kernels/kernels4.cu" "kernels/kernels4Derivatives.cu" "kernels/kernelsX.cu" "kernels/kernelsXDerivatives.cu" "kernels/kernelsAdjoint4.cu" "kernels/kernelsAdjoint.cu"
 			        "kernels/kernelsAll.cu" "kernels/kernelsSpectralIfDef.cu" "kernels/kernelsSpectralIfDef4.cu" "GPUImplDefs.h"
 			COMMENT "Building OpenCL spectral kernels"
 			VERBATIM)
@@ -66,7 +66,7 @@ if(BUILD_FUSED AND (BUILD_OPENCL OR BUILD_TINYGPU) AND NOT WIN32)
 			OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/kernels/BeagleOpenCLFused_kernels.h"
 			COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/kernels/make_opencl_fused_kernels.sh"
 			WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/kernels"
-			DEPENDS "kernels/kernels4.cu" "kernels/kernels4Derivatives.cu" "kernels/kernelsX.cu" "kernels/kernelsXDerivatives.cu"
+			DEPENDS "kernels/kernels4.cu" "kernels/kernels4Derivatives.cu" "kernels/kernelsX.cu" "kernels/kernelsXDerivatives.cu" "kernels/kernelsAdjoint4.cu" "kernels/kernelsAdjoint.cu"
 			        "kernels/kernelsAll.cu" "kernels/kernelsFused.cu" "GPUImplDefs.h" "kernels/make_opencl_fused_kernels.sh"
 			COMMENT "Building OpenCL fused kernels"
 			VERBATIM)
@@ -168,7 +168,7 @@ if(BUILD_TINYGPU)
 			OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/kernels/BeagleTinyGPU_kernels.h" ${TINYGPU_PTX}
 			COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/kernels/make_tinygpu_kernels.sh" "${TINYGPU_NVCC}" "${TINYGPU_NVCCFLAGS}" "-I${CMAKE_SOURCE_DIR}" ${TINYGPU_SPECTRAL} ${TINYGPU_FUSED}
 			WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/kernels"
-			DEPENDS "kernels/kernels4.cu" "kernels/kernelsX.cu" "kernels/kernelsAll.cu" "kernels/kernels4Derivatives.cu" "kernels/kernelsXDerivatives.cu" "kernels/kernels4CudaCore.cu" "kernels/kernels4DerivativesCudaCore.cu" "kernels/kernelsXCudaCore.cu" "kernels/kernelsXDerivativesCudaCore.cu" "GPUImplDefs.h" "kernels/make_tinygpu_kernels.sh" ${TINYGPU_SPECTRAL_SOURCES} ${TINYGPU_FUSED_SOURCES}
+			DEPENDS "kernels/kernels4.cu" "kernels/kernelsX.cu" "kernels/kernelsAll.cu" "kernels/kernels4Derivatives.cu" "kernels/kernelsXDerivatives.cu" "kernels/kernelsAdjoint4.cu" "kernels/kernelsAdjoint.cu" "kernels/kernels4CudaCore.cu" "kernels/kernels4DerivativesCudaCore.cu" "kernels/kernelsXCudaCore.cu" "kernels/kernelsXDerivativesCudaCore.cu" "GPUImplDefs.h" "kernels/make_tinygpu_kernels.sh" ${TINYGPU_SPECTRAL_SOURCES} ${TINYGPU_FUSED_SOURCES}
 			COMMENT "Building TinyGPU-specific kernel PTX (-DCUDA -DFW_TINYGPU)"
 			VERBATIM)
 	add_custom_command(

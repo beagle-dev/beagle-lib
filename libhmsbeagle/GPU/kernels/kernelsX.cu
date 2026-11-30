@@ -1431,6 +1431,9 @@ KW_GLOBAL_KERNEL void kernelIntegrateLikelihoodsAutoScaling(KW_GLOBAL_VAR REAL* 
 #ifdef CUDA_SPECTRAL
     #include "kernelsSpectralIfDef.cu"
 #endif // CUDA_SPECTRAL
+#ifdef CUDA
+    #include "kernelsAdjoint.cu"
+#endif // CUDA
 
 #ifdef CUDA_FUSED
     #include "kernelsFused.cu"

@@ -12,6 +12,7 @@ type kernelsAll.cu >> spectral_kernels4.cl
 type kernels4.cu >> spectral_kernels4.cl
 type kernels4Derivatives.cu >> spectral_kernels4.cl
 type kernelsSpectralIfDef4.cu >> spectral_kernels4.cl
+type kernelsAdjoint4.cu >> spectral_kernels4.cl
 
 FOR %%G IN (16 32 48 64 80 128 192 256) DO (
 
@@ -21,6 +22,7 @@ type kernelsAll.cu >> spectral_kernels%%G.cl
 type kernelsX.cu >> spectral_kernels%%G.cl
 type kernelsXDerivatives.cu >> spectral_kernels%%G.cl
 type kernelsSpectralIfDef.cu >> spectral_kernels%%G.cl
+type kernelsAdjoint.cu >> spectral_kernels%%G.cl
 
 )
 
@@ -31,6 +33,7 @@ type kernelsAll.cu >> spectral_kernels_dp_4.cl
 type kernels4.cu >> spectral_kernels_dp_4.cl
 type kernels4Derivatives.cu >> spectral_kernels_dp_4.cl
 type kernelsSpectralIfDef4.cu >> spectral_kernels_dp_4.cl
+type kernelsAdjoint4.cu >> spectral_kernels_dp_4.cl
 
 FOR %%G IN (16 32 48 64 80 128 192 256) DO (
 
@@ -41,6 +44,7 @@ type kernelsAll.cu >> spectral_kernels_dp_%%G.cl
 type kernelsX.cu >> spectral_kernels_dp_%%G.cl
 type kernelsXDerivatives.cu >> spectral_kernels_dp_%%G.cl
 type kernelsSpectralIfDef.cu >> spectral_kernels_dp_%%G.cl
+type kernelsAdjoint.cu >> spectral_kernels_dp_%%G.cl
 
 )
 

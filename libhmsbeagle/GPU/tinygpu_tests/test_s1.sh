@@ -6,9 +6,9 @@
 #     factory offers) that prefers SPECTRAL is refused by the standard factory: BEAGLE_ERROR_NO_RESOURCE (-6), no boot, and
 #     no spectral kernel looked up in a standard module;
 #   - the routing (S8): BEAST's pre-order requests at 61 states with no resource list, preferring GPU and DOUBLE and
-#     requiring PREORDER_TRANSPOSE_AUTO, then the same also requiring SPECTRAL: without spectral modules neither picks
-#     TinyGPU; with them the first still does not (the standard factory hides the transposes) and the second picks
-#     TinyGPU-Double-Spectral.
+#     requiring PREORDER_TRANSPOSE_AUTO, then the same also requiring SPECTRAL: the first picks TinyGPU-Double (decision
+#     D9, that the standard factory hides the transposes, was reversed on 2026-11-29), the second TinyGPU-Double-Spectral,
+#     or without spectral modules no TinyGPU implementation.
 # With BUILD_SPECTRAL in $BEAGLE_BUILD's cache, also:
 #   - every s1_runs.txt line on the fake AD107, GA104 and GB205 (spectral_verdict, env.sh): one boot, the SPEC_ modules of
 #     sm_89, sm_86 and sm_120 only, no launch rejected, no kernel missing, exactly the line's kernels (the fakes compute
@@ -96,8 +96,8 @@ pwait
 check "the refusal: a standard request preferring SPECTRAL gets BEAGLE_ERROR_NO_RESOURCE, with no boot and no spectral kernel looked up" \
     "grep -q '^4:s:std rc=-6 impl=none' '$(out s1_refusal)' && ! booted s1_refusal && ! grep -q 'kernel not found' '$(out s1_refusal)'"
 if [ $SPECTRAL = 1 ]; then
-    check "the routing (S8): BEAST's pre-order request picks no TinyGPU implementation, and with SPECTRAL required TinyGPU-Double-Spectral" \
-        "grep -q '^61:d:std rc=' '$(out s1_route)' && ! grep '^61:d:std rc=' '$(out s1_route)' | grep -q TinyGPU \
+    check "the routing (S8): BEAST's pre-order request picks TinyGPU-Double, and with SPECTRAL required TinyGPU-Double-Spectral" \
+        "grep -q '^61:d:std rc=[0-9]* impl=TinyGPU-Double$' '$(out s1_route)' \
          && grep -q '^61:d:spec rc=[0-9]* impl=TinyGPU-Double-Spectral$' '$(out s1_route)'"
     while IFS='|' read -r label cmd kernels; do
         for chip in ad107 ga104 gb205; do
@@ -124,9 +124,9 @@ if [ $SPECTRAL = 1 ]; then
     check "S7, the refusal under failure: -2 with exactly one failed setup (the spectral attempt's; the standard factory does not retry)" \
         "grep -q '^4:s:std rc=-2 impl=none' '$(out s1_s7)' && [ \"\$(grep -c \"this instance's setup failed\" '$(out s1_s7)')\" -eq 1 ]"
 else
-    check "the routing (S8): BEAST's pre-order requests, with and without SPECTRAL, pick no TinyGPU implementation" \
-        "grep -q '^61:d:std rc=' '$(out s1_route)' && grep -q '^61:d:spec rc=' '$(out s1_route)' \
-         && ! grep -E '^61:d:(std|spec) rc=' '$(out s1_route)' | grep -q TinyGPU"
+    check "the routing (S8): BEAST's pre-order request picks TinyGPU-Double, and with SPECTRAL required no TinyGPU implementation" \
+        "grep -q '^61:d:std rc=[0-9]* impl=TinyGPU-Double$' '$(out s1_route)' && grep -q '^61:d:spec rc=' '$(out s1_route)' \
+         && ! grep '^61:d:spec rc=' '$(out s1_route)' | grep -q TinyGPU"
 fi
 
 left=$(tracked_alive)   # this stage's own processes only: other stages' fakes and guards may be running

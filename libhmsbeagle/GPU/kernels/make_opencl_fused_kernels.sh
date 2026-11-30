@@ -20,6 +20,7 @@ cat $srcdir/../GPUImplDefs.h       | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 
 cat $srcdir/kernelsAll.cu          | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLFused_kernels.h
 cat $srcdir/kernels4.cu            | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLFused_kernels.h
 cat $srcdir/kernels4Derivatives.cu  | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLFused_kernels.h
+cat $srcdir/kernelsAdjoint4.cu | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLFused_kernels.h
 cat $srcdir/kernelsFused.cu        | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLFused_kernels.h
 echo "\"" >> BeagleOpenCLFused_kernels.h
 
@@ -34,6 +35,7 @@ for s in $STATE_COUNT_LIST; do
     cat $srcdir/kernelsAll.cu           | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLFused_kernels.h
     cat $srcdir/kernelsX.cu             | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLFused_kernels.h
     cat $srcdir/kernelsXDerivatives.cu  | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLFused_kernels.h
+    cat $srcdir/kernelsAdjoint.cu | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLFused_kernels.h
     cat $srcdir/kernelsFused.cu        | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLFused_kernels.h
     echo "\"" >> BeagleOpenCLFused_kernels.h
 done
@@ -48,6 +50,7 @@ cat $srcdir/../GPUImplDefs.h       | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 
 cat $srcdir/kernelsAll.cu          | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLFused_kernels.h
 cat $srcdir/kernels4.cu            | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLFused_kernels.h
 cat $srcdir/kernels4Derivatives.cu  | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLFused_kernels.h
+cat $srcdir/kernelsAdjoint4.cu | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLFused_kernels.h
 cat $srcdir/kernelsFused.cu        | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLFused_kernels.h
 echo "\"" >> BeagleOpenCLFused_kernels.h
 
@@ -63,6 +66,7 @@ for s in $STATE_COUNT_LIST; do
     cat $srcdir/kernelsAll.cu           | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLFused_kernels.h
     cat $srcdir/kernelsX.cu             | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLFused_kernels.h
     cat $srcdir/kernelsXDerivatives.cu  | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLFused_kernels.h
+    cat $srcdir/kernelsAdjoint.cu | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLFused_kernels.h
     cat $srcdir/kernelsFused.cu        | sed 's/\\/\\\\/g' | sed 's/\"/\\"/g' | sed 's/$/\\n\\/' >> BeagleOpenCLFused_kernels.h
     echo "\"" >> BeagleOpenCLFused_kernels.h
 done

@@ -2,7 +2,9 @@
 # HARDWARE: BEAST's post-order likelihood benchmark (run_beast_cpu.sh's XMLs, STATUS.md R95) on the TinyGPU resource, one
 # precision per run (one boot), with run_point.sh's protections (env.sh): hw_begin, the eGPU enumerated, log stream, the crash
 # guard's exit, fini_verdict. Never Ctrl-C or kill it; a hung or holding GPU must be unplugged before anything is killed.
-#   run_beast_gpu.sh double|single <xml>
+#   run_beast_gpu.sh double|single <xml> [fused]
+# fused requires PARALLELOPS_FUSED of BEAGLE (a BUILD_FUSED build), through -Dbeagle.required.flags (BEAST sets the preferred
+# flags itself).
 # -beagle_GPU -beagle_order 1 (TinyGPU is resource 1 under $TEST_LIBS) and -seed 666 -overwrite, as run_beast_cpu.sh. BEAST
 # falls back to the CPU if the TinyGPU instance fails, so the run must say it used resource 1. BEAST_JAVA and BEAST_JAR as
 # run_beast_cpu.sh.
@@ -12,22 +14,23 @@
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 : "${BEAST_JAVA:=$(/usr/libexec/java_home)/bin/java}"
 : "${BEAST_JAR:=$HOME/Dropbox/Projects/BEAST/build/dist/beast.jar}"
-PREC=$1; XML=$2
-{ [ "$PREC" = double ] || [ "$PREC" = single ]; } && [ -f "$XML" ] && [ $# -eq 2 ] \
-    || { echo "usage: run_beast_gpu.sh double|single <xml>"; exit 2; }
+PREC=$1; XML=$2; IMPL=$3
+{ [ "$PREC" = double ] || [ "$PREC" = single ]; } && [ -f "$XML" ] && { [ $# -eq 2 ] || [ "$#:$IMPL" = 3:fused ]; } \
+    || { echo "usage: run_beast_gpu.sh double|single <xml> [fused]"; exit 2; }
 XML=$(cd "$(dirname "$XML")" && pwd)/$(basename "$XML")
 FLAG=; [ "$PREC" = single ] && FLAG=-beagle_single
+JFLAG=; [ "$IMPL" = fused ] && JFLAG="-Dbeagle.required.flags=$((1 << 46))"
 pgrep -f "$GUARD_RE" > /dev/null && { echo "a crash guard is still running (it may hold the GPU); not running"; exit 2; }
 hw_begin
 for i in $(seq 1 30); do [ "$(ioreg -l -w0 2>/dev/null | grep -c de100000)" -gt 0 ] && break; sleep 2; done
 if [ "$(ioreg -l -w0 2>/dev/null | grep -c de100000)" -eq 0 ]; then echo "eGPU not enumerated; not running"; exit 2; fi
 RUNS="$BEAGLE_TINYGPU_DATA/runs"; mkdir -p "$RUNS" "$TINYGPU_TEST_WORK/beast"
-BASE="$RUNS/$(date +%Y%m%d-%H%M%S)_${HW_HOST}_beast_$(basename "$XML" .xml)_gpu_$PREC"
+BASE="$RUNS/$(date +%Y%m%d-%H%M%S)_${HW_HOST}_beast_$(basename "$XML" .xml)_gpu_$PREC$IMPL"
 OUT="$BASE.txt"; LS="${BASE}_logstream.txt"
 hw_logstream "$LS"
 TGLOG="$HOME/Library/Logs/beagle_tinygpu.log"; TGLOG_N=$(cat "$TGLOG" 2>/dev/null | wc -l)   # this run's TinyGPULog lines follow
 cd "$TINYGPU_TEST_WORK/beast"
-env DYLD_LIBRARY_PATH="$TEST_LIBS" "$BEAST_JAVA" -Djava.library.path="$BEAGLE_BUILD/libhmsbeagle/JNI" -jar "$BEAST_JAR" \
+env DYLD_LIBRARY_PATH="$TEST_LIBS" "$BEAST_JAVA" -Djava.library.path="$BEAGLE_BUILD/libhmsbeagle/JNI" $JFLAG -jar "$BEAST_JAR" \
     -beagle_GPU -beagle_order 1 $FLAG -seed 666 -overwrite "$XML" > "$OUT" 2>&1
 rc=$?
 for i in $(seq 60); do pgrep -f "$GUARD_RE" > /dev/null || break; sleep 1; done   # it exits at the plugin's clean, or decides at EOF

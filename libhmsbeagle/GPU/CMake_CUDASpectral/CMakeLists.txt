@@ -33,6 +33,8 @@ add_custom_command(
             "../kernels/kernels4Derivatives.cu"
             "../kernels/kernelsX.cu"
             "../kernels/kernelsXDerivatives.cu"
+            "../kernels/kernelsAdjoint4.cu"
+            "../kernels/kernelsAdjoint.cu"
             "../kernels/kernelsAll.cu"
             "../kernels/kernelsSpectralIfDef.cu"
             "../kernels/kernelsSpectralIfDef4.cu"

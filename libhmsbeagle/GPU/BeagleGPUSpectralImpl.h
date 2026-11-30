@@ -79,38 +79,6 @@ private:
     GPUPtr* dGradient;
     bool*   hEigenDecompIsAllReal;
 
-    /* The adjoint's per-site log likelihoods (unscaled), sized like
-     * dIntegrationTmp but apart from it: getSiteLogLikelihoods reads
-     * dIntegrationTmp, the last likelihood calculation's (scaled) values.
-     * Row 0 is the root's; rows 1.. (kAdjointSiteLogLkRows in all, each
-     * kAdjointSiteLogLkStride Reals) hold the rescaled branches' own
-     * (kernelAdjointScaledSiteLogLk), grown with the most branches rescaled
-     * in one call. */
-    GPUPtr  dAdjointSiteLogLk;
-    int          kAdjointSiteLogLkRows;
-    unsigned int kAdjointSiteLogLkStride;
-
-    /* Offset-queue for the batched adjoint kernel: one 13-unsigned-int record
-     * per branch (see STATUS.md for fields 0-8; 9-12 are the branch's row in
-     * dAdjointSiteLogLk, 0 if not rescaled, and its post, pre and root scale
-     * buffers' offsets in the scale pool), addressed via
-     * integer offsets into the pooled partials/states/evec/ievc/eigenvalue/
-     * distance/gradient origins — never per-branch device pointers. Grown
-     * lazily since branch count varies per calculateAdjointCrossProducts
-     * call and isn't known at createInstance time. */
-    static const int kAdjointQueueFieldsPerBranch = 13;
-    GPUPtr        dAdjointQueue;
-    unsigned int* hAdjointQueue;
-    int           kAdjointQueueCapacity;
-
-    /* The low-rank adjoint (more than 4 states, at most ADJOINT_LOWRANK_MAX_PATTERNS patterns:
-     * kernelAdjointLowRank{Prep,Slab,Reduce}N), all set up in calculateAdjointCrossProducts. hAdjointQueuePos: a call's
-     * branches' records, stably sorted by eigen decomposition. dAdjointLowRankScratch: a chunk's slot records, then one
-     * S x S plane per slab; grown only. */
-    std::vector<int> hAdjointQueuePos;
-    GPUPtr           dAdjointLowRankScratch;
-    size_t           kAdjointLowRankScratchReals;
-
     /* BeagleGPUImpl::kEigenDecompCount is private to the base class; kept
      * here too so calculateAdjointCrossProducts can size a "seen ei" set
      * for the dGradient zero-fill without re-deriving it. */
@@ -241,23 +209,11 @@ public:
                                                double* outSumSecondDerivativeByPartition,
                                                double* outSumSecondDerivative) override;
 
-    int calculateAdjointCrossProducts(const int* postBufferIndices,
-                                      const int* preBufferIndices,
-                                      const int* eigenIndices,
-                                      const int* categoryRatesIndices,
-                                      const int* categoryWeightsIndices,
-                                      const int  rootPostOrderIndex,
-                                      const int  stateFrequenciesIndex,
-                                      int        count,
-                                      double*    outSumDerivatives,
-                                      double*    outSumSquaredDerivatives,
-                                      const int* postScaleIndices = nullptr,
-                                      const int* preScaleIndices = nullptr,
-                                      const int  cumulativeScaleIndex = BEAGLE_OP_NONE) override;
-
 protected:
     // matrices hold eigen-systems; the dense pool exists only once a setter writes a matrix
     bool denseMatricesOnDemand() const override { return true; }
+
+    int adjointBuffers(typename BeagleGPUImpl<Real>::AdjointBuffers& buffers) override;
 
     // ensureBufferCounts: the distances and eigen indices by matrix
     int growDerivedHostArrays(int newMatrixCount) override;
