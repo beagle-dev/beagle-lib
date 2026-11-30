@@ -75,10 +75,28 @@ struct HessianTopology {
     std::vector<char> compact;          // per slot: the post buffer holds compact tip states
 };
 
+// One pass over n consecutive slots of one rate category (calcHessianSlots), in place: each slot is rows x S doubles
+// (S = states, row stride S) and the slots are back to back from Z. Per slot s, in this order:
+//   - s < lifted: the lift z <- P z, with P = P_c of this category as doubles (row stride ldP);
+//   - case 2: xAcc[4 s + r] += <X_r, z> for r < nX (at most 4), with X_r at X + r rows S;
+//   - f set: pdot z <- z o f, then case 1: c1Acc[s] += <z, sv>.
+// f, sv and every X_r are rows x S, the same for every slot. scratch has room for max(n, 4) slots (a lift temporary)
+struct HessianSlotPass {
+    int states = 0, rows = 0, n = 0, lifted = 0, ldP = 0, nX = 0;
+    double* Z = nullptr;
+    const double* P = nullptr;
+    const double* X = nullptr;
+    const double* f = nullptr;
+    const double* sv = nullptr;
+    double* xAcc = nullptr;
+    double* c1Acc = nullptr;
+    double* scratch = nullptr;
+};
+
 // One job of a beagleCalculateEdgeHessian call: a contiguous range of the patterns, with its own
 // accumulators and scratch (all allocated before any job starts) and its outcome
-struct HessianWorker {                  // one slot worker's scratch: the X tile, the lift temporary, P_c as doubles
-    std::vector<double> X, Lt, Pd;
+struct HessianWorker {                  // one slot worker's scratch: the X tile, the lift temporary, P_c as doubles,
+    std::vector<double> X, Lt, Pd, acc; // and the per-slot sums of a pass (4 case-2 sums, then case 1, T each)
 };
 
 struct HessianJob {
@@ -1436,6 +1454,11 @@ protected:
     int calcEdgeHessian(const HessianTopology& t, const double* categoryWeights,
                         double* outSumDerivatives, double* outHessian);
     int calcEdgeHessianRange(const HessianTopology& t, const double* categoryWeights, HessianJob& job);
+    // the per-slot work of the Hessian's passes (HessianSlotPass); the 4-state and SSE classes override it
+    virtual void calcHessianSlots(const HessianSlotPass& p);
+    // the BLAS threads of work that one thread of this instance does alone (blasThreadsBegin,
+    // BeagleCPUAdjointBatched.hpp): the instance's threads, or 1 when it is single-threaded
+    int blasThreadsOfInstance() const { return (kThreadingEnabled && kNumThreads > 1) ? kNumThreads : 1; }
 
 private:
 

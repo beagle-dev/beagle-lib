@@ -43,12 +43,22 @@
 #include <type_traits>
 #include <vector>
 
+// gemm and syrkLower call a CBLAS (BEAGLE_HAVE_BLAS): Accelerate on macOS, else MKL or OpenBLAS as the build chose
+// (BEAGLE_CPU_BLAS, libhmsbeagle/CPU/CMakeLists.txt); otherwise they use the loops below
 #if defined(__APPLE__) && defined(BEAGLE_HAVE_ACCELERATE)
 #include <Accelerate/Accelerate.h>
+#define BEAGLE_HAVE_BLAS 1
 #if __has_include(<vecLib/thread_api.h>)
 #include <vecLib/thread_api.h>
 #define BEAGLE_HAVE_BLAS_THREADING 1
 #endif
+#elif defined(BEAGLE_HAVE_MKL)
+#include <mkl.h>
+#define BEAGLE_HAVE_BLAS 1
+#elif defined(BEAGLE_HAVE_OPENBLAS)
+#include <cblas.h>
+#include <mutex>
+#define BEAGLE_HAVE_BLAS 1
 #endif
 
 namespace beagle {
@@ -112,7 +122,7 @@ inline void gemm(bool transA, bool transB, int m, int n, int k, double alpha, co
                  const double* B, int ldb, double beta, double* C, int ldc) {
     if (m <= 0 || n <= 0)
         return;
-#if defined(__APPLE__) && defined(BEAGLE_HAVE_ACCELERATE)
+#if defined(BEAGLE_HAVE_BLAS)
     cblas_dgemm(CblasRowMajor, transA ? CblasTrans : CblasNoTrans, transB ? CblasTrans : CblasNoTrans,
                 m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
 #else
@@ -155,7 +165,7 @@ inline void gemm(bool transA, int m, int n, int k, double alpha, const double* A
 inline void syrkLower(int n, int k, double alpha, const double* A, int lda, double* C, int ldc) {
     if (n <= 0 || k <= 0)
         return;
-#if defined(__APPLE__) && defined(BEAGLE_HAVE_ACCELERATE)
+#if defined(BEAGLE_HAVE_BLAS)
     cblas_dsyrk(CblasRowMajor, CblasLower, CblasNoTrans, n, k, alpha, A, lda, 1.0, C, ldc);
 #else
     for (int i = 0; i < n; ++i) {
@@ -168,18 +178,58 @@ inline void syrkLower(int n, int k, double alpha, const double* A, int lda, doub
 #endif
 }
 
-// Make BLAS single-threaded on the calling thread, for work that already runs on several BEAGLE threads (so BLAS
-// does not oversubscribe the cores). Accelerate (macOS 15 and later) keeps this setting per thread; returns the
-// previous setting for blasThreadingRestore, or -1 where there is nothing to change.
-inline int blasSingleThreadedBegin() {
-#if defined(BEAGLE_HAVE_BLAS_THREADING)
-    if (__builtin_available(macOS 15.0, iOS 18.0, *)) {
-        const int saved = (int) BLASGetThreading();
-        BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
-        return saved;
-    }
+// Limit BLAS to `threads` threads on the calling thread, so that BLAS uses only the threads the BEAGLE instance has
+// and BEAGLE is not already using: 1 for work on several BEAGLE threads or on a single-threaded instance, the
+// instance's thread count when one thread does all the work. Returns the previous setting for blasThreadingRestore,
+// or -1 where there is nothing to change.
+//   - Accelerate (macOS 15 and later) and MKL (mkl_set_num_threads_local, whose previous value 0 means the global
+//     setting) keep the setting per thread. Accelerate has only single- and multi-threaded, so threads > 1 leaves it.
+//   - OpenBLAS has one setting for the process, so the threads inside a Begin are counted: the first sets
+//     min(threads, the count it found), a later one (BEAGLE work running concurrently) sets 1, and the last restores
+//     the count the first found.
+#if defined(BEAGLE_HAVE_OPENBLAS)
+struct OpenBlasThreading {
+    std::mutex m;
+    int inside = 0;  // threads between blasThreadsBegin and blasThreadingRestore
+    int saved = 1;   // OpenBLAS's thread count before the first of them
+};
+inline OpenBlasThreading& openBlasThreading() {
+    static OpenBlasThreading state;
+    return state;
+}
 #endif
+
+inline int blasThreadsBegin(int threads) {
+    threads = std::max(threads, 1);
+#if defined(BEAGLE_HAVE_BLAS_THREADING)
+    if (threads == 1) {
+        if (__builtin_available(macOS 15.0, iOS 18.0, *)) {
+            const int saved = (int) BLASGetThreading();
+            BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
+            return saved;
+        }
+    }
+#elif defined(BEAGLE_HAVE_MKL)
+    return mkl_set_num_threads_local(threads);
+#elif defined(BEAGLE_HAVE_OPENBLAS)
+    OpenBlasThreading& state = openBlasThreading();
+    std::lock_guard<std::mutex> lock(state.m);
+    if (state.inside++ == 0) {
+        state.saved = openblas_get_num_threads();
+        const int use = std::min(threads, state.saved);
+        if (use != state.saved)
+            openblas_set_num_threads(use);
+    } else if (openblas_get_num_threads() > 1) {
+        openblas_set_num_threads(1);
+    }
+    return 0;
+#endif
+    (void) threads;
     return -1;
+}
+
+inline int blasSingleThreadedBegin() {
+    return blasThreadsBegin(1);
 }
 
 inline void blasThreadingRestore(int saved) {
@@ -189,6 +239,16 @@ inline void blasThreadingRestore(int saved) {
             BLASSetThreading((enum BLAS_THREADING) saved);
         }
     }
+#elif defined(BEAGLE_HAVE_MKL)
+    if (saved >= 0)
+        mkl_set_num_threads_local(saved);
+#elif defined(BEAGLE_HAVE_OPENBLAS)
+    if (saved < 0)
+        return;
+    OpenBlasThreading& state = openBlasThreading();
+    std::lock_guard<std::mutex> lock(state.m);
+    if (--state.inside == 0 && openblas_get_num_threads() != state.saved)
+        openblas_set_num_threads(state.saved);
 #else
     (void) saved;
 #endif

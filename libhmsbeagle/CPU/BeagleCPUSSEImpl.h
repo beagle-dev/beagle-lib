@@ -306,6 +306,9 @@ private:
                   const double* matrices2,
                   int startPattern,
                   int endPattern);
+
+    // beagleCalculateEdgeHessian's slot passes in SSE2 / NEON (BeagleCPUSSEImpl.hpp)
+    void calcHessianSlots(const HessianSlotPass& p) override;
 };
 
 BEAGLE_CPU_FACTORY_TEMPLATE

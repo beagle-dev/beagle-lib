@@ -1283,17 +1283,34 @@ void contractTests(const std::vector<ImplSpec>& impls) {
 }
 
 // -bench (not run by ctest; skips every other test): beagleCalculateEdgeHessian timed on random and ladder trees,
-// N = 100, 500, 2000 tips, S = 4, 20, 61, K = 4, under the default budgets. The pattern count C is chosen so each call
-// does about 4e10 flops. Flop counts per pattern and category: case 2, 2 S per (i, j) pair across a node's children;
-// lifts, 2 S^2 per subtree branch below every branch; case 1, 2 S per branch pair. The time includes the checks.
+// N = 100, 500, 2000 tips, S = 4, 20, 61, K = 4, on the plain and the SSE double class, under the default budgets.
+// The pattern count C is chosen so each call does about 4e10 flops. Flop counts per pattern and category: case 2,
+// 2 S per (i, j) pair across a node's children; lifts, 2 S^2 per subtree branch below every branch; case 1, 2 S per
+// branch pair. The time includes the checks.
 // The last column is the speedup with 4 CPU threads (BEAGLE_FLAG_THREADING_CPP, auto-partitioned patterns).
 void benchTests(const std::vector<ImplSpec>& impls) {
     printf("%-7s %5s %3s %5s %-22s %6s %8s %8s %8s %8s %9s %9s %7s\n", "tree", "N", "S", "C", "class", "sec",
            "case2 GF", "lift GF", "case1 GF", "total GF", "GF/s", "us/pat", "4thr x");
-    for (int ladder = 0; ladder < 2; ++ladder) for (int N : {100, 500, 2000}) for (int S : {4, 20, 61}) {
+    // HESSIANTEST_BENCH_S (a comma list, e.g. "4") limits the state counts
+    std::vector<int> states;
+    if (const char* env = getenv("HESSIANTEST_BENCH_S")) {
+        for (const char* c = env; *c; ) {
+            char* e;
+            const long v = strtol(c, &e, 10);
+            if (e == c) break;
+            states.push_back((int) v);
+            c = (*e == ',') ? e + 1 : e;
+        }
+    }
+    if (states.empty()) states = {4, 20, 61};
+    for (int ladder = 0; ladder < 2; ++ladder) for (int N : {100, 500, 2000}) for (int S : states)
+    for (const char* want : (S == 4) ? std::vector<const char*>{"CPU-4State-Double", "CPU-4State-SSE-Double"}
+                                     : std::vector<const char*>{"CPU-Double", "CPU-SSE-Double"}) {
+        // the plain and the SSE double class for S (the SSE one only when built)
         ImplSpec is = impls[0];
-        const std::string want = (S == 4) ? "CPU-4State-SSE-Double" : "CPU-SSE-Double";
-        for (const ImplSpec& c : impls) if (want == c.name) { is = c; break; }
+        bool found = false;
+        for (const ImplSpec& c : impls) if (std::string(want) == c.name) { is = c; found = true; break; }
+        if (!found) continue;
         is.S = S;
         const int K = 4;
         // flops per pattern from the tree shape: n(c) = branches in the subtree of c, including c

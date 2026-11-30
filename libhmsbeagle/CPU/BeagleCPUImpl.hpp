@@ -3818,7 +3818,10 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calculateCrossProducts(const int *postBuf
  *
  * Patterns go in blocks of B (at most 64, with the m x K x B x S zdot matrix within a scratch
  * budget of 64 MiB per job, or BEAGLE_HESSIAN_SCRATCH_BYTES). Per block, the lifts and case 2 are GEMMs, case 1 a
- * GEMV and the outer product a SYRK (adjoint_batched::gemm and syrkLower, Accelerate on macOS).
+ * GEMV and the outer product a SYRK (adjoint_batched::gemm and syrkLower, Accelerate on macOS). The per-slot work
+ * of a pass over a subtree (the lift, the thin case 2, pdot and case 1) goes through calcHessianSlots, which the
+ * 4-state class overrides with P_c in registers and every pattern row read and written once, and the SSE classes
+ * with SSE2 / NEON (the generic-state SSE class keeps the BLAS lift when the build has a BLAS).
  *
  * With auto-partitioned CPU threads, the patterns are split into J contiguous jobs on the instance's thread pool,
  * each with its own m x m accumulator: J = min(threads, patterns / 16, accumulator budget / 8 m^2), with a budget
@@ -3836,6 +3839,7 @@ inline void gemm(bool transA, bool transB, int m, int n, int k, double alpha, co
                  const double* B, int ldb, double beta, double* C, int ldc);
 inline void syrkLower(int n, int k, double alpha, const double* A, int lda, double* C, int ldc);
 inline double dot(const double* a, const double* b, size_t n);
+inline int blasThreadsBegin(int threads);
 inline int blasSingleThreadedBegin();
 inline void blasThreadingRestore(int saved);
 }
@@ -3873,6 +3877,34 @@ inline double hessianScaleDot(double* BEAGLE_RESTRICT z, const double* BEAGLE_RE
         sum += v * w[x];
     }
     return sum;
+}
+
+// for the calcHessianSlots overrides: runs Kernel<LIFT, NX, PDOT>::run(p, s0, s1) on the lifted slots, then on
+// the rest without the lift (LIFT and PDOT, the pdot / case 1, fixed at compile time, as is NX)
+template <template <bool, int, bool> class Kernel>
+inline void hessianSlotsDispatch(const HessianSlotPass& p) {
+    auto run = [&p](bool lift, int s0, int s1) {
+        if (s0 >= s1) return;
+        const bool pdot = p.f != nullptr;
+        const int code = (lift ? 10 : 0) + (pdot ? 5 : 0) + p.nX;
+        switch (code) {
+#define BEAGLE_HESSIAN_SLOTS_CASE(L, D, N) case (L ? 10 : 0) + (D ? 5 : 0) + N: Kernel<L, N, D>::run(p, s0, s1); break;
+            BEAGLE_HESSIAN_SLOTS_CASE(true, true, 0)  BEAGLE_HESSIAN_SLOTS_CASE(true, true, 1)
+            BEAGLE_HESSIAN_SLOTS_CASE(true, true, 2)  BEAGLE_HESSIAN_SLOTS_CASE(true, true, 3)
+            BEAGLE_HESSIAN_SLOTS_CASE(true, true, 4)  BEAGLE_HESSIAN_SLOTS_CASE(true, false, 0)
+            BEAGLE_HESSIAN_SLOTS_CASE(true, false, 1) BEAGLE_HESSIAN_SLOTS_CASE(true, false, 2)
+            BEAGLE_HESSIAN_SLOTS_CASE(true, false, 3) BEAGLE_HESSIAN_SLOTS_CASE(true, false, 4)
+            BEAGLE_HESSIAN_SLOTS_CASE(false, true, 0)  BEAGLE_HESSIAN_SLOTS_CASE(false, true, 1)
+            BEAGLE_HESSIAN_SLOTS_CASE(false, true, 2)  BEAGLE_HESSIAN_SLOTS_CASE(false, true, 3)
+            BEAGLE_HESSIAN_SLOTS_CASE(false, true, 4)  BEAGLE_HESSIAN_SLOTS_CASE(false, false, 1)
+            BEAGLE_HESSIAN_SLOTS_CASE(false, false, 2) BEAGLE_HESSIAN_SLOTS_CASE(false, false, 3)
+            BEAGLE_HESSIAN_SLOTS_CASE(false, false, 4)
+#undef BEAGLE_HESSIAN_SLOTS_CASE
+            default: break; // nothing to do
+        }
+    };
+    run(true, 0, p.lifted);
+    run(false, p.lifted, p.n);
 }
 
 BEAGLE_CPU_TEMPLATE
@@ -4104,6 +4136,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessian(const HessianTopology& t,
             worker.X.resize((size_t) job.TX * V);
             worker.Lt.resize((size_t) job.T * job.B * S);
             worker.Pd.resize((size_t) S * S);
+            worker.acc.resize((size_t) 5 * job.T);
         }
         job.helperBase = (J == 1) ? 0 : j * W + 1;
         job.slotFlops = slotFlops;
@@ -4115,10 +4148,11 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessian(const HessianTopology& t,
     }
 
     if (J == 1) {
-        // with helpers, every worker runs its BLAS single-threaded, since the workers fill the cores
-        const int blasThreading = (W > 1) ? adjoint_batched::blasSingleThreadedBegin() : 0;
+        // BLAS gets the instance's threads that the job leaves: one with helpers (the workers fill the cores, and
+        // each runs its BLAS single-threaded), else all of them (one on a single-threaded instance)
+        const int blasThreading = adjoint_batched::blasThreadsBegin((W > 1) ? 1 : blasThreadsOfInstance());
         jobs[0].returnCode = calcEdgeHessianRange(t, catW, jobs[0]);
-        if (W > 1) adjoint_batched::blasThreadingRestore(blasThreading);
+        adjoint_batched::blasThreadingRestore(blasThreading);
     } else {
         for (int j = 0; j < J; j++) {
             HessianJob* job = &jobs[j];
@@ -4360,34 +4394,36 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
             }
         };
 
-        // the lift zdot_{c,i} = P_c pdot_{c,i} of the n slots from i0, in the subtree of c below c, by worker wk: in
-        // place for small S, else T slots per GEMM through its Lt
-        auto lift = [&](int c, int i0, int n, int wk) {
+        // one pass over the slots [lo, hi) (at most T) by worker wk, category by category through calcHessianSlots:
+        // the lift zdot_{c,i} = P_c pdot_{c,i} of the slots below c (none when c < 0), case 2 against the nX rows
+        // per category of Xs, and pdot_{k,i} = zdot_{c,i} o f with case 1 when f is set. The per-slot sums are left
+        // in the worker's acc: case 2 at [4 (i - lo) + r], case 1 at [4 T + i - lo]
+        auto slotPass = [&](int c, int lo, int hi, int wk, int nX, const double* Xs, const double* f) {
+            HessianWorker& worker = job.workers[wk];
+            const int n = hi - lo;
             if (n <= 0)
                 return;
-            double* Lt = job.workers[wk].Lt.data();
+            double* xAcc = worker.acc.data();
+            double* c1Acc = xAcc + (size_t) 4 * T;
+            std::fill(xAcc, xAcc + (size_t) 4 * n, 0.0);
+            std::fill(c1Acc, c1Acc + n, 0.0);
+            HessianSlotPass p;
+            p.states = S; p.rows = Bk; p.n = n; p.nX = nX;
+            p.lifted = (c >= 0) ? std::max(0, std::min(n, c - lo)) : 0;
+            p.xAcc = xAcc; p.c1Acc = c1Acc; p.scratch = worker.Lt.data();
             for (int cat = 0; cat < K; cat++) {
-                int ldP;
-                const double* Pc = matrixD(t.P[c], cat, job.workers[wk].Pd.data(), ldP);
-                if (smallS) {
-                    times(n * Bk, Grow(cat, i0), S, Pc, ldP, true, Grow(cat, i0));
-                    continue;
-                }
-                for (int j0 = i0; j0 < i0 + n; j0 += T) {
-                    const int tx = std::min(T, i0 + n - j0);
-                    times(tx * Bk, Grow(cat, j0), S, Pc, ldP, true, Lt);
-                    std::copy(Lt, Lt + (size_t) tx * R, Grow(cat, j0));
-                }
+                p.Z = Grow(cat, lo);
+                if (p.lifted > 0) p.P = matrixD(t.P[c], cat, worker.Pd.data(), p.ldP);
+                p.X = (nX > 0) ? Xs + (size_t) cat * nX * R : nullptr;
+                p.f = f ? f + (size_t) cat * R : nullptr;
+                p.sv = sv.data() + (size_t) cat * R;
+                calcHessianSlots(p);
             }
         };
-
-        // pdot_{k,i} = zdot_{c,i} o f in place and, in the same pass, case 1: A[i][k] += <pdot_{k,i}, sv>, with
-        // sv = omega w_cat s_k / l_k
-        auto pdotCase1 = [&](int i, int k, const double* f) {
-            double acc = 0.0;
-            for (int cat = 0; cat < K; cat++)
-                acc += hessianScaleDot(Grow(cat, i), f + (size_t) cat * R, sv.data() + (size_t) cat * R, R);
-            A[(size_t) i * m + k] += acc;
+        // case 1 of the last pass of worker wk over [lo, hi): A[i][k] += its sum
+        auto addCase1 = [&](int lo, int hi, int wk, int k) {
+            const double* c1Acc = job.workers[wk].acc.data() + (size_t) 4 * T;
+            for (int i = lo; i < hi; i++) A[(size_t) i * m + k] += c1Acc[i - lo];
         };
 
         // node k (slot k, or the root when k < 0) with children c1 and c2 (c2 < 0 at a degree-2 node). The scalars
@@ -4473,13 +4509,13 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
 
             const int b1 = t.begin[c1], n1 = c1 - b1 + 1;
             const size_t liftFlops = 2 * L * S, pdotFlops = 2 * L;
-            if (c2 < 0) { // degree 2: lift and pdot / case 1 in one pass of T slots (nothing at a degree-2 root)
+            if (c2 < 0) { // degree 2: lift and pdot / case 1 in one pass (nothing at a degree-2 root)
                 if (k >= 0)
                     forSlots(b1, c1 + 1, liftFlops + pdotFlops, [&](int lo, int hi, int wk) {
                         for (int i0 = lo; i0 < hi; i0 += T) {
-                            const int tx = std::min(T, hi - i0);
-                            lift(c1, i0, std::min(tx, c1 - i0), wk);
-                            for (int i = i0; i < i0 + tx; i++) pdotCase1(i, k, f1.data());
+                            const int i1 = std::min(i0 + T, hi);
+                            slotPass(c1, i0, i1, wk, 0, nullptr, f1.data());
+                            addCase1(i0, i1, wk, k);
                         }
                     });
                 return BEAGLE_SUCCESS;
@@ -4487,13 +4523,13 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
             const int b2 = t.begin[c2], n2 = c2 - b2 + 1;
             if (std::min(n1, n2) <= 4) {
                 // case 2 with a side of at most 4 slots (a GEMM this thin is memory-bound): lift that side and keep
-                // it weighted in X, then one pass of T slots over the other side lifts each slot, takes its case-2
-                // dot products and its pdot / case 1 while it is in cache
+                // it weighted in X, then one pass over the other side lifts each slot, takes its case-2 dot products
+                // and its pdot / case 1
                 const bool firstSmall = n1 <= n2;
                 const int cs = firstSmall ? c1 : c2, cl = firstSmall ? c2 : c1;
                 const int sb = t.begin[cs], sn = cs - sb + 1, lb = t.begin[cl];
                 double* X = job.workers[0].X.data(); // read by every worker
-                lift(cs, sb, sn - 1, 0);
+                slotPass(cs, sb, cs + 1, 0, 0, nullptr, nullptr);
                 for (int cat = 0; cat < K; cat++) {
                     const double* wc = w.data() + (size_t) cat * R;
                     for (int r = 0; r < sn; r++) {
@@ -4502,29 +4538,24 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
                         for (size_t x = 0; x < R; x++) xr[x] = wc[x] * zr[x];
                     }
                 }
-                const double* fl = firstSmall ? f2.data() : f1.data();
+                const double* fl = (k < 0) ? nullptr : firstSmall ? f2.data() : f1.data();
                 forSlots(lb, cl + 1, liftFlops + pdotFlops + 2 * L * sn, [&](int lo, int hi, int wk) {
                     for (int i0 = lo; i0 < hi; i0 += T) {
-                        const int tx = std::min(T, hi - i0);
-                        lift(cl, i0, std::min(tx, cl - i0), wk);
-                        for (int i = i0; i < i0 + tx; i++) {
-                            double acc[4] = {0.0, 0.0, 0.0, 0.0};
-                            for (int cat = 0; cat < K; cat++) {
-                                const double* zi = Grow(cat, i);
-                                for (int r = 0; r < sn; r++)
-                                    acc[r] += adjoint_batched::dot(X + ((size_t) cat * sn + r) * R, zi, R);
-                            }
+                        const int i1 = std::min(i0 + T, hi);
+                        slotPass(cl, i0, i1, wk, sn, X, fl);
+                        const double* xAcc = job.workers[wk].acc.data();
+                        for (int i = i0; i < i1; i++)
                             for (int r = 0; r < sn; r++) {
-                                if (firstSmall) A[(size_t) (sb + r) * m + i] += acc[r];
-                                else            A[(size_t) i * m + (sb + r)] += acc[r];
+                                const double v = xAcc[(size_t) 4 * (i - i0) + r];
+                                if (firstSmall) A[(size_t) (sb + r) * m + i] += v;
+                                else            A[(size_t) i * m + (sb + r)] += v;
                             }
-                            if (k >= 0) pdotCase1(i, k, fl);
-                        }
+                        if (k >= 0) addCase1(i0, i1, wk, k);
                     }
                 });
                 if (k >= 0) {
-                    const double* fs = firstSmall ? f1.data() : f2.data();
-                    for (int i = sb; i <= cs; i++) pdotCase1(i, k, fs);
+                    slotPass(-1, sb, cs + 1, 0, 0, nullptr, firstSmall ? f1.data() : f2.data());
+                    addCase1(sb, cs + 1, 0, k);
                 }
                 return BEAGLE_SUCCESS;
             }
@@ -4533,8 +4564,10 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
             // then the second side's pdot / case 1
             forSlots(0, n1 - 1 + n2 - 1, liftFlops, [&](int lo, int hi, int wk) {
                 const int split = n1 - 1;
-                if (lo < split) lift(c1, b1 + lo, std::min(hi, split) - lo, wk);
-                if (hi > split) lift(c2, b2 + std::max(lo, split) - split, hi - std::max(lo, split), wk);
+                for (int i0 = lo; i0 < std::min(hi, split); i0 += T)
+                    slotPass(c1, b1 + i0, b1 + std::min({i0 + T, hi, split}), wk, 0, nullptr, nullptr);
+                for (int i0 = std::max(lo, split); i0 < hi; i0 += T)
+                    slotPass(c2, b2 + i0 - split, b2 + std::min(i0 + T, hi) - split, wk, 0, nullptr, nullptr);
             });
             forSlots(b1, c1 + 1, 2 * L * n2 + L + pdotFlops, [&](int lo, int hi, int wk) {
                 double* X = job.workers[wk].X.data();
@@ -4553,12 +4586,20 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
                         adjoint_batched::gemm(false, true, tx, n2, (int) R, 1.0, X + (size_t) cat * TX * R,
                                               (int) R, Grow(cat, b2), (int) R, 1.0, A.data() + (size_t) i0 * m + b2, m);
                     if (k >= 0)
-                        for (int i = i0; i < i0 + tx; i++) pdotCase1(i, k, f1.data());
+                        for (int j0 = i0; j0 < i0 + tx; j0 += T) {
+                            const int j1 = std::min(j0 + T, i0 + tx);
+                            slotPass(-1, j0, j1, wk, 0, nullptr, f1.data());
+                            addCase1(j0, j1, wk, k);
+                        }
                 }
             });
             if (k >= 0)
-                forSlots(b2, c2 + 1, pdotFlops, [&](int lo, int hi, int) {
-                    for (int i = lo; i < hi; i++) pdotCase1(i, k, f2.data());
+                forSlots(b2, c2 + 1, pdotFlops, [&](int lo, int hi, int wk) {
+                    for (int i0 = lo; i0 < hi; i0 += T) {
+                        const int i1 = std::min(i0 + T, hi);
+                        slotPass(-1, i0, i1, wk, 0, nullptr, f2.data());
+                        addCase1(i0, i1, wk, k);
+                    }
                 });
             return BEAGLE_SUCCESS;
         };
@@ -4588,6 +4629,38 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
     }
 
     return BEAGLE_SUCCESS;
+}
+
+// the generic slot kernel: the lift of all lifted slots at once (unrolled in place for S <= 4, else one GEMM through
+// scratch), then each slot's case-2 dot products and pdot / case 1
+BEAGLE_CPU_TEMPLATE
+void BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcHessianSlots(const HessianSlotPass& p) {
+    const int S = kStateCount;
+    const size_t R = (size_t) p.rows * S;
+    if (p.lifted > 0) {
+        const int rows = p.lifted * p.rows;
+        if (S <= 4) {
+            double Mt[16]; // out[a] = sum_b in[b] Mt[b][a], with Mt = P^T
+            for (int b = 0; b < S; b++)
+                for (int a = 0; a < S; a++) Mt[b * S + a] = p.P[a * p.ldP + b];
+            switch (S) {
+                case 1: hessianTimesFixed<1>(rows, p.Z, S, Mt, p.Z); break;
+                case 2: hessianTimesFixed<2>(rows, p.Z, S, Mt, p.Z); break;
+                case 3: hessianTimesFixed<3>(rows, p.Z, S, Mt, p.Z); break;
+                default: hessianTimesFixed<4>(rows, p.Z, S, Mt, p.Z); break;
+            }
+        } else {
+            adjoint_batched::gemm(false, true, rows, S, S, 1.0, p.Z, S, p.P, p.ldP, 0.0, p.scratch, S);
+            std::copy(p.scratch, p.scratch + (size_t) rows * S, p.Z);
+        }
+    }
+    for (int s = 0; s < p.n; s++) {
+        double* z = p.Z + (size_t) s * R;
+        for (int r = 0; r < p.nX; r++)
+            p.xAcc[(size_t) 4 * s + r] += adjoint_batched::dot(p.X + (size_t) r * R, z, R);
+        if (p.f != nullptr)
+            p.c1Acc[s] += hessianScaleDot(z, p.f, p.sv, R);
+    }
 }
 
 BEAGLE_CPU_TEMPLATE
@@ -4818,12 +4891,15 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcAdjointCrossProducts(const int *postB
             branchMarginalLk);
     } else {
         std::fill(buffer, buffer + kStateCount * kStateCount, REALTYPE(0));
+        // one thread does all the work: its BLAS (the batched adjoint) gets all of the instance's threads
+        const int blasThreading = adjoint_batched::blasThreadsBegin(blasThreadsOfInstance());
         calcAdjointCrossProductsRange(postBufferIndices, preBufferIndices, transitionIndices,
                                       categoryRates, categoryWeights, perSiteLikelihoods,
                                       buffer,
                                       0, count, 0, kPatternCount, 0,
                                       postScaleIndices, preScaleIndices, cumulativeScaleIndex,
                                       branchMarginalLk);
+        adjoint_batched::blasThreadingRestore(blasThreading);
     }
 
     if constexpr (!std::is_same_v<REALTYPE, double>) {
@@ -4868,12 +4944,14 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcAdjointCrossProductsByNodeAsync(
             REALTYPE* partBuffer = (i == 0) ? buffer
                                             : gAdjointPartitionBuffers.data() + i * gradSize;
             if (startNode < endNode) {
+                const int blasThreading = adjoint_batched::blasSingleThreadedBegin(); // the threads fill the cores
                 calcAdjointCrossProductsRange(postBufferIndices, preBufferIndices, branchEigenIndices,
                                               categoryRates, categoryWeights, perSiteLikelihoods,
                                               partBuffer,
                                               startNode, endNode, 0, kPatternCount, i,
                                               postScaleIndices, preScaleIndices, cumulativeScaleIndex,
                                               branchMarginalLk);
+                adjoint_batched::blasThreadingRestore(blasThreading);
             }
         };
         std::packaged_task<void()> threadTask(std::move(b));
@@ -4937,6 +5015,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcAdjointCrossProductsByPartitionAsync(
                   postBufferIndices, preBufferIndices, branchEigenIndices,
                   categoryRates, categoryWeights, perSiteLikelihoods,
                   postScaleIndices, preScaleIndices, cumulativeScaleIndex, branchMarginalLk]() {
+            const int blasThreading = adjoint_batched::blasSingleThreadedBegin(); // the threads fill the cores
             for (int opIdx = 0; opIdx < gThreadOpCounts[i]; ++opIdx) {
                 const int p = gThreadOperations[i][opIdx];
                 const int startPattern = gPatternPartitionsStartPatterns[p];
@@ -4950,6 +5029,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcAdjointCrossProductsByPartitionAsync(
                                               postScaleIndices, preScaleIndices, cumulativeScaleIndex,
                                               branchMarginalLk);
             }
+            adjoint_batched::blasThreadingRestore(blasThreading);
         };
         std::packaged_task<void()> threadTask(std::move(b));
 

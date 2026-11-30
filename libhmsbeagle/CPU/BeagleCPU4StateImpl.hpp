@@ -1577,6 +1577,84 @@ const char* BeagleCPU4StateImpl<BEAGLE_CPU_GENERIC>::getName() {
 //        }
 
 ///////////////////////////////////////////////////////////////////////////////
+// beagleCalculateEdgeHessian: the slot passes (HessianSlotPass, BeagleCPUImpl.hpp) with P_c in 16 locals, as
+// PREFETCH_MATRIX does for the partials, and every slot row read and written once: per pattern, the lift
+// y = P_c z, the case-2 sums <X_r, y>, the pdot y o f and the case-1 sum <y o f, sv>
+
+// One pattern row at o of a slot pass: the lift by the 16 locals m00 .. m33 (LIFT), the case-2 sums x0 .. x3 (NX)
+// and the pdot with the case-1 sum c (PDOT), each sum a scalar so that it stays in a register
+#define HESSIAN_4STATE_ROW(o, x0, x1, x2, x3, c) { \
+    double y0 = z[(o)], y1 = z[(o) + 1], y2 = z[(o) + 2], y3 = z[(o) + 3]; \
+    if (LIFT) { \
+        const double t0 = m00 * y0 + m01 * y1 + m02 * y2 + m03 * y3; \
+        const double t1 = m10 * y0 + m11 * y1 + m12 * y2 + m13 * y3; \
+        const double t2 = m20 * y0 + m21 * y1 + m22 * y2 + m23 * y3; \
+        const double t3 = m30 * y0 + m31 * y1 + m32 * y2 + m33 * y3; \
+        y0 = t0; y1 = t1; y2 = t2; y3 = t3; \
+    } \
+    if (NX > 0) x0 += (X0[(o)] * y0 + X0[(o) + 1] * y1) + (X0[(o) + 2] * y2 + X0[(o) + 3] * y3); \
+    if (NX > 1) x1 += (X1[(o)] * y0 + X1[(o) + 1] * y1) + (X1[(o) + 2] * y2 + X1[(o) + 3] * y3); \
+    if (NX > 2) x2 += (X2[(o)] * y0 + X2[(o) + 1] * y1) + (X2[(o) + 2] * y2 + X2[(o) + 3] * y3); \
+    if (NX > 3) x3 += (X3[(o)] * y0 + X3[(o) + 1] * y1) + (X3[(o) + 2] * y2 + X3[(o) + 3] * y3); \
+    if (PDOT) { \
+        y0 *= f[(o)]; y1 *= f[(o) + 1]; y2 *= f[(o) + 2]; y3 *= f[(o) + 3]; \
+        c += (y0 * sv[(o)] + y1 * sv[(o) + 1]) + (y2 * sv[(o) + 2] + y3 * sv[(o) + 3]); \
+    } \
+    if (LIFT || PDOT) { z[(o)] = y0; z[(o) + 1] = y1; z[(o) + 2] = y2; z[(o) + 3] = y3; } \
+}
+
+// the slots [s0, s1) of one pass, with the lift (LIFT), NX case-2 rows and the pdot / case 1 (PDOT) fixed. P_c is in
+// 16 locals (as PREFETCH_MATRIX), each pattern row is read and written once, and two rows go per step, each with its
+// own sums
+template <bool LIFT, int NX, bool PDOT>
+struct Hessian4StateSlots {
+    static void run(const HessianSlotPass& p, int s0, int s1) {
+        const size_t R = (size_t) p.rows * 4;
+        double m00 = 0, m01 = 0, m02 = 0, m03 = 0, m10 = 0, m11 = 0, m12 = 0, m13 = 0,
+               m20 = 0, m21 = 0, m22 = 0, m23 = 0, m30 = 0, m31 = 0, m32 = 0, m33 = 0;
+        if (LIFT) {
+            const double* P = p.P;
+            const int ld = p.ldP;
+            m00 = P[0];      m01 = P[1];          m02 = P[2];          m03 = P[3];
+            m10 = P[ld];     m11 = P[ld + 1];     m12 = P[ld + 2];     m13 = P[ld + 3];
+            m20 = P[2 * ld]; m21 = P[2 * ld + 1]; m22 = P[2 * ld + 2]; m23 = P[2 * ld + 3];
+            m30 = P[3 * ld]; m31 = P[3 * ld + 1]; m32 = P[3 * ld + 2]; m33 = P[3 * ld + 3];
+        }
+        const double* BEAGLE_RESTRICT X0 = p.X;
+        const double* BEAGLE_RESTRICT X1 = p.X + R;
+        const double* BEAGLE_RESTRICT X2 = p.X + 2 * R;
+        const double* BEAGLE_RESTRICT X3 = p.X + 3 * R;
+        const double* BEAGLE_RESTRICT f = p.f;
+        const double* BEAGLE_RESTRICT sv = p.sv;
+        for (int s = s0; s < s1; s++) {
+            double* BEAGLE_RESTRICT z = p.Z + (size_t) s * R;
+            double x0a = 0, x1a = 0, x2a = 0, x3a = 0, ca = 0;
+            double x0b = 0, x1b = 0, x2b = 0, x3b = 0, cb = 0;
+            size_t o = 0;
+            for (; o + 8 <= R; o += 8) {
+                HESSIAN_4STATE_ROW(o, x0a, x1a, x2a, x3a, ca)
+                HESSIAN_4STATE_ROW(o + 4, x0b, x1b, x2b, x3b, cb)
+            }
+            if (o < R)
+                HESSIAN_4STATE_ROW(o, x0a, x1a, x2a, x3a, ca)
+            double* xa = p.xAcc + (size_t) 4 * s;
+            if (NX > 0) xa[0] += x0a + x0b;
+            if (NX > 1) xa[1] += x1a + x1b;
+            if (NX > 2) xa[2] += x2a + x2b;
+            if (NX > 3) xa[3] += x3a + x3b;
+            if (PDOT) p.c1Acc[s] += ca + cb;
+        }
+    }
+};
+
+#undef HESSIAN_4STATE_ROW
+
+BEAGLE_CPU_TEMPLATE
+void BeagleCPU4StateImpl<BEAGLE_CPU_GENERIC>::calcHessianSlots(const HessianSlotPass& p) {
+    hessianSlotsDispatch<Hessian4StateSlots>(p);
+}
+
+///////////////////////////////////////////////////////////////////////////////
 // BeagleCPUImplFactory public methods
 
 BEAGLE_CPU_FACTORY_TEMPLATE

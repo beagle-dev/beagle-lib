@@ -1664,6 +1664,100 @@ const long long BeagleCPU4StateSSEImpl<BEAGLE_CPU_4_SSE_DOUBLE>::getFlags() {
 
 
 ///////////////////////////////////////////////////////////////////////////////
+// beagleCalculateEdgeHessian: the slot passes (HessianSlotPass, BeagleCPUImpl.hpp) in SSE2 / NEON. The columns of
+// P_c stay in 8 vectors, as SSE_PREFETCH_MATRICES keeps the transition matrices, and each pattern row of a slot is
+// read and written once: the lift y = sum_b z_b P_c[., b] (a lane FMA on aarch64), the case-2 sums <X_r, y>, the
+// pdot y o f and the case-1 sum <y o f, sv>. Two rows per step, each with its own running sums
+
+#if defined(__aarch64__)
+#   define HESSIAN_SSE_MUL_LANE(c, v, lane)          vmulq_laneq_f64((c), (v), (lane))
+#   define HESSIAN_SSE_MADD_LANE(acc, c, v, lane)    vfmaq_laneq_f64((acc), (c), (v), (lane))
+#else
+#   define HESSIAN_SSE_LANE(v, lane)                 ((lane) ? VEC_SHUFFLE1((v), (v)) : VEC_SHUFFLE0((v), (v)))
+#   define HESSIAN_SSE_MUL_LANE(c, v, lane)          VEC_MULT((c), HESSIAN_SSE_LANE(v, lane))
+#   define HESSIAN_SSE_MADD_LANE(acc, c, v, lane)    VEC_MADD((c), HESSIAN_SSE_LANE(v, lane), (acc))
+#endif
+
+template <bool LIFT, int NX, bool PDOT>
+struct Hessian4StateSSESlots {
+    struct Sums { V_Real x01[4], x23[4], c01, c23; };
+
+    static inline void row(size_t o, double* z, const V_Real* c01, const V_Real* c23, const double* const* X,
+                           const double* f, const double* sv, Sums& a) {
+        const V_Real z01 = VEC_LOADU(z + o), z23 = VEC_LOADU(z + o + 2);
+        V_Real y01 = z01, y23 = z23;
+        if (LIFT) {
+            y01 = HESSIAN_SSE_MUL_LANE(c01[0], z01, 0);
+            y23 = HESSIAN_SSE_MUL_LANE(c23[0], z01, 0);
+            y01 = HESSIAN_SSE_MADD_LANE(y01, c01[1], z01, 1);
+            y23 = HESSIAN_SSE_MADD_LANE(y23, c23[1], z01, 1);
+            y01 = HESSIAN_SSE_MADD_LANE(y01, c01[2], z23, 0);
+            y23 = HESSIAN_SSE_MADD_LANE(y23, c23[2], z23, 0);
+            y01 = HESSIAN_SSE_MADD_LANE(y01, c01[3], z23, 1);
+            y23 = HESSIAN_SSE_MADD_LANE(y23, c23[3], z23, 1);
+        }
+        for (int r = 0; r < NX; r++) {
+            a.x01[r] = VEC_MADD(VEC_LOADU(X[r] + o), y01, a.x01[r]);
+            a.x23[r] = VEC_MADD(VEC_LOADU(X[r] + o + 2), y23, a.x23[r]);
+        }
+        if (PDOT) {
+            y01 = VEC_MULT(y01, VEC_LOADU(f + o));
+            y23 = VEC_MULT(y23, VEC_LOADU(f + o + 2));
+            a.c01 = VEC_MADD(y01, VEC_LOADU(sv + o), a.c01);
+            a.c23 = VEC_MADD(y23, VEC_LOADU(sv + o + 2), a.c23);
+        }
+        if (LIFT || PDOT) {
+            VEC_STOREU(z + o, y01);
+            VEC_STOREU(z + o + 2, y23);
+        }
+    }
+
+    static inline double total(V_Real v01, V_Real v23, V_Real w01, V_Real w23) {
+        double lanes[2];
+        VEC_STOREU(lanes, VEC_ADD(VEC_ADD(v01, w01), VEC_ADD(v23, w23)));
+        return lanes[0] + lanes[1];
+    }
+
+    static void run(const HessianSlotPass& p, int s0, int s1) {
+        const size_t R = (size_t) p.rows * 4;
+        V_Real c01[4], c23[4]; // column b of P_c: (P[0][b], P[1][b]) and (P[2][b], P[3][b])
+        if (LIFT)
+            for (int b = 0; b < 4; b++) {
+                c01[b] = VEC_SET(p.P[1 * p.ldP + b], p.P[0 * p.ldP + b]);
+                c23[b] = VEC_SET(p.P[3 * p.ldP + b], p.P[2 * p.ldP + b]);
+            }
+        const double* X[4] = {p.X, p.X + R, p.X + 2 * R, p.X + 3 * R};
+        for (int s = s0; s < s1; s++) {
+            double* z = p.Z + (size_t) s * R;
+            Sums a, b;
+            for (int r = 0; r < 4; r++) a.x01[r] = a.x23[r] = b.x01[r] = b.x23[r] = VEC_SETZERO();
+            a.c01 = a.c23 = b.c01 = b.c23 = VEC_SETZERO();
+            size_t o = 0;
+            for (; o + 8 <= R; o += 8) {
+                row(o, z, c01, c23, X, p.f, p.sv, a);
+                row(o + 4, z, c01, c23, X, p.f, p.sv, b);
+            }
+            if (o < R)
+                row(o, z, c01, c23, X, p.f, p.sv, a);
+            double* xa = p.xAcc + (size_t) 4 * s;
+            for (int r = 0; r < NX; r++) xa[r] += total(a.x01[r], a.x23[r], b.x01[r], b.x23[r]);
+            if (PDOT) p.c1Acc[s] += total(a.c01, a.c23, b.c01, b.c23);
+        }
+    }
+};
+
+#undef HESSIAN_SSE_MUL_LANE
+#undef HESSIAN_SSE_MADD_LANE
+#ifdef HESSIAN_SSE_LANE
+#   undef HESSIAN_SSE_LANE
+#endif
+
+BEAGLE_CPU_4_SSE_TEMPLATE
+void BeagleCPU4StateSSEImpl<BEAGLE_CPU_4_SSE_DOUBLE>::calcHessianSlots(const HessianSlotPass& p) {
+    hessianSlotsDispatch<Hessian4StateSSESlots>(p);
+}
+
+///////////////////////////////////////////////////////////////////////////////
 // BeagleImplFactory public methods
 
 BEAGLE_CPU_FACTORY_TEMPLATE
