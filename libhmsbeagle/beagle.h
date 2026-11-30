@@ -178,6 +178,7 @@ enum BeagleFlags {
 
     /*  BEAGLE_FLAG_PREORDER_TRANSPOSE_MANUAL (1LL << 34), defined after this enum */
     /*  BEAGLE_FLAG_PREORDER_TRANSPOSE_AUTO   (1LL << 31), defined after this enum */
+    /*  BEAGLE_FLAG_PREORDER_SCALE_READ       (1LL << 48), defined after this enum */
 
     /*  BEAGLE_FLAG_SPECTRAL_REPRESENTATION   (1LL << 40), defined after this enum */
     /*  BEAGLE_FLAG_SPECTRAL_CACHE            (1LL << 43), defined after this enum */
@@ -192,6 +193,13 @@ enum BeagleFlags {
 #define BEAGLE_FLAG_PREORDER_TRANSPOSE_AUTO   (1LL << 31) /**< Automatically transpose pre-order transition matrices */
 #define BEAGLE_FLAG_VECTOR_TENSOR             (1LL << 33) /**< Tensor cores */
 #define BEAGLE_FLAG_PREORDER_TRANSPOSE_MANUAL (1LL << 34) /**< Pre-order transition matrices passed to BEAGLE have been transposed */
+
+/**
+ * An instance's flag (BeagleInstanceDetails.flags), neither a preference nor a requirement: its pre-order operations divide
+ * by the scale factors they name in destinationScaleRead (see beagleUpdatePrePartials_v5). Set with
+ * BEAGLE_FLAG_SCALING_MANUAL and BEAGLE_FLAG_SCALERS_RAW.
+ */
+#define BEAGLE_FLAG_PREORDER_SCALE_READ       (1LL << 48)
 
 /**
  * Use spectral representation for transition probability calculation.
@@ -1109,6 +1117,14 @@ BEAGLE_DLLEXPORT int beagleUpdatePartials(const int instance,
  * its own branch and produces an incorrect (but not obviously invalid)
  * result with no error return — this is not caught by the implementation.
  *
+ * Scaling (instances with BEAGLE_FLAG_PREORDER_SCALE_READ): an operation divides its destination by the scale factors in
+ * destinationScaleRead, unless that is BEAGLE_OP_NONE or (BEAGLE_PARTIALS_BOTTOM on the CPU) destinationScaleWrite is given;
+ * otherwise destinationScaleWrite is ignored. Rescaled post-order partials need this, or the pre-order partials underflow far
+ * from the root (first in single precision, where beagleCalculateEdgeDerivatives then returns 0): give each operation the
+ * factors of its node's PARENT, written or read by the post-order operation whose destination is the parent (BEAGLE_OP_NONE
+ * if that one had none). Then a branch's post-order and pre-order partials together carry the root's post-order scaling, and
+ * beagleCalculateAdjointCrossProductDerivative takes no scale indices.
+ *
  * @param instance                  Instance number (input)
  * @param operations                BeagleOperation list specifying operations (input)
  * @param operationCount            Number of operations (input)
@@ -1471,7 +1487,9 @@ typedef struct {
  * back instead of one silently corrupted by each branch's own rescaling.
  * Omitting them (BEAGLE_OP_NONE / NULL) is only valid when NONE of the
  * partials referenced by postBufferIndices/preBufferIndices were themselves
- * independently rescaled.
+ * independently rescaled, or when every pre-order operation read its
+ * parent's scale factors (destinationScaleRead, see
+ * beagleUpdatePrePartials_v5; BEAGLE_FLAG_PREORDER_SCALE_READ).
  *
  * postScaleIndices/preScaleIndices/cumulativeScaleIndex are ALL cumulative
  * (always-LOG) scale buffers — the same kind built by

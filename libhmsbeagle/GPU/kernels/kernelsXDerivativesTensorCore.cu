@@ -3,8 +3,10 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowing(KW_GLOBAL_VAR REAL* KW_RESTR
                                                     KW_GLOBAL_VAR REAL* KW_RESTRICT partials3,
                                                     KW_GLOBAL_VAR REAL* KW_RESTRICT matrices1,
                                                     KW_GLOBAL_VAR REAL* KW_RESTRICT matrices2,
+                                                    KW_GLOBAL_VAR REAL* KW_RESTRICT scalingFactors,
 //                                                    KW_GLOBAL_VAR REAL* KW_RESTRICT tmpAcc,
-                                                    int totalPatterns) {
+                                                    int totalPatterns,
+                                                    int fixedScale) {
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     todo(); // TODO
 #else // GPU implementation
@@ -43,7 +45,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowing(KW_GLOBAL_VAR REAL* KW_RESTR
 
     // Load PADDED_STATE_COUNT * PATTERN_BLOCK_SIZE partials
     if(pattern < totalPatterns && patIdx < PATTERN_BLOCK_SIZE) {
-        sPartials1[GET_SMEM_OFFSET_PARTIALS(state, patIdx)] = partials1[y + patIdx * PADDED_STATE_COUNT + state];
+        sPartials1[GET_SMEM_OFFSET_PARTIALS(state, patIdx)] = partials1[y + patIdx * PADDED_STATE_COUNT + state] * GROWING_SCALE_GPU(pattern);
         sPartials2[GET_SMEM_OFFSET_PARTIALS(state, patIdx)] = partials2[y + patIdx * PADDED_STATE_COUNT + state];
     } else {
         sPartials1[GET_SMEM_OFFSET_PARTIALS(state, patIdx)] = 0;
@@ -52,7 +54,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowing(KW_GLOBAL_VAR REAL* KW_RESTR
 
     int pattern_span = patIdx + 4;
     if(pattern + 4 < totalPatterns && patIdx + 4 < PATTERN_BLOCK_SIZE) {
-        sPartials1[GET_SMEM_OFFSET_PARTIALS(state, pattern_span)] = partials1[y + (pattern_span) * PADDED_STATE_COUNT + state];
+        sPartials1[GET_SMEM_OFFSET_PARTIALS(state, pattern_span)] = partials1[y + (pattern_span) * PADDED_STATE_COUNT + state] * GROWING_SCALE_GPU(pattern + 4);
         sPartials2[GET_SMEM_OFFSET_PARTIALS(state, pattern_span)] = partials2[y + (pattern_span) * PADDED_STATE_COUNT + state];
     } else {
         sPartials1[GET_SMEM_OFFSET_PARTIALS(state, pattern_span)] = 0;
@@ -135,7 +137,9 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesGrowing(KW_GLOBAL_VAR REAL* KW_RESTRIC
                                                   KW_GLOBAL_VAR REAL* KW_RESTRICT partials3,
                                                   KW_GLOBAL_VAR REAL* KW_RESTRICT matrices1,
                                                   KW_GLOBAL_VAR REAL* KW_RESTRICT matrices2,
-                                                  int totalPatterns) {
+                                                  KW_GLOBAL_VAR REAL* KW_RESTRICT scalingFactors,
+                                                  int totalPatterns,
+                                                  int fixedScale) {
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     todo(); // TODO
 #else // GPU implementation
@@ -171,7 +175,7 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesGrowing(KW_GLOBAL_VAR REAL* KW_RESTRIC
 
     // Load PADDED_STATE_COUNT * PATTERN_BLOCK_SIZE partials
     if(pattern < totalPatterns && patIdx < PATTERN_BLOCK_SIZE) {
-        sPartials1[GET_SMEM_OFFSET_PARTIALS(state, patIdx)] = partials1[y + patIdx * PADDED_STATE_COUNT + state];
+        sPartials1[GET_SMEM_OFFSET_PARTIALS(state, patIdx)] = partials1[y + patIdx * PADDED_STATE_COUNT + state] * GROWING_SCALE_GPU(pattern);
         state2 = states2[pattern];
         if(state2 < PADDED_STATE_COUNT) {
             sPartials2[patIdx * PADDED_STATE_COUNT + state] = matrix2[state2 * PADDED_STATE_COUNT + state];
@@ -185,7 +189,7 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesGrowing(KW_GLOBAL_VAR REAL* KW_RESTRIC
 
     int pattern_span = patIdx + 4;
     if(pattern + 4 < totalPatterns && patIdx + 4 < PATTERN_BLOCK_SIZE) {
-        sPartials1[GET_SMEM_OFFSET_PARTIALS(state, pattern_span)] = partials1[y + (pattern_span) * PADDED_STATE_COUNT + state];
+        sPartials1[GET_SMEM_OFFSET_PARTIALS(state, pattern_span)] = partials1[y + (pattern_span) * PADDED_STATE_COUNT + state] * GROWING_SCALE_GPU(pattern + 4);
         state2 = states2[pattern + 4];
         if(state2 < PADDED_STATE_COUNT) {
             sPartials2[(patIdx + 4) * PADDED_STATE_COUNT + state] = matrix2[state2 * PADDED_STATE_COUNT + state];

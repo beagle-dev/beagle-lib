@@ -75,6 +75,7 @@ private:
     GPUFunction fStatesDegree2NoScaleSpectral;
     GPUFunction fStatesDegree2FixedScaleSpectral;
     GPUFunction fPartialsDegree2GrowingSpectral;
+    GPUFunction fPartialsDivideSpectral;
     /* level-batched traversals, more than 4 states: post-order, and pre-order BOTTOM, TOP and TOP at the root */
     GPUFunction fPruningLevel;
     GPUFunction fGrowingLevel;
@@ -463,6 +464,8 @@ public:
                                GPUPtr partials3,
                                GPUPtr matrices1,
                                GPUPtr matrices2,
+                               GPUPtr scalingFactors,
+                               int fixedScale,
                                unsigned int patternCount,
                                unsigned int categoryCount,
                                int sizeReal);
@@ -472,6 +475,8 @@ public:
                                  GPUPtr partials3,
                                  GPUPtr matrices1,
                                  GPUPtr matrices2,
+                                 GPUPtr scalingFactors,
+                                 int fixedScale,
                                  unsigned int patternCount,
                                  unsigned int categoryCount,
                                  int sizeReal);
@@ -546,9 +551,14 @@ public:
                                         unsigned int patternCount,
                                         unsigned int categoryCount);
 
+    /* partials3 divided by the patterns' scale factors (a pre-order operation's, after its own launch) */
+    void PartialsDivideSpectral(GPUPtr partials3,
+                                GPUPtr scalingFactors,
+                                unsigned int patternCount);
+
     /* Level-batched traversals (more than 4 states): records queueStart to queueStart + opCount - 1 of levelQueue
-     * (SPECTRAL_LEVEL_QUEUE_STRIDE, GPUImplDefs.h), one operation each, as one grid. Post-order, NoScale or
-     * FixedScale by record; pre-order BOTTOM, TOP, or TOP at the root (isRoot). A missing states or scale pool may be
+     * (SPECTRAL_LEVEL_QUEUE_STRIDE, GPUImplDefs.h), one operation each, as one grid. NoScale or
+     * FixedScale by record; post-order, or pre-order BOTTOM, TOP, or TOP at the root (isRoot). A missing states or scale pool may be
      * any buffer: the records that would read it do not exist. More than kLevelMaxGridZ operations (CUDA's largest
      * grid.z) go as several launches. */
     static const int kLevelMaxGridZ = 65535;
@@ -568,6 +578,7 @@ public:
                               GPUPtr evecTOrigin, GPUPtr ievcTOrigin,
                               GPUPtr ievcOrigin, GPUPtr evecOrigin,
                               GPUPtr evalOrigin, GPUPtr distOrigin,
+                              GPUPtr scaleOrigin,
                               GPUPtr levelQueue,
                               int queueStart,
                               int opCount,

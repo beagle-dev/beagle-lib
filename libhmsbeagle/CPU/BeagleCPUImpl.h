@@ -1277,6 +1277,9 @@ protected:
                                                   const REALTYPE* matrices2,
                                                   int* activateScaling);
 
+    // divides by the factors (a pre-order operation's destinationScaleRead)
+    void divideByScaleFactors(REALTYPE* destP, const REALTYPE* scaleFactors, int startPattern, int endPattern);
+
     virtual void rescalePartials(REALTYPE *destP,
     		                     REALTYPE *scaleFactors,
                                  REALTYPE *cumulativeScaleFactors,

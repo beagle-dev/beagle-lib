@@ -376,6 +376,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::createInstance(int tipCount,
     } else {
         kFlags |= BEAGLE_FLAG_SCALING_MANUAL;
         kFlags |= BEAGLE_FLAG_SCALERS_RAW;
+        kFlags |= BEAGLE_FLAG_PREORDER_SCALE_READ;
     }
 
     if (requirementFlags & BEAGLE_FLAG_EIGEN_COMPLEX || preferenceFlags & BEAGLE_FLAG_EIGEN_COMPLEX)
@@ -5136,6 +5137,8 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::upPrePartialsBottom(bool byPartition,
 //            }
         }
 
+        if (rescale == 0 && (kFlags & BEAGLE_FLAG_PREORDER_SCALE_READ))
+            divideByScaleFactors(destPartials, scalingFactors, startPattern, endPattern);
 
 //        if (kFlags & BEAGLE_FLAG_SCALING_ALWAYS) {
 //            int parScalingIndex = parIndex - kTipCount;
@@ -5249,6 +5252,9 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::upPrePartialsTop(bool byPartition,
                                            startPattern, endPattern);
             }
         }
+
+        if ((kFlags & BEAGLE_FLAG_PREORDER_SCALE_READ) && readScalingIndex >= 0)
+            divideByScaleFactors(destPartials, gScaleBuffers[readScalingIndex], startPattern, endPattern);
     }
 
     return BEAGLE_SUCCESS;
@@ -7622,6 +7628,21 @@ void BeagleCPUImpl<BEAGLE_CPU_GENERIC>::rescalePartials(REALTYPE* destP,
 }
 
 BEAGLE_CPU_TEMPLATE
+void BeagleCPUImpl<BEAGLE_CPU_GENERIC>::divideByScaleFactors(REALTYPE* destP,
+                                                             const REALTYPE* scaleFactors,
+                                                             int startPattern,
+                                                             int endPattern) {
+    for (int l = 0; l < kCategoryCount; l++) {
+        for (int k = startPattern; k < endPattern; k++) {
+            const REALTYPE oneOverScaleFactor = REALTYPE(1.0) / scaleFactors[k];
+            REALTYPE* destPtr = destP + (l * kPaddedPatternCount + k) * kPartialsPaddedStateCount;
+            for (int i = 0; i < kStateCount; i++)
+                destPtr[i] *= oneOverScaleFactor;
+        }
+    }
+}
+
+BEAGLE_CPU_TEMPLATE
 void BeagleCPUImpl<BEAGLE_CPU_GENERIC>::rescalePartialsByPartition(REALTYPE* destP,
                                                                    REALTYPE* scaleFactors,
                                                                    REALTYPE* cumulativeScaleFactors,
@@ -8935,8 +8956,11 @@ bool BeagleCPUImpl<BEAGLE_CPU_GENERIC>::badOperations(const int* operations, int
         if (!(matrix1Optional && matrix1 < 0) && badMatrix(matrix1))
             return true;
 
+        if (preOrder && (top || spectral) && (kFlags & BEAGLE_FLAG_PREORDER_SCALE_READ) && readScale >= 0 &&
+            badScale(readScale))
+            return true;
         if (preOrder && (top || spectral))
-            continue; // these pre-order paths read no scale buffer
+            continue; // these pre-order paths read no other scale buffer
         if (!preOrder && cumulative != BEAGLE_OP_NONE && badScale(cumulative))
             return true;
         if (kFlags & (BEAGLE_FLAG_SCALING_AUTO | BEAGLE_FLAG_SCALING_ALWAYS)) {
