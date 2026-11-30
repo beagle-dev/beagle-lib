@@ -87,6 +87,12 @@ run_stage n3 test_n3.log "$TG_TESTS/test_n3.sh" &
 run_stage s1 test_s1.log "$TG_TESTS/test_s1.sh" &
 FUSED=0; grep -q '^BUILD_FUSED:BOOL=ON$' "$BEAGLE_BUILD/CMakeCache.txt" 2>/dev/null && FUSED=1
 [ $FUSED = 1 ] && run_stage f1 test_f1.log "$TG_TESTS/test_f1.sh" &
+AMDFUSED=0; [ $FUSED = 1 ] && grep -q '"FUSED_' "$GPU_DIR/kernels/TinyGPUAMDHsaco.h" 2>/dev/null && AMDFUSED=1
+for chip in gfx1100 gfx1201; do
+    c=${chip#gfx}; c=${c%0?}
+    [ $AMDFUSED = 1 ] && run_stage f2-$c test_f2_$chip.log env FAKE_AMD_CHIP=$chip "$TG_TESTS/test_f2.sh" &
+    [ $AMDFUSED = 1 ] && slot_stage f3-$c amd_fused_emu_$chip.log "$BEAGLE_PYTHON" "$TG_TESTS/amd_fused_emu.py" --arch $chip
+done
 for chip in gfx1100 gfx1201; do
     c=${chip#gfx}; c=${c%0?}
     run_stage s2-$c test_s2_$chip.log env FAKE_AMD_CHIP=$chip "$TG_TESTS/test_s2.sh" &
@@ -133,6 +139,13 @@ for chip in gfx1100 gfx1201; do
 done
 if [ $FUSED = 1 ]; then result f1 "fused routing on NV (F1)" test_f1.log
 else results+=("fused routing on NV (F1): skipped (BUILD_FUSED is off)"); fi
+if [ $AMDFUSED = 1 ]; then
+    for chip in gfx1100 gfx1201; do
+        c=${chip#gfx}; c=${c%0?}
+        result f2-$c "fused routing on the AMD card (F2) on $chip" test_f2_$chip.log
+        result f3-$c "fused kernels against the standard ones in the RDNA emulator on $chip" amd_fused_emu_$chip.log
+    done
+fi
 
 # every stage checked its own processes; across the suite, nothing it started is left (a process that ran before it is not
 # counted)

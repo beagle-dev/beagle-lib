@@ -38,12 +38,9 @@ BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::BeagleGPUSpectralImpl()
     : dSpectralDistancesOrigin(0), kSpectralDistancePoolCapacity(0), dSpectralDistances(NULL),
       hEigenIndexForMatrix(NULL), hSpectralDistances(NULL), hSpectralDistancesDirty(false),
       dEvecTOrigin(0), dEvecT(NULL), dIevcTOrigin(0), dIevcT(NULL),
-      dGradientOrigin(0), dGradient(NULL), hEigenDecompIsAllReal(NULL), dAdjointSiteLogLk(0),
-      kAdjointSiteLogLkRows(0), kAdjointSiteLogLkStride(0),
-      dAdjointQueue(0), hAdjointQueue(NULL), kAdjointQueueCapacity(0),
-      dAdjointLowRankScratch(0), kAdjointLowRankScratchReals(0),
+      dGradientOrigin(0), dGradient(NULL), hEigenDecompIsAllReal(NULL),
       kSpectralEigenDecompCount(0),
-      dLevelQueue(0), hLevelQueue(NULL), kLevelQueueCapacity(0) {
+      dLevelQueue(0), hLevelQueue(NULL), kLevelQueueCapacity(0), fProductLevels(NULL), fBottomLevels(NULL) {
 }
 
 BEAGLE_GPU_TEMPLATE
@@ -55,10 +52,6 @@ BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::~BeagleGPUSpectralImpl() {
         if (dEvecTOrigin)             this->freeWithSubPointers(dEvecTOrigin);
         if (dIevcTOrigin)             this->freeWithSubPointers(dIevcTOrigin);
         if (dGradientOrigin)          this->freeWithSubPointers(dGradientOrigin);
-        if (dAdjointSiteLogLk)        gpuIf->FreeMemory(dAdjointSiteLogLk);
-        if (dAdjointQueue)            gpuIf->FreeMemory(dAdjointQueue);
-        if (hAdjointQueue)            gpuIf->FreeHostMemory(hAdjointQueue);
-        if (dAdjointLowRankScratch)   gpuIf->FreeMemory(dAdjointLowRankScratch);
         if (dLevelQueue)              gpuIf->FreeMemory(dLevelQueue);
         if (hLevelQueue)              gpuIf->FreeHostMemory(hLevelQueue);
         if (hSpectralDistances)       gpuIf->FreeHostMemory(hSpectralDistances);
@@ -135,10 +128,18 @@ int BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::createInstance(
 
     hEigenDecompIsAllReal = (bool*) calloc(eigenDecompositionCount, sizeof(bool));
 
-    kAdjointSiteLogLkStride = (unsigned int)(gpuIf->AlignMemOffset(
-        (this->kPaddedPatternCount + this->kResultPaddedPatterns) * sizeof(Real)) / sizeof(Real));
-    kAdjointSiteLogLkRows = 1;
-    dAdjointSiteLogLk = gpuIf->AllocateMemory(kAdjointSiteLogLkStride * sizeof(Real));
+#ifdef BEAGLE_SPECTRAL_FUSED
+    const char* fused = getenv("BEAGLE_FUSED_LEVELS");
+    bool gpuDevice = true;
+#ifdef FW_OPENCL
+    gpuDevice = (this->kFlags & BEAGLE_FLAG_PROCESSOR_GPU) != 0;
+#endif
+    if (((preferenceFlags | requirementFlags) & BEAGLE_FLAG_PARALLELOPS_FUSED) && this->kPaddedStateCount != 4 &&
+        gpuDevice && (fused == NULL || atoi(fused) != 0)) {
+        fProductLevels = gpuIf->GetFunction("kernelSpectralProductLevels");
+        fBottomLevels  = gpuIf->GetFunction("kernelSpectralBottomLevels");
+    }
+#endif
 
     gpuIf->ReportMemory("create spectral"); // BEAGLE_DEBUG_MEMORY only
 
@@ -523,6 +524,85 @@ void BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::fillLevelBranch(unsigned int* fi
 }
 
 BEAGLE_GPU_TEMPLATE
+bool BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::launchFusedLevels(FusedKind kind, const int* operations, int count,
+                                                                  int levelCount) {
+    const int FIELDS = 8;   // SPECTRAL_FUSED_WORDS
+    // With few patterns there are few groups, and the level launches spread a level over the whole card: on the RTX 4060 one
+    // pattern in double precision is 2-4.5 times slower fused. (On the M1 a launch costs more than that.)
+    const char* mode = getenv("BEAGLE_FUSED_LEVELS");
+    bool enoughPatterns = true;
+#ifndef FW_OPENCL
+    enoughPatterns = this->kPaddedPatternCount >= 24;
+#endif
+    if (!fProductLevels || (!enoughPatterns && !(mode != NULL && atoi(mode) == 1)))
+        return false;
+    const bool manual = (this->kFlags & BEAGLE_FLAG_SCALING_MANUAL) != 0;
+    const bool scaleRead = (this->kFlags & BEAGLE_FLAG_PREORDER_SCALE_READ) != 0;
+    int eigen = -1;
+    for (int op = 0; op < count; op++) {
+        const int* o = operations + op * BEAGLE_OP_COUNT;
+        if (o[5] == BEAGLE_OP_NONE || (o[4] < 0 && kind != FUSED_TOP))
+            return false;
+        for (const int matrix : {o[4], o[6]}) {
+            if (matrix < 0)   // TOP at the root
+                continue;
+            if (eigen < 0)
+                eigen = hEigenIndexForMatrix[matrix];
+            if (hEigenIndexForMatrix[matrix] != eigen)
+                return false;
+        }
+    }
+
+    const int headRecords = (levelCount + 1 + FIELDS - 1) / FIELDS;
+    ensureLevelQueue((headRecords + count) * FIELDS / SPECTRAL_LEVEL_QUEUE_STRIDE + 1);
+    for (int w = 0; w < headRecords * FIELDS; w++)
+        hLevelQueue[w] = w <= levelCount ? (unsigned int) hLevelStart[w] : 0u;
+    const unsigned int scaleSize = this->getScaleBufferSizeElements();
+    for (int i = 0; i < count; i++) {
+        const int* o = operations + hLevelOrder[i] * BEAGLE_OP_COUNT;
+        unsigned int* r = hLevelQueue + (size_t) (headRecords + i) * FIELDS;
+        const bool root    = (o[4] < 0);
+        const bool states1 = (kind == FUSED_POST && this->dStates[o[3]] != 0);
+        const bool states2 = (this->dStates[o[5]] != 0);
+        const bool fixed   = (kind == FUSED_POST ? manual : scaleRead) && o[2] >= 0;
+        r[0] = states1 ? this->getStatesOffsetElements(o[3]) : this->getPartialsOffsetElements(o[3]);
+        r[1] = states2 ? this->getStatesOffsetElements(o[5]) : this->getPartialsOffsetElements(o[5]);
+        r[2] = this->getPartialsOffsetElements(o[0]);
+        r[3] = (unsigned int) (root ? o[6] : o[4]) * kSpectralDistanceStrideElements;   // not used at the root
+        r[4] = (unsigned int) o[6] * kSpectralDistanceStrideElements;
+        r[5] = (states1 ? SPECTRAL_LEVEL_CHILD1_STATES : 0u) | (states2 ? SPECTRAL_LEVEL_CHILD2_STATES : 0u) |
+               (fixed ? SPECTRAL_LEVEL_FIXED_SCALE : 0u) | (root ? SPECTRAL_FUSED_ROOT : 0u) |
+               (kind == FUSED_TOP ? SPECTRAL_FUSED_BACKWARD : 0u);
+        r[6] = fixed ? (unsigned int) o[2] * scaleSize : 0u;
+        r[7] = 0u;
+    }
+
+    flushSpectralDistances();
+    GPUInterface* gpuIf = this->gpu;
+    gpuIf->MemcpyHostToDevice(dLevelQueue, hLevelQueue, sizeof(unsigned int) * (size_t) (headRecords + count) * FIELDS);
+    const int patternBlockSize = gpuIf->kernelResource->patternBlockSize;
+    const int perGroup = std::max(1, std::min(8, this->kPaddedPatternCount / 24));   // as BeagleGPUFusedImpl, above 4 states
+    const Dim3Int block(this->kPaddedStateCount, patternBlockSize);
+    const Dim3Int grid((this->kPaddedPatternCount + perGroup - 1) / perGroup);
+    GPUPtr partialsOrigin = this->getPartialsOrigin();
+    GPUPtr statesOrigin   = this->getStatesOrigin() ? this->getStatesOrigin() : partialsOrigin;
+    GPUPtr scaleOrigin    = this->getScalingFactorsOriginRaw() ? this->getScalingFactorsOriginRaw() : partialsOrigin;
+    if (kind == FUSED_BOTTOM)
+        gpuIf->LaunchKernel(fBottomLevels, block, grid, 10, 15,
+                            partialsOrigin, statesOrigin, dEvecT[eigen], dIevcT[eigen], this->dIevc[eigen], this->dEvec[eigen],
+                            this->dEigenValues[eigen], dSpectralDistancesOrigin, scaleOrigin, dLevelQueue,
+                            headRecords, levelCount, this->kPaddedPatternCount, this->kCategoryCount, perGroup);
+    else
+        gpuIf->LaunchKernel(fProductLevels, block, grid, 10, 15,
+                            partialsOrigin, statesOrigin,
+                            kind == FUSED_TOP ? dEvecT[eigen] : this->dIevc[eigen], kind == FUSED_TOP ? dIevcT[eigen] : this->dEvec[eigen],
+                            this->dIevc[eigen], this->dEvec[eigen],
+                            this->dEigenValues[eigen], dSpectralDistancesOrigin, scaleOrigin, dLevelQueue,
+                            headRecords, levelCount, this->kPaddedPatternCount, this->kCategoryCount, perGroup);
+    return true;
+}
+
+BEAGLE_GPU_TEMPLATE
 int BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::updatePrePartials(
         const int* operations, int operationCount,
         int cumulativeScaleIndex, BeaglePartialsType partialsType) {
@@ -540,6 +620,8 @@ int BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::updatePrePartials(
     if (rc != BEAGLE_SUCCESS)
         return rc;
     const int levelCount = scheduleLevels(operationCount);
+    if (launchFusedLevels(isTop ? FUSED_TOP : FUSED_BOTTOM, operations, operationCount, levelCount))
+        return BEAGLE_SUCCESS;
     ensureLevelQueue(operationCount);
     const bool scaleRead = (this->kFlags & BEAGLE_FLAG_PREORDER_SCALE_READ) != 0;
     const unsigned int scaleSize = this->getScaleBufferSizeElements();
@@ -619,6 +701,8 @@ int BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::updatePartials(
     if (rc != BEAGLE_SUCCESS)
         return rc;
     const int levelCount = scheduleLevels(operationCount);
+    if (launchFusedLevels(FUSED_POST, operations, operationCount, levelCount))
+        return BEAGLE_SUCCESS;
     ensureLevelQueue(operationCount);
 
     // each level's records; a degree-2 operation has its own launch, in its level. segment[2 * level] = { first
@@ -872,6 +956,9 @@ const long long BeagleGPUSpectralImplFactory<BEAGLE_GPU_GENERIC>::getFlags() {
                  BEAGLE_FLAG_PREORDER_TRANSPOSE_MANUAL | BEAGLE_FLAG_PREORDER_TRANSPOSE_AUTO |
                  BEAGLE_FLAG_PARALLELOPS_GRID | BEAGLE_FLAG_PARALLELOPS_STREAMS |
                  BEAGLE_FLAG_SPECTRAL_REPRESENTATION;
+#ifdef BEAGLE_SPECTRAL_FUSED
+    flags |= BEAGLE_FLAG_PARALLELOPS_FUSED;
+#endif
 
 #ifdef CUDA
     flags |= BEAGLE_FLAG_FRAMEWORK_CUDA |
@@ -926,242 +1013,26 @@ int BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::getInstanceDetails(BeagleInstance
     int rc = BeagleGPUImpl<Real>::getInstanceDetails(returnInfo);
     if (rc == BEAGLE_SUCCESS && returnInfo != NULL) {
         returnInfo->flags |= BEAGLE_FLAG_SPECTRAL_REPRESENTATION;
+        if (fProductLevels)
+            returnInfo->flags |= BEAGLE_FLAG_PARALLELOPS_FUSED;
         returnInfo->implName = getInstanceName();
     }
     return rc;
 }
 
 BEAGLE_GPU_TEMPLATE
-int BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::calculateAdjointCrossProducts(
-        const int* postBufferIndices,
-        const int* preBufferIndices,
-        const int* eigenIndices,
-        const int* categoryRatesIndices,
-        const int* categoryWeightsIndices,
-        const int  rootPostOrderIndex,
-        const int  stateFrequenciesIndex,
-        int        count,
-        double*    outSumDerivatives,
-        double*    outSumSquaredDerivatives,
-        const int* postScaleIndices,
-        const int* preScaleIndices,
-        const int  cumulativeScaleIndex) {
-
-    /* Rescaled partials (beagle.h): as BeagleCPUImpl::adjointNodeLikelihoods, a branch with a post- or pre-order
-     * scale index divides by its own site likelihoods, the root's times exp(-(post + pre - root)) from those
-     * cumulative (log) buffers; a branch with neither uses the root's, whatever cumulativeScaleIndex is. */
-    int scaledCount = 0;
-    for (int i = 0; i < count; i++) {
-        const int post = postScaleIndices ? postScaleIndices[i] : BEAGLE_OP_NONE;
-        const int pre  = preScaleIndices  ? preScaleIndices[i]  : BEAGLE_OP_NONE;
-        if (post == BEAGLE_OP_NONE && pre == BEAGLE_OP_NONE)
-            continue;
-        if (this->kFlags & BEAGLE_FLAG_SCALING_AUTO) // its scale buffers hold char exponents, not log factors
-            return BEAGLE_ERROR_NO_IMPLEMENTATION;
-        for (const int s : {post, pre, cumulativeScaleIndex})
-            if (s != BEAGLE_OP_NONE && (s < 0 || s >= this->getScaleBufferCount()))
-                return BEAGLE_ERROR_OUT_OF_RANGE;
-        scaledCount++;
-    }
-
-    GPUInterface* gpuIf = this->gpu;
-    const int S  = this->kPaddedStateCount;
-    const int SS = S * S;
-    const int cwIdx = categoryWeightsIndices[0];
-
-    if (1 + scaledCount > kAdjointSiteLogLkRows) { // row 0 is written below, so nothing is copied over
-        gpuIf->FreeMemory(dAdjointSiteLogLk);
-        kAdjointSiteLogLkRows = 1 + scaledCount;
-        dAdjointSiteLogLk = gpuIf->AllocateMemory((size_t)kAdjointSiteLogLkRows * kAdjointSiteLogLkStride * sizeof(Real));
-    }
-
+int BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::adjointBuffers(typename BeagleGPUImpl<Real>::AdjointBuffers& buffers) {
     flushSpectralDistances();
-
-    /* Compute per-site marginal likelihoods into dAdjointSiteLogLk (not
-     * dIntegrationTmp, which holds what getSiteLogLikelihoods returns). */
-    this->kernels->IntegrateLikelihoods(
-        dAdjointSiteLogLk,
-        this->dPartials[rootPostOrderIndex],
-        this->dWeights[cwIdx],
-        this->dFrequencies[stateFrequenciesIndex],
-        this->kPaddedPatternCount,
-        this->kCategoryCount);
-
-    /* Zero the gradient accumulator on-device, in one fill over the whole
-     * pooled origin buffer (covers every eigen decomposition, not just
-     * those used this call). Previously this looped per-branch, zeroing
-     * the same distinct eigen index's buffer redundantly whenever several
-     * branches shared it (the common case) — replaced by a single call.
-     * Deliberately fills through `dGradientOrigin`, the same buffer object
-     * the merged kernel addresses via `gradientOrigin + offset`, rather
-     * than the per-`ei` sub-pointer `dGradient[ei]`: filling via the
-     * sub-buffer view was observed to race against the kernel's access
-     * through the parent view (intermittent large garbage gradients,
-     * OpenCL, Apple M1 Max) even on the in-order command queue — filling
-     * through the same view the kernel uses avoids that hazard. */
-    const unsigned int matStrideElements = this->getEvecStrideElements(); // AlignMemOffset(S * S * sizeof(Real)) in Reals
-    gpuIf->MemsetZero(dGradientOrigin, (size_t)kSpectralEigenDecompCount * matStrideElements * sizeof(Real));
-
-    GPUPtr catW = this->dWeights[cwIdx];
-
-    if (count > 0) {
-        /* Merged single-launch path (both S=4 and generic-N): build one
-         * offset-queue record per branch (single buffer, integer offsets
-         * into pooled origins — never per-branch device pointers), then one
-         * launch covers every branch at once; isStates/isAllReal are read
-         * per-block from the queue at runtime, so branch order doesn't
-         * matter here. This design won an A/B benchmark (generic-N) against
-         * a bucketed (up to 4 launches, grouped by isStates/isAllReal)
-         * alternative — see STATUS.md for the numbers; the S=4 path reuses
-         * the same queue format and dispatch style without repeating that
-         * A/B (same shape of result expected). */
-        if (count > kAdjointQueueCapacity) {
-            if (dAdjointQueue) gpuIf->FreeMemory(dAdjointQueue);
-            if (hAdjointQueue) gpuIf->FreeHostMemory(hAdjointQueue);
-            kAdjointQueueCapacity = count;
-            dAdjointQueue = gpuIf->AllocateMemory(
-                sizeof(unsigned int) * kAdjointQueueCapacity * kAdjointQueueFieldsPerBranch);
-            hAdjointQueue = (unsigned int*) gpuIf->CallocHost(
-                sizeof(unsigned int), kAdjointQueueCapacity * kAdjointQueueFieldsPerBranch);
-        }
-
-        // a rescaled branch's scale buffer that is NONE reads the pool's buffer of zeros (index getScaleBufferCount())
-        const unsigned int scaleStride = this->getScaleBufferSizeElements();
-        auto scaleOffset = [&](int s) {
-            return (unsigned int)(s == BEAGLE_OP_NONE ? this->getScaleBufferCount() : s) * scaleStride;
-        };
-        int scaledRow = 0;
-
-        // The low-rank adjoint (more than 4 states, few patterns) takes each eigen decomposition's branches as one run
-        // of records: a stable sort by eigen decomposition, its runs from eiStart[ei]
-        const bool lowRank = (S != 4 && this->getPatternCount() <= ADJOINT_LOWRANK_MAX_PATTERNS);
-        std::vector<int> eiStart;
-        if (lowRank) {
-            eiStart.assign(kSpectralEigenDecompCount + 1, 0);
-            for (int i = 0; i < count; i++) eiStart[hEigenIndexForMatrix[eigenIndices[i]] + 1]++;
-            for (int e = 0; e < kSpectralEigenDecompCount; e++) eiStart[e + 1] += eiStart[e];
-            std::vector<int> next(eiStart.begin(), eiStart.end() - 1);
-            hAdjointQueuePos.resize(count);
-            for (int i = 0; i < count; i++) hAdjointQueuePos[i] = next[hEigenIndexForMatrix[eigenIndices[i]]]++;
-        }
-
-        for (int i = 0; i < count; i++) {
-            const int postIdx = postBufferIndices[i];
-            const int preIdx  = preBufferIndices[i];
-            const int matIdx  = eigenIndices[i];
-            const int ei      = hEigenIndexForMatrix[matIdx];
-            const bool isStates  = (this->dStates[postIdx] != 0);
-            const bool isAllReal = hEigenDecompIsAllReal[ei];
-            unsigned int* rec = hAdjointQueue + (size_t)(lowRank ? hAdjointQueuePos[i] : i) * kAdjointQueueFieldsPerBranch;
-
-            rec[0] = this->getPartialsOffsetElements(preIdx);
-            rec[1] = isStates ? this->getStatesOffsetElements(postIdx)
-                               : this->getPartialsOffsetElements(postIdx);
-            rec[2] = isStates ? 1u : 0u;
-            rec[3] = (unsigned int)ei * matStrideElements;
-            rec[4] = (unsigned int)ei * this->getEvecStrideElements();
-            rec[5] = (unsigned int)ei * this->getEvalStrideElements();
-            rec[6] = (unsigned int)matIdx * kSpectralDistanceStrideElements;
-            rec[7] = (unsigned int)ei * matStrideElements;
-            rec[8] = isAllReal ? 1u : 0u;
-
-            const int postScale = postScaleIndices ? postScaleIndices[i] : BEAGLE_OP_NONE;
-            const int preScale  = preScaleIndices  ? preScaleIndices[i]  : BEAGLE_OP_NONE;
-            if (postScale == BEAGLE_OP_NONE && preScale == BEAGLE_OP_NONE) {
-                rec[9] = rec[10] = rec[11] = rec[12] = 0u;   // row 0, the root's
-            } else {
-                rec[9]  = (unsigned int)(++scaledRow) * kAdjointSiteLogLkStride;
-                rec[10] = scaleOffset(postScale);
-                rec[11] = scaleOffset(preScale);
-                rec[12] = scaleOffset(cumulativeScaleIndex);
-            }
-        }
-
-        gpuIf->MemcpyHostToDevice(dAdjointQueue, hAdjointQueue,
-            sizeof(unsigned int) * count * kAdjointQueueFieldsPerBranch);
-
-        if (scaledCount > 0)
-            this->kernels->AdjointScaledSiteLogLkSpectral(dAdjointSiteLogLk, this->getScalingFactorsOriginRaw(),
-                                                          dAdjointQueue, count);
-
-        if (S == 4) {
-            this->kernels->AdjointCrossProductMergedSpectral4(
-                this->getPartialsOrigin(), this->getStatesOrigin(), dEvecTOrigin,
-                this->dIevcOrigin, this->dEigenValuesOrigin,
-                dSpectralDistancesOrigin, this->dPatternWeights, catW,
-                dAdjointSiteLogLk, dGradientOrigin, dAdjointQueue,
-                this->kPaddedPatternCount, this->kCategoryCount, count);
-        } else if (lowRank) {
-            /* Per eigen decomposition, its (branch, category) slots, branch-major, in chunks whose scratch (the unit
-             * lists, a record per slot, a plane per slab of slabSlots slots) fits the budget. Fixed sizes, so the
-             * order of summation, and the gradient's bits, depend on the call only. */
-            static const int slabSlots = getenv("BEAGLE_GPU_ADJOINT_LOWRANK_SLAB")   // test only, as the budget
-                ? std::max(1, atoi(getenv("BEAGLE_GPU_ADJOINT_LOWRANK_SLAB"))) : ADJOINT_LOWRANK_SLAB_SLOTS;
-            static const size_t budget = getenv("BEAGLE_GPU_ADJOINT_LOWRANK_BUDGET")
-                ? std::min((size_t)1 << 30, (size_t)std::max(1LL, atoll(getenv("BEAGLE_GPU_ADJOINT_LOWRANK_BUDGET"))))
-                : (size_t)ADJOINT_LOWRANK_BUDGET_BYTES;
-            const int C = this->kCategoryCount;
-            const size_t RS = ADJOINT_LOWRANK_RECORD_REALS(this->getPatternCount(), S);
-            const size_t chunkSlots = slabSlots * std::max((size_t)1, std::min((size_t)65535,
-                budget / ((slabSlots * RS + (size_t)SS) * sizeof(Real))));
-            size_t maxSlots = 0;
-            for (int e = 0; e < kSpectralEigenDecompCount; e++)
-                maxSlots = std::max(maxSlots, std::min(chunkSlots, (size_t)(eiStart[e + 1] - eiStart[e]) * C));
-            const size_t planeOffset = ADJOINT_LOWRANK_UNITS_REALS(S) + maxSlots * RS;
-            const size_t need = planeOffset + (maxSlots + slabSlots - 1) / slabSlots * SS;
-            if (need > kAdjointLowRankScratchReals) {
-                if (dAdjointLowRankScratch) gpuIf->FreeMemory(dAdjointLowRankScratch);
-                kAdjointLowRankScratchReals = need;
-                dAdjointLowRankScratch = gpuIf->AllocateMemory(need * sizeof(Real));
-            }
-            for (int e = 0; e < kSpectralEigenDecompCount; e++) {
-                const size_t slots = (size_t)(eiStart[e + 1] - eiStart[e]) * C;
-                for (size_t first = 0; first < slots; first += chunkSlots)
-                    this->kernels->AdjointCrossProductLowRankSpectralN(
-                        this->getPartialsOrigin(), this->getStatesOrigin(), dEvecTOrigin,
-                        this->dIevcOrigin, this->dEigenValuesOrigin,
-                        dSpectralDistancesOrigin, this->dPatternWeights, catW,
-                        dAdjointSiteLogLk, dGradientOrigin, dAdjointQueue, dAdjointLowRankScratch,
-                        this->kPaddedPatternCount, C,
-                        (int)((size_t)eiStart[e] * C + first), (int)std::min(chunkSlots, slots - first), slabSlots,
-                        (unsigned int)e * this->getEvalStrideElements(), (unsigned int)e * matStrideElements,
-                        (unsigned int)planeOffset, this->kStateCount);
-            }
-        } else {
-            this->kernels->AdjointCrossProductMergedSpectralN(
-                this->getPartialsOrigin(), this->getStatesOrigin(), dEvecTOrigin,
-                this->dIevcOrigin, this->dEigenValuesOrigin,
-                dSpectralDistancesOrigin, this->dPatternWeights, catW,
-                dAdjointSiteLogLk, dGradientOrigin, dAdjointQueue,
-                this->kPaddedPatternCount, this->kCategoryCount, count);
-        }
-    }
-
-    /* Download gradient to host.  The first eigen decomp's gradient is the
-     * primary output.  Convert Real→double.
-     *
-     * The device buffer is laid out S×S with S=kPaddedStateCount (padding
-     * rows/cols beyond kStateCount hold unused/garbage values from the
-     * padding eigenstates), but callers (matching BeagleCPUImpl's
-     * convention) allocate outSumDerivatives sized kStateCount*kStateCount.
-     * Copying the full padded SS run would overflow that buffer whenever
-     * kPaddedStateCount > kStateCount — only copy the top-left
-     * kStateCount×kStateCount submatrix, row by row with the correct
-     * strides on each side. */
-    if (count > 0 && outSumDerivatives != NULL) {
-        const int ei0 = hEigenIndexForMatrix[eigenIndices[0]];
-        const int SC = this->kStateCount;
-        // read through dGradientOrigin, the view the kernel wrote (see the MemsetZero comment above)
-        const size_t gradOffset = (size_t)ei0 * matStrideElements;
-        Real* hGrad = (Real*) gpuIf->CallocHost(sizeof(Real), gradOffset + SS);
-        gpuIf->MemcpyDeviceToHost(hGrad, dGradientOrigin, (gradOffset + SS) * sizeof(Real));
-        for (int i = 0; i < SC; i++)
-            for (int j = 0; j < SC; j++)
-                outSumDerivatives[i * SC + j] = (double)hGrad[gradOffset + i * S + j];
-        gpuIf->FreeHostMemory(hGrad);
-    }
-
-    BEAGLE_GPU_RETURN_IF_LOST();   // TinyGPU: the gradient read back is not the GPU's
+    buffers.evecT = dEvecTOrigin;
+    buffers.ievc = this->dIevcOrigin;
+    buffers.eval = this->dEigenValuesOrigin;
+    buffers.distances = dSpectralDistancesOrigin;
+    buffers.gradient = dGradientOrigin;
+    buffers.eigenIndexForMatrix = hEigenIndexForMatrix;
+    buffers.allReal = hEigenDecompIsAllReal;
+    buffers.evalStride = this->getEvalStrideElements();
+    buffers.distanceStride = kSpectralDistanceStrideElements;
+    buffers.eigenCount = kSpectralEigenDecompCount;
     return BEAGLE_SUCCESS;
 }
 
