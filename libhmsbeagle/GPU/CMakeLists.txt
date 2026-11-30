@@ -58,9 +58,10 @@ if(BUILD_SPECTRAL AND (BUILD_OPENCL OR BUILD_TINYGPU))
 	add_custom_target(_BeagleOpenCLSpectralKernelsFile DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/BeagleOpenCLSpectral_kernels.h")
 endif()
 
-if(BUILD_FUSED AND BUILD_OPENCL AND NOT WIN32)
+if(BUILD_FUSED AND (BUILD_OPENCL OR BUILD_TINYGPU) AND NOT WIN32)
 	# BeagleOpenCLFused_kernels.h (TEST: the fused upPartials plugin, hmsbeagle-opencl-fused): the standard text with
-	# kernelsFused.cu appended to every string; wrapped in a same-directory target for the reason given above
+	# kernelsFused.cu appended to every string, which TinyGPU's AMD fused variants compile as HIP
+	# (tinygpu_amd_compile_fused); wrapped in a same-directory target for the reason given above
 	add_custom_command(
 			OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/kernels/BeagleOpenCLFused_kernels.h"
 			COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/kernels/make_opencl_fused_kernels.sh"
@@ -232,12 +233,22 @@ if(BUILD_TINYGPU)
 			target_include_directories(tinygpu_amd_compile_spectral PRIVATE "${CMAKE_SOURCE_DIR}")
 			target_compile_definitions(tinygpu_amd_compile_spectral PRIVATE TINYGPU_AMD_SPECTRAL)
 			add_dependencies(tinygpu_amd_compile_spectral _BeagleOpenCLSpectralKernelsFile)
-			# make_tinygpu_hsaco.sh's third argument and its DEPENDS (TODO.md plan step S8.1); unquoted, so empty drops out
+			# make_tinygpu_hsaco.sh's further argument and its DEPENDS (TODO.md plan step S8.1); unquoted, so empty drops out
 			set(TINYGPU_AMD_SPECTRAL_COMPILER "$<TARGET_FILE:tinygpu_amd_compile_spectral>")
 			set(TINYGPU_AMD_SPECTRAL_DEPENDS tinygpu_amd_compile_spectral "${CMAKE_CURRENT_SOURCE_DIR}/kernels/BeagleOpenCLSpectral_kernels.h")
 		endif()
+		set(TINYGPU_HSACO_PREFIXES ${TINYGPU_PREFIXES})
+		if(BUILD_FUSED)   # the fused variants' compiler, with the same gate
+			add_executable(tinygpu_amd_compile_fused tinygpu_amd_compile.cpp)
+			target_include_directories(tinygpu_amd_compile_fused PRIVATE "${CMAKE_SOURCE_DIR}")
+			target_compile_definitions(tinygpu_amd_compile_fused PRIVATE TINYGPU_AMD_FUSED)
+			add_dependencies(tinygpu_amd_compile_fused _BeagleOpenCLFusedKernelsFile)
+			set(TINYGPU_AMD_FUSED_COMPILER "$<TARGET_FILE:tinygpu_amd_compile_fused>")
+			set(TINYGPU_AMD_FUSED_DEPENDS tinygpu_amd_compile_fused "${CMAKE_CURRENT_SOURCE_DIR}/kernels/BeagleOpenCLFused_kernels.h")
+			list(APPEND TINYGPU_HSACO_PREFIXES FUSED_SP FUSED_DP)
+		endif()
 		foreach(a gfx1100 gfx1201)
-			foreach(p ${TINYGPU_PREFIXES})
+			foreach(p ${TINYGPU_HSACO_PREFIXES})
 				foreach(s ${TINYGPU_SP_STATES})
 					list(APPEND TINYGPU_HSACOS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/tinygpu_hsaco/${p}_${s}_${a}.hsaco")
 				endforeach()
@@ -245,9 +256,9 @@ if(BUILD_TINYGPU)
 		endforeach()
 		add_custom_command(
 				OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/kernels/BeagleTinyGPU_hsaco.S" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/TinyGPUAMDHsaco.h" ${TINYGPU_HSACOS}
-				COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/kernels/make_tinygpu_hsaco.sh" "$<TARGET_FILE:tinygpu_amd_compile>" "${TINYGPU_COMGR}" ${TINYGPU_AMD_SPECTRAL_COMPILER}
+				COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/kernels/make_tinygpu_hsaco.sh" "$<TARGET_FILE:tinygpu_amd_compile>" "${TINYGPU_COMGR}" ${TINYGPU_AMD_SPECTRAL_COMPILER} ${TINYGPU_AMD_FUSED_COMPILER}
 				WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/kernels"
-				DEPENDS tinygpu_amd_compile "${CMAKE_CURRENT_SOURCE_DIR}/kernels/BeagleOpenCL_kernels.h" "kernels/make_tinygpu_hsaco.sh" ${TINYGPU_AMD_SPECTRAL_DEPENDS}
+				DEPENDS tinygpu_amd_compile "${CMAKE_CURRENT_SOURCE_DIR}/kernels/BeagleOpenCL_kernels.h" "kernels/make_tinygpu_hsaco.sh" ${TINYGPU_AMD_SPECTRAL_DEPENDS} ${TINYGPU_AMD_FUSED_DEPENDS}
 				COMMENT "Building TinyGPU ahead-of-time AMD HSACOs (comgr: SP and DP x gfx1100, gfx1201)"
 				VERBATIM)
 		add_custom_target(TinyGPUHsaco DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/BeagleTinyGPU_hsaco.S" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/TinyGPUAMDHsaco.h")
