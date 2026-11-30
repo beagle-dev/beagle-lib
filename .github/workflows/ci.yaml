@@ -9,9 +9,15 @@ on:
     - "*"
 
 jobs:
+  # The CPU plugins' matrix products with OpenBLAS (required: BEAGLE_CPU_BLAS=OPENBLAS fails if it is not found) and
+  # with the plain loops (NONE, with OpenBLAS installed but not used); the Windows job also uses the plain loops
   build:
-    name: Build on Linux x86_64
+    name: Build on Linux x86_64 (BLAS ${{ matrix.blas }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        blas: [OPENBLAS, NONE]
 
     steps:
     - name: Checkout
@@ -20,37 +26,49 @@ jobs:
     - name: Install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y cmake file
+        sudo apt-get install -y cmake file libopenblas-dev
 
     - name: Build
       run: |
         mkdir build
         cd build
-        cmake .. -DBEAGLE_INDEX_CHECKS=ON -DBEAGLE_OPTIMIZE_FOR_NATIVE_ARCH=OFF
+        cmake .. -DBEAGLE_INDEX_CHECKS=ON -DBEAGLE_OPTIMIZE_FOR_NATIVE_ARCH=OFF -DBEAGLE_CPU_BLAS=${{ matrix.blas }}
         make -j
         file libhmsbeagle/libhmsbeagle.so.* | grep x86-64
+        # the CPU plugin links OpenBLAS exactly when it was asked for
+        linked=$(ldd libhmsbeagle/CPU/libhmsbeagle-cpu.so | grep -c openblas || true)
+        if [ "${{ matrix.blas }}" = OPENBLAS ] && [ "$linked" = 0 ]; then echo "CPU plugin: no OpenBLAS"; exit 1; fi
+        if [ "${{ matrix.blas }}" = NONE ] && [ "$linked" != 0 ]; then echo "CPU plugin: OpenBLAS linked"; exit 1; fi
         # libhmsbeagle loads the CPU plugins by file name; with Ubuntu's --as-needed and RUNPATH defaults the examples'
         # links to them do not make the build-tree plugins findable
         LD_LIBRARY_PATH=$PWD/libhmsbeagle/CPU ctest --output-on-failure
 
   build-aarch64:
-    name: Build on Linux aarch64
+    name: Build on Linux aarch64 (BLAS ${{ matrix.blas }})
     runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        blas: [OPENBLAS, NONE]
     steps:
     - name: Checkout
       uses: actions/checkout@v4
     - name: Install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y cmake gcc g++ openjdk-11-jdk file
+        sudo apt-get install -y cmake gcc g++ openjdk-11-jdk file libopenblas-dev
     - name: Build
+      # as on x86_64
       run: |
         export JAVA_HOME=/usr/lib/jvm/java-11-openjdk-arm64
         mkdir build
         cd build
-        cmake .. -DBEAGLE_INDEX_CHECKS=ON -DBEAGLE_OPTIMIZE_FOR_NATIVE_ARCH=OFF
+        cmake .. -DBEAGLE_INDEX_CHECKS=ON -DBEAGLE_OPTIMIZE_FOR_NATIVE_ARCH=OFF -DBEAGLE_CPU_BLAS=${{ matrix.blas }}
         make -j
         file libhmsbeagle/libhmsbeagle.so.* | grep aarch64
+        linked=$(ldd libhmsbeagle/CPU/libhmsbeagle-cpu.so | grep -c openblas || true)
+        if [ "${{ matrix.blas }}" = OPENBLAS ] && [ "$linked" = 0 ]; then echo "CPU plugin: no OpenBLAS"; exit 1; fi
+        if [ "${{ matrix.blas }}" = NONE ] && [ "$linked" != 0 ]; then echo "CPU plugin: OpenBLAS linked"; exit 1; fi
         # libhmsbeagle loads the CPU plugins by file name; with Ubuntu's --as-needed and RUNPATH defaults the examples'
         # links to them do not make the build-tree plugins findable
         LD_LIBRARY_PATH=$PWD/libhmsbeagle/CPU ctest --output-on-failure
