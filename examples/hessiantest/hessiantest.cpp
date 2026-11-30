@@ -47,6 +47,7 @@ typedef std::vector<double> Vec;
 const double kPi = 3.14159265358979323846;
 bool gVerbose = false;
 bool gBig = false;     // -big: the large timed problems (bigTests)
+bool gBench = false;   // -bench: the timing table (benchTests)
 int gBeagleErrors = 0;
 
 int chk(int rc, const char* what) {
@@ -1280,6 +1281,67 @@ void contractTests(const std::vector<ImplSpec>& impls) {
     }
 }
 
+// -bench (not run by ctest; skips every other test): beagleCalculateEdgeHessian timed on random and ladder trees,
+// N = 100, 500, 2000 tips, S = 4, 20, 61, K = 4, under the default budgets. The pattern count C is chosen so each call
+// does about 4e10 flops. Flop counts per pattern and category: case 2, 2 S per (i, j) pair across a node's children;
+// lifts, 2 S^2 per subtree branch below every branch; case 1, 2 S per branch pair. The time includes the checks.
+// The last column is the speedup with 4 CPU threads (BEAGLE_FLAG_THREADING_CPP, auto-partitioned patterns).
+void benchTests(const std::vector<ImplSpec>& impls) {
+    printf("%-7s %5s %3s %5s %-22s %6s %8s %8s %8s %8s %9s %9s %7s\n", "tree", "N", "S", "C", "class", "sec",
+           "case2 GF", "lift GF", "case1 GF", "total GF", "GF/s", "us/pat", "4thr x");
+    for (int ladder = 0; ladder < 2; ++ladder) for (int N : {100, 500, 2000}) for (int S : {4, 20, 61}) {
+        ImplSpec is = impls[0];
+        const std::string want = (S == 4) ? "CPU-4State-SSE-Double" : "CPU-SSE-Double";
+        for (const ImplSpec& c : impls) if (want == c.name) { is = c; break; }
+        is.S = S;
+        const int K = 4;
+        // flops per pattern from the tree shape: n(c) = branches in the subtree of c, including c
+        ProblemSpec ps{S, N, 1, K, false, ladder == 1, false, 1.0, 8100u + N + S, 0, false};
+        const Tree shape = makeProblem(ps).tree;
+        std::vector<double> n(shape.M, 1.0);
+        double pairs = 0.0, lifted = 0.0, below = 0.0;
+        for (int k : shape.postInternal) {
+            const auto& ch = shape.children[k];
+            n[k] = 1.0;
+            for (int c : ch) { n[k] += n[c]; lifted += n[c]; }
+            if (ch.size() == 2) pairs += n[ch[0]] * n[ch[1]];
+            if (k != shape.root) below += n[k] - 1.0;
+        }
+        const double f2 = 2.0 * pairs * K * S, fl = 2.0 * lifted * K * S * S, f1 = 2.0 * below * K * S;
+        ps.C = (int) std::max(4.0, std::min(2000.0, std::floor(4e10 / (f2 + fl + f1))));
+        const Problem pr = makeProblem(ps);
+        // the best of two calls, single-threaded and with 4 CPU threads (auto-partitioned patterns)
+        auto timeCalls = [&](int threads, std::string& impl) -> double {
+            Run x; RunSpec rs; rs.mode = M_RAW; rs.preScale = true; rs.threads = threads;
+            impl = setup(x, pr, is, rs, ps.seed);
+            if (impl.empty()) { printf("bench: no instance\n"); ++gFailures; return NAN; }
+            fullEvaluate(x, pr.tree.length);
+            const int B = (int) x.branches.size(), w0 = 0;
+            std::vector<int> posts, pres, qs(B, x.kQ);
+            for (int b : x.branches) { posts.push_back(x.buf[b]); pres.push_back(x.preBuf[b]); }
+            Vec H((size_t) B * B), G(B);
+            double best = INFINITY;
+            for (int rep = 0; rep < 2; ++rep) {
+                const auto t0 = std::chrono::steady_clock::now();
+                const int rc = beagleCalculateEdgeHessian(x.inst, posts.data(), pres.data(), qs.data(), &w0, B,
+                                                          x.lastPre.data(), (int) x.lastPre.size(), G.data(), H.data());
+                const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                if (rc != BEAGLE_SUCCESS) { printf("bench: rc %d\n", rc); ++gFailures; best = NAN; break; }
+                best = std::min(best, sec);
+            }
+            beagleFinalizeInstance(x.inst);
+            return best;
+        };
+        std::string impl, impl4;
+        const double best = timeCalls(1, impl), best4 = timeCalls(4, impl4);
+        const double C = pr.C;
+        printf("%-7s %5d %3d %5d %-22s %6.2f %8.1f %8.1f %8.2f %8.1f %9.1f %9.0f %7.2f\n", ladder ? "ladder" : "random", N, S,
+               pr.C, impl.c_str(), best, f2 * C / 1e9, fl * C / 1e9, f1 * C / 1e9, (f2 + fl + f1) * C / 1e9,
+               (f2 + fl + f1) * C / 1e9 / best, best / C * 1e6, best / best4);
+        fflush(stdout);
+    }
+}
+
 // -big (not run by ctest): large problems under the default scratch budget, timed. The diagonal and gradient are
 // checked against R3 and BEAGLE's gradient, and H must be bitwise symmetric
 void bigTests(const std::vector<ImplSpec>& impls) {
@@ -1322,6 +1384,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "-v") gVerbose = true;
         if (std::string(argv[i]) == "-big") gBig = true;
+        if (std::string(argv[i]) == "-bench") gBench = true;
     }
 
     // the six dense CPU classes (HESSIAN_PLAN.md section 6.2); the SSE plugin is optional
@@ -1343,6 +1406,8 @@ int main(int argc, char** argv) {
         if (inst < 0) { printf("hessiantest: no CPU instance could be created; skipped\n"); return 77; }
         beagleFinalizeInstance(inst);
     }
+
+    if (gBench) { benchTests(impls); return gFailures ? 1 : 0; }
 
     // single-thread scaling variants; DYNAMIC with write = NONE (§8 #8) is excluded
     std::vector<RunSpec> modes;

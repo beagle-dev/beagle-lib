@@ -3821,8 +3821,9 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calculateCrossProducts(const int *postBuf
  * GEMV and the outer product a SYRK (adjoint_batched::gemm and syrkLower, Accelerate on macOS).
  *
  * With auto-partitioned CPU threads, the patterns are split into J contiguous jobs on the instance's thread pool,
- * each with its own m x m accumulator: J = min(threads, patterns, accumulator budget / 8 m^2), with a budget of
- * 1 GiB (or BEAGLE_HESSIAN_ACCUMULATOR_BYTES). The jobs are summed in order, so a given J is reproducible.
+ * each with its own m x m accumulator: J = min(threads, patterns / 16, accumulator budget / 8 m^2), with a budget
+ * of 1 GiB (or BEAGLE_HESSIAN_ACCUMULATOR_BYTES). The jobs are summed in order, so a given J is reproducible. Each
+ * job runs its BLAS single-threaded (Accelerate on macOS 15 and later), since the jobs already fill the cores.
  */
 
 // in BeagleCPUAdjointBatched.hpp, included at the end of this file
@@ -3830,6 +3831,44 @@ namespace adjoint_batched {
 inline void gemm(bool transA, bool transB, int m, int n, int k, double alpha, const double* A, int lda,
                  const double* B, int ldb, double beta, double* C, int ldc);
 inline void syrkLower(int n, int k, double alpha, const double* A, int lda, double* C, int ldc);
+inline double dot(const double* a, const double* b, size_t n);
+inline int blasSingleThreadedBegin();
+inline void blasThreadingRestore(int saved);
+}
+
+// C (rows x NS, row stride NS) = In (rows x NS, row stride ldi) times Mt (NS x NS, contiguous), unrolled at compile
+// time; C may be In (each row is read before it is written)
+template <int NS>
+inline void hessianTimesFixed(int rows, const double* In, int ldi, const double* Mt, double* C) {
+    for (int r = 0; r < rows; r++) {
+        const double* in = In + (size_t) r * ldi;
+        double o[NS];
+        for (int a = 0; a < NS; a++) o[a] = in[0] * Mt[a];
+        for (int b = 1; b < NS; b++)
+            for (int a = 0; a < NS; a++) o[a] += in[b] * Mt[b * NS + a];
+        double* out = C + (size_t) r * NS;
+        for (int a = 0; a < NS; a++) out[a] = o[a];
+    }
+}
+
+// z = z o f in place, returning <z o f, w> (8 partial sums, as adjoint_batched::dot)
+inline double hessianScaleDot(double* BEAGLE_RESTRICT z, const double* BEAGLE_RESTRICT f,
+                              const double* BEAGLE_RESTRICT w, size_t n) {
+    double acc[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    size_t x = 0;
+    for (; x + 8 <= n; x += 8)
+        for (int j = 0; j < 8; j++) {
+            const double v = z[x + j] * f[x + j];
+            z[x + j] = v;
+            acc[j] += v * w[x + j];
+        }
+    double sum = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+    for (; x < n; x++) {
+        const double v = z[x] * f[x];
+        z[x] = v;
+        sum += v * w[x];
+    }
+    return sum;
 }
 
 BEAGLE_CPU_TEMPLATE
@@ -4023,7 +4062,8 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessian(const HessianTopology& t,
     int J = 1;
     if (kThreadingEnabled && kAutoPartitioningEnabled && kPartitionCount > 1 && kNumThreads > 1 && kPatternCount > 1) {
         const size_t accumulatorBytes = sizeof(double) * (size_t) m * m;
-        J = (int) std::min<size_t>({(size_t) kNumThreads, (size_t) kPatternCount,
+        // at least 16 patterns per job: fewer leave the GEMMs thin and cost an m x m reduction each
+        J = (int) std::min<size_t>({(size_t) kNumThreads, (size_t) std::max(1, kPatternCount / 16),
                                     std::max<size_t>(1, accumulatorBudget / accumulatorBytes)});
     }
 
@@ -4038,12 +4078,18 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessian(const HessianTopology& t,
         job.B = (int) std::max<size_t>(1, std::min<size_t>({budget / perPattern, (size_t) 64,
                                                             (size_t) std::max(job.count, 1)}));
         const size_t V = (size_t) K * job.B * S;
-        job.TX = (int) std::max<size_t>(1, std::min<size_t>(budget / 4 / (sizeof(double) * V), (size_t) m));
+        // at least 4 slots (the thin case 2 keeps up to 4 there), at most m
+        job.TX = (int) std::min<size_t>(std::max<size_t>(4, budget / 4 / (sizeof(double) * V)), (size_t) m);
         job.A.assign((size_t) m * m, 0.0); job.D.assign(m, 0.0); job.grad.assign(m, 0.0);
         job.G.resize((size_t) m * V); job.X.resize((size_t) job.TX * V);
         for (std::vector<double>* v : {&job.z1, &job.z2, &job.u, &job.pz, &job.sv, &job.w, &job.f1, &job.f2})
             v->resize(V);
-        job.Pd.resize((size_t) K * S * S);
+        // T: the slots of one pass over a subtree (lift, thin case 2, pdot / case 1 while the slots are in cache; the
+        // lift GEMMs for S > 4 run through Lt): the X tile size, a quarter of the budget
+        job.T = job.TX;
+        job.Lt.resize((size_t) job.T * job.B * S);
+        job.Pd.resize((size_t) S * S); job.Qd.resize((size_t) S * S);
+        job.pb.resize((size_t) job.B * S); job.qb.resize((size_t) job.B * S);
         job.g.resize((size_t) m * job.B); job.gs.resize((size_t) m * job.B);
         for (std::vector<double>* v : {&job.lPrime, &job.lk, &job.rho, &job.omega})
             v->resize(job.B);
@@ -4055,7 +4101,9 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessian(const HessianTopology& t,
         for (int j = 0; j < J; j++) {
             HessianJob* job = &jobs[j];
             std::packaged_task<void()> task([this, &t, catW, job]() {
+                const int blasThreading = adjoint_batched::blasSingleThreadedBegin(); // J jobs fill the cores
                 job->returnCode = calcEdgeHessianRange(t, catW, *job);
+                adjoint_batched::blasThreadingRestore(blasThreading);
             });
             gFutures[j] = task.get_future();
             threadData* td = &gThreads[j];
@@ -4112,7 +4160,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
     const size_t PP = (size_t) kPaddedPatternCount;
     const double minNormal = (double) std::numeric_limits<REALTYPE>::min();
     const double residualTolerance = (sizeof(REALTYPE) == sizeof(double)) ? 1e-8 : 1e-4;
-    const int B = job.B, TX = job.TX;
+    const int B = job.B, TX = job.TX, T = job.T;
 
     // accumulators: A holds case 1 and case 2 above the diagonal ([i][j], i < j) and sum omega g g^T on and below it.
     // G: zdot (or pdot) of every slot, element (cat, slot, l, a) at ((cat m + slot) Bk + l) S + a, for pattern
@@ -4132,6 +4180,10 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
     std::vector<double>& f1 = job.f1;
     std::vector<double>& f2 = job.f2;
     std::vector<double>& Pd = job.Pd;
+    std::vector<double>& Qd = job.Qd;
+    std::vector<double>& pb = job.pb;
+    std::vector<double>& qb = job.qb;
+    std::vector<double>& Lt = job.Lt;
     std::vector<double>& g = job.g;
     std::vector<double>& gs = job.gs;
     std::vector<double>& lPrime = job.lPrime;
@@ -4144,57 +4196,85 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
     auto partial = [&](int buffer, int c, int s) { return gPartials[buffer] + ((size_t) c * PP + s) * SP; };
     auto matrix = [&](int index, int c) { return gTransitionMatrices[index] + (size_t) c * kMatrixSize; };
 
+    // S x S products of Bk-pattern blocks: unrolled loops for S <= 4, where a BLAS call costs more than the work
+    const bool smallS = S <= 4;
+    const bool isDouble = std::is_same<REALTYPE, double>::value;
+    // one category's matrix as doubles: the stored one (row stride ST) on double instances, else a copy into tmp
+    auto matrixD = [&](int index, int cat, double* tmp, int& ld) -> const double* {
+        const REALTYPE* M = matrix(index, cat);
+        if (isDouble) { ld = ST; return reinterpret_cast<const double*>(M); }
+        for (int a = 0; a < S; a++)
+            for (int b = 0; b < S; b++) tmp[a * S + b] = (double) M[a * ST + b];
+        ld = S;
+        return tmp;
+    };
+    // C (rows x S, row stride S) = In (rows x S, row stride ldi) times M^T (transM) or M, with M S x S (row stride
+    // ldm). C may be In (in place) only when smallS
+    auto times = [&](int rows, const double* In, int ldi, const double* M, int ldm, bool transM, double* C) {
+        if (rows <= 0)
+            return;
+        if (!smallS) {
+            adjoint_batched::gemm(false, transM, rows, S, S, 1.0, In, ldi, M, ldm, 0.0, C, S);
+            return;
+        }
+        double Mt[16]; // out[a] = sum_b in[b] Mt[b][a], with Mt = M^T (transM) or M
+        for (int b = 0; b < S; b++)
+            for (int a = 0; a < S; a++) Mt[b * S + a] = transM ? M[a * ldm + b] : M[b * ldm + a];
+        switch (S) {
+            case 1: hessianTimesFixed<1>(rows, In, ldi, Mt, C); break;
+            case 2: hessianTimesFixed<2>(rows, In, ldi, Mt, C); break;
+            case 3: hessianTimesFixed<3>(rows, In, ldi, Mt, C); break;
+            default: hessianTimesFixed<4>(rows, In, ldi, Mt, C); break;
+        }
+    };
+
     for (int s0 = 0; s0 < job.count; s0 += B) {
         const int Bk = std::min(B, job.count - s0);
         const size_t R = (size_t) Bk * S;           // one slot's row length in one category
         const size_t L = (size_t) K * R;            // one node vector
         auto Grow = [&](int cat, int slot) { return G.data() + ((size_t) cat * m + slot) * R; };
         auto pattern = [&](int l) { return job.first + s0 + l; };
+        // the block's patterns of one category of a partials buffer as doubles (row stride SP, or a copy into tmp)
+        auto partialsD = [&](int buffer, int cat, double* tmp, int& ld) -> const double* {
+            const REALTYPE* p = partial(buffer, cat, pattern(0));
+            if (isDouble) { ld = SP; return reinterpret_cast<const double*>(p); }
+            for (int l = 0; l < Bk; l++)
+                for (int a = 0; a < S; a++) tmp[(size_t) l * S + a] = (double) p[(size_t) l * SP + a];
+            ld = S;
+            return tmp;
+        };
         bool allNonNegative = true;
         for (int l = 0; l < Bk; l++) {
             omega[l] = gPatternWeights[pattern(l)];
             if (omega[l] < 0.0) allNonNegative = false;
         }
 
-        // the per-child part of node k's step: z_c, u_c, s_c, l_c, g_c, h_c, the seed and the lift
-        auto childStep = [&](int c, double* zc) {
+        // the per-child part of node k's step: z_c, u_c, s_c, l_c, g_c, h_c and the seed zdot_{c,c} = P_c u_c
+        auto childScalars = [&](int c, double* zc) {
             const bool compact = t.compact[c];
+            const int* states = compact ? gTipStates[t.post[c]] + pattern(0) : NULL;
             for (int cat = 0; cat < K; cat++) {
-                const REALTYPE* Pc = matrix(t.P[c], cat);
-                const REALTYPE* Qc = matrix(t.Q[c], cat);
-                double* P2 = Pd.data() + (size_t) cat * S * S;
-                for (int a = 0; a < S; a++)
-                    for (int b = 0; b < S; b++) P2[a * S + b] = (double) Pc[a * ST + b];
-                for (int l = 0; l < Bk; l++) {
-                    const int s = pattern(l);
-                    double* zv = zc + (size_t) cat * R + (size_t) l * S;
-                    double* uv = u.data() + (size_t) cat * R + (size_t) l * S;
-                    double* svl = sv.data() + (size_t) cat * R + (size_t) l * S;
-                    if (compact) { // column y; a missing state (y >= S) has an all-ones partial
-                        const int y = gTipStates[t.post[c]][s];
+                int ldP, ldQ, ldp, ldq;
+                const double* Pc = matrixD(t.P[c], cat, Pd.data(), ldP);
+                const double* Qc = matrixD(t.Q[c], cat, Qd.data(), ldQ);
+                double* zv = zc + (size_t) cat * R;
+                double* uv = u.data() + (size_t) cat * R;
+                if (compact) { // column y; a missing state (y >= S) has an all-ones partial
+                    for (int l = 0; l < Bk; l++) {
+                        const int y = states[l];
                         for (int a = 0; a < S; a++) {
-                            zv[a] = (y < S) ? (double) Pc[a * ST + y] : 1.0;
-                            uv[a] = (y < S) ? (double) Qc[a * ST + y] : 0.0;
-                        }
-                    } else {
-                        const REALTYPE* pc = partial(t.post[c], cat, s);
-                        for (int a = 0; a < S; a++) {
-                            double zs = 0.0, us = 0.0;
-                            for (int b = 0; b < S; b++) {
-                                zs += (double) Pc[a * ST + b] * (double) pc[b];
-                                us += (double) Qc[a * ST + b] * (double) pc[b];
-                            }
-                            zv[a] = zs; uv[a] = us;
+                            zv[(size_t) l * S + a] = (y < S) ? Pc[a * ldP + y] : 1.0;
+                            uv[(size_t) l * S + a] = (y < S) ? Qc[a * ldQ + y] : 0.0;
                         }
                     }
-                    // s_c = Q_c^T q_c
-                    const REALTYPE* qc = partial(t.pre[c], cat, s);
-                    for (int b = 0; b < S; b++) {
-                        double v = 0.0;
-                        for (int a = 0; a < S; a++) v += (double) Qc[a * ST + b] * (double) qc[a];
-                        svl[b] = v;
-                    }
+                } else {
+                    const double* pc = partialsD(t.post[c], cat, pb.data(), ldp);
+                    times(Bk, pc, ldp, Pc, ldP, true, zv);  // z_c = P_c p_c
+                    times(Bk, pc, ldp, Qc, ldQ, true, uv);  // u_c = Q_c p_c
                 }
+                const double* qc = partialsD(t.pre[c], cat, qb.data(), ldq);
+                times(Bk, qc, ldq, Qc, ldQ, false, sv.data() + (size_t) cat * R);  // s_c = Q_c^T q_c
+                times(Bk, uv, S, Pc, ldP, true, Grow(cat, c));
             }
             // l_c, g_c = <u_c, q_c> / l_c and h_c = <u_c, s_c> / l_c per pattern
             for (int l = 0; l < Bk; l++) {
@@ -4206,7 +4286,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
                     const double* svl = sv.data() + (size_t) cat * R + (size_t) l * S;
                     double lv = 0.0, gv = 0.0, hv = 0.0;
                     if (compact) {
-                        const int y = gTipStates[t.post[c]][s];
+                        const int y = states[l];
                         if (y < S) lv = (double) qc[y];
                         else for (int a = 0; a < S; a++) lv += (double) qc[a];
                     } else {
@@ -4222,25 +4302,43 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
                 grad[c] += omega[l] * gc;
                 D[c] += omega[l] * (num2 / lc);
             }
-            // zdot_{c,i} = P_c pdot_{c,i} for the rest of the subtree of c, TX slots per GEMM; zdot_{c,c} = P_c u_c
+        };
+
+        // the lift zdot_{c,i} = P_c pdot_{c,i} of the n slots from i0, in the subtree of c below c: in place for small
+        // S, else T slots per GEMM through Lt
+        auto lift = [&](int c, int i0, int n) {
+            if (n <= 0)
+                return;
             for (int cat = 0; cat < K; cat++) {
-                const double* P2 = Pd.data() + (size_t) cat * S * S;
-                for (int i0 = t.begin[c]; i0 < c; i0 += TX) {
-                    const int tx = std::min(TX, c - i0);
-                    adjoint_batched::gemm(false, true, tx * Bk, S, S, 1.0, Grow(cat, i0), S, P2, S,
-                                          0.0, X.data(), S);
-                    std::copy(X.data(), X.data() + (size_t) tx * R, Grow(cat, i0));
+                int ldP;
+                const double* Pc = matrixD(t.P[c], cat, Pd.data(), ldP);
+                if (smallS) {
+                    times(n * Bk, Grow(cat, i0), S, Pc, ldP, true, Grow(cat, i0));
+                    continue;
                 }
-                adjoint_batched::gemm(false, true, Bk, S, S, 1.0, u.data() + (size_t) cat * R, S, P2, S,
-                                      0.0, Grow(cat, c), S);
+                for (int j0 = i0; j0 < i0 + n; j0 += T) {
+                    const int tx = std::min(T, i0 + n - j0);
+                    times(tx * Bk, Grow(cat, j0), S, Pc, ldP, true, Lt.data());
+                    std::copy(Lt.data(), Lt.data() + (size_t) tx * R, Grow(cat, j0));
+                }
             }
         };
 
-        // node k (slot k, or the root when k < 0) with children c1 and c2 (c2 < 0 at a degree-2 node)
+        // pdot_{k,i} = zdot_{c,i} o f in place and, in the same pass, case 1: A[i][k] += <pdot_{k,i}, sv>, with
+        // sv = omega w_cat s_k / l_k
+        auto pdotCase1 = [&](int i, int k, const double* f) {
+            double acc = 0.0;
+            for (int cat = 0; cat < K; cat++)
+                acc += hessianScaleDot(Grow(cat, i), f + (size_t) cat * R, sv.data() + (size_t) cat * R, R);
+            A[(size_t) i * m + k] += acc;
+        };
+
+        // node k (slot k, or the root when k < 0) with children c1 and c2 (c2 < 0 at a degree-2 node). The scalars
+        // come first (both children, l'_k, l_k, rho_k and the weights), then the passes over the subtree rows
         auto nodeStep = [&](int k, int c1, int c2) -> int {
             const int qBuffer = (k >= 0) ? t.pre[k] : t.rootPre;
-            childStep(c1, z1.data());
-            if (c2 >= 0) childStep(c2, z2.data());
+            childScalars(c1, z1.data());
+            if (c2 >= 0) childScalars(c2, z2.data());
             // the unscaled product z_c1 o z_c2 and l'_k = <z_c1 o z_c2, q_k>
             for (size_t x = 0; x < L; x++) pz[x] = (c2 >= 0) ? z1[x] * z2[x] : z1[x];
             for (int l = 0; l < Bk; l++) {
@@ -4255,7 +4353,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
                 if (bad(lp)) floatingPoint = true;
                 lPrime[l] = lp;
             }
-            // case 2: A[i][j] += <X_i, G_j> with X_i = (omega w_cat q_k / l'_k) o zdot_{c1,i}, i < j
+            // case-2 weights w = omega w_cat q_k / l'_k
             if (c2 >= 0) {
                 for (int cat = 0; cat < K; cat++)
                     for (int l = 0; l < Bk; l++) {
@@ -4264,90 +4362,132 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
                         for (int a = 0; a < S; a++) // formed by division (l'_k may be tiny)
                             wl[a] = omega[l] * catW[cat] * (double) qk[a] / lPrime[l];
                     }
-                const int j0 = t.begin[c2], n2 = c2 - t.begin[c2] + 1;
-                for (int i0 = t.begin[c1]; i0 <= c1; i0 += TX) {
-                    const int tx = std::min(TX, c1 - i0 + 1);
-                    for (int cat = 0; cat < K; cat++) {
-                        const double* wc = w.data() + (size_t) cat * R;
-                        double* Xc = X.data() + (size_t) cat * TX * R;
-                        for (int r = 0; r < tx; r++) {
-                            const double* zi = Grow(cat, i0 + r);
-                            double* xi = Xc + (size_t) r * R;
-                            for (size_t x = 0; x < R; x++) xi[x] = wc[x] * zi[x];
-                        }
-                    }
-                    for (int cat = 0; cat < K; cat++)
-                        adjoint_batched::gemm(false, true, tx, n2, (int) R, 1.0, X.data() + (size_t) cat * TX * R,
-                                              (int) R, Grow(cat, j0), (int) R, 1.0, A.data() + (size_t) i0 * m + j0, m);
-                }
             }
-            if (k < 0)
-                return BEAGLE_SUCCESS; // root: case 2 only
-            // l_k, rho_k = l_k / l'_k, and the consistency of the stored p_k with rho_k (z_c1 o z_c2)
-            for (int l = 0; l < Bk; l++) {
-                const int s = pattern(l);
-                double lv = 0.0;
-                for (int cat = 0; cat < K; cat++) {
-                    const REALTYPE* pk = partial(t.post[k], cat, s);
-                    const REALTYPE* qk = partial(qBuffer, cat, s);
-                    double v = 0.0;
-                    for (int a = 0; a < S; a++) v += (double) pk[a] * (double) qk[a];
-                    lv += catW[cat] * v;
-                }
-                if (bad(lv)) floatingPoint = true;
-                lk[l] = lv;
-                rho[l] = lv / lPrime[l];
-                if (!bad(lv) && !bad(lPrime[l])) {
-                    double maxPz = 0.0, residual = 0.0;
+            if (k >= 0) {
+                // l_k, rho_k = l_k / l'_k, and the consistency of the stored p_k with rho_k (z_c1 o z_c2)
+                for (int l = 0; l < Bk; l++) {
+                    const int s = pattern(l);
+                    double lv = 0.0;
                     for (int cat = 0; cat < K; cat++) {
                         const REALTYPE* pk = partial(t.post[k], cat, s);
-                        const double* pzl = pz.data() + (size_t) cat * R + (size_t) l * S;
-                        for (int a = 0; a < S; a++) {
-                            maxPz = std::max(maxPz, std::fabs(pzl[a]));
-                            residual = std::max(residual, std::fabs((double) pk[a] * lPrime[l] - pzl[a] * lv));
-                        }
-                    }
-                    if (!(residual <= residualTolerance * maxPz * lv))
-                        return BEAGLE_ERROR_GENERAL; // the post-order partials were not built from these matrices
-                }
-            }
-            // pdot_{k,i} = rho_k zdot_{c1,i} o z_c2 (and symmetrically); degree 2: rho_k zdot_{c1,i}
-            for (int cat = 0; cat < K; cat++)
-                for (int l = 0; l < Bk; l++)
-                    for (int a = 0; a < S; a++) {
-                        const size_t x = (size_t) cat * R + (size_t) l * S + a;
-                        f1[x] = (c2 >= 0) ? rho[l] * z2[x] : rho[l];
-                        f2[x] = (c2 >= 0) ? rho[l] * z1[x] : 0.0;
-                    }
-            for (int ci = 0; ci < 2; ci++) {
-                const int c = (ci == 0) ? c1 : c2;
-                if (c < 0) continue;
-                const double* f = (ci == 0) ? f1.data() : f2.data();
-                for (int cat = 0; cat < K; cat++) {
-                    const double* fc = f + (size_t) cat * R;
-                    for (int i = t.begin[c]; i <= c; i++) {
-                        double* zi = Grow(cat, i);
-                        for (size_t x = 0; x < R; x++) zi[x] *= fc[x];
-                    }
-                }
-            }
-            // s_k = Q_k^T q_k, then case 1: A[i][k] += <pdot_{k,i}, omega w_cat s_k / l_k> for i below k
-            for (int cat = 0; cat < K; cat++) {
-                const REALTYPE* Qk = matrix(t.Q[k], cat);
-                for (int l = 0; l < Bk; l++) {
-                    const REALTYPE* qk = partial(qBuffer, cat, pattern(l));
-                    double* wl = w.data() + (size_t) cat * R + (size_t) l * S;
-                    for (int b = 0; b < S; b++) {
+                        const REALTYPE* qk = partial(qBuffer, cat, s);
                         double v = 0.0;
-                        for (int a = 0; a < S; a++) v += (double) Qk[a * ST + b] * (double) qk[a];
-                        wl[b] = omega[l] * catW[cat] * v / lk[l];
+                        for (int a = 0; a < S; a++) v += (double) pk[a] * (double) qk[a];
+                        lv += catW[cat] * v;
+                    }
+                    if (bad(lv)) floatingPoint = true;
+                    lk[l] = lv;
+                    rho[l] = lv / lPrime[l];
+                    if (!bad(lv) && !bad(lPrime[l])) {
+                        double maxPz = 0.0, residual = 0.0;
+                        for (int cat = 0; cat < K; cat++) {
+                            const REALTYPE* pk = partial(t.post[k], cat, s);
+                            const double* pzl = pz.data() + (size_t) cat * R + (size_t) l * S;
+                            for (int a = 0; a < S; a++) {
+                                maxPz = std::max(maxPz, std::fabs(pzl[a]));
+                                residual = std::max(residual, std::fabs((double) pk[a] * lPrime[l] - pzl[a] * lv));
+                            }
+                        }
+                        if (!(residual <= residualTolerance * maxPz * lv))
+                            return BEAGLE_ERROR_GENERAL; // the post-order partials were not built from these matrices
                     }
                 }
+                // case-1 weights sv = omega w_cat s_k / l_k, with s_k = Q_k^T q_k
+                for (int cat = 0; cat < K; cat++) {
+                    int ldQ, ldq;
+                    const double* Qk = matrixD(t.Q[k], cat, Qd.data(), ldQ);
+                    const double* qk = partialsD(qBuffer, cat, qb.data(), ldq);
+                    double* svc = sv.data() + (size_t) cat * R;
+                    times(Bk, qk, ldq, Qk, ldQ, false, svc);
+                    for (int l = 0; l < Bk; l++) {
+                        const double scale = omega[l] * catW[cat] / lk[l];
+                        for (int a = 0; a < S; a++) svc[(size_t) l * S + a] *= scale;
+                    }
+                }
+                // pdot_{k,i} = zdot_{c1,i} o f1 with f1 = rho_k z_c2 (and symmetrically); degree 2: f1 = rho_k
+                for (int cat = 0; cat < K; cat++)
+                    for (int l = 0; l < Bk; l++)
+                        for (int a = 0; a < S; a++) {
+                            const size_t x = (size_t) cat * R + (size_t) l * S + a;
+                            f1[x] = (c2 >= 0) ? rho[l] * z2[x] : rho[l];
+                            f2[x] = (c2 >= 0) ? rho[l] * z1[x] : 0.0;
+                        }
             }
-            const int i0 = t.begin[k], n = k - t.begin[k];
-            for (int cat = 0; cat < K; cat++)
-                adjoint_batched::gemm(false, false, n, 1, (int) R, 1.0, Grow(cat, i0), (int) R,
-                                      w.data() + (size_t) cat * R, 1, 1.0, A.data() + (size_t) i0 * m + k, m);
+
+            const int b1 = t.begin[c1], n1 = c1 - b1 + 1;
+            if (c2 < 0) { // degree 2: lift and pdot / case 1 in one pass of T slots (nothing at a degree-2 root)
+                if (k >= 0)
+                    for (int i0 = b1; i0 <= c1; i0 += T) {
+                        const int tx = std::min(T, c1 - i0 + 1);
+                        lift(c1, i0, std::min(tx, c1 - i0));
+                        for (int i = i0; i < i0 + tx; i++) pdotCase1(i, k, f1.data());
+                    }
+                return BEAGLE_SUCCESS;
+            }
+            const int b2 = t.begin[c2], n2 = c2 - b2 + 1;
+            if (std::min(n1, n2) <= 4) {
+                // case 2 with a side of at most 4 slots (a GEMM this thin is memory-bound): lift that side and keep
+                // it weighted in X, then one pass of T slots over the other side lifts each slot, takes its case-2
+                // dot products and its pdot / case 1 while it is in cache
+                const bool firstSmall = n1 <= n2;
+                const int cs = firstSmall ? c1 : c2, cl = firstSmall ? c2 : c1;
+                const int sb = t.begin[cs], sn = cs - sb + 1, lb = t.begin[cl];
+                lift(cs, sb, sn - 1);
+                for (int cat = 0; cat < K; cat++) {
+                    const double* wc = w.data() + (size_t) cat * R;
+                    for (int r = 0; r < sn; r++) {
+                        const double* zr = Grow(cat, sb + r);
+                        double* xr = X.data() + ((size_t) cat * sn + r) * R;
+                        for (size_t x = 0; x < R; x++) xr[x] = wc[x] * zr[x];
+                    }
+                }
+                const double* fl = firstSmall ? f2.data() : f1.data();
+                for (int i0 = lb; i0 <= cl; i0 += T) {
+                    const int tx = std::min(T, cl - i0 + 1);
+                    lift(cl, i0, std::min(tx, cl - i0));
+                    for (int i = i0; i < i0 + tx; i++) {
+                        double acc[4] = {0.0, 0.0, 0.0, 0.0};
+                        for (int cat = 0; cat < K; cat++) {
+                            const double* zi = Grow(cat, i);
+                            for (int r = 0; r < sn; r++)
+                                acc[r] += adjoint_batched::dot(X.data() + ((size_t) cat * sn + r) * R, zi, R);
+                        }
+                        for (int r = 0; r < sn; r++) {
+                            if (firstSmall) A[(size_t) (sb + r) * m + i] += acc[r];
+                            else            A[(size_t) i * m + (sb + r)] += acc[r];
+                        }
+                        if (k >= 0) pdotCase1(i, k, fl);
+                    }
+                }
+                if (k >= 0) {
+                    const double* fs = firstSmall ? f1.data() : f2.data();
+                    for (int i = sb; i <= cs; i++) pdotCase1(i, k, fs);
+                }
+                return BEAGLE_SUCCESS;
+            }
+            // both sides wider: lift both, case 2 as GEMMs of TX weighted slots against the second side, then the
+            // pdot / case 1 pass
+            lift(c1, b1, n1 - 1);
+            lift(c2, b2, n2 - 1);
+            for (int i0 = b1; i0 <= c1; i0 += TX) {
+                const int tx = std::min(TX, c1 - i0 + 1);
+                for (int cat = 0; cat < K; cat++) {
+                    const double* wc = w.data() + (size_t) cat * R;
+                    double* Xc = X.data() + (size_t) cat * TX * R;
+                    for (int r = 0; r < tx; r++) {
+                        const double* zi = Grow(cat, i0 + r);
+                        double* xi = Xc + (size_t) r * R;
+                        for (size_t x = 0; x < R; x++) xi[x] = wc[x] * zi[x];
+                    }
+                }
+                for (int cat = 0; cat < K; cat++)
+                    adjoint_batched::gemm(false, true, tx, n2, (int) R, 1.0, X.data() + (size_t) cat * TX * R,
+                                          (int) R, Grow(cat, b2), (int) R, 1.0, A.data() + (size_t) i0 * m + b2, m);
+            }
+            if (k >= 0) {
+                for (int i = b1; i <= c1; i++) pdotCase1(i, k, f1.data());
+                for (int i = b2; i <= c2; i++) pdotCase1(i, k, f2.data());
+            }
             return BEAGLE_SUCCESS;
         };
 

@@ -45,12 +45,65 @@
 
 #if defined(__APPLE__) && defined(BEAGLE_HAVE_ACCELERATE)
 #include <Accelerate/Accelerate.h>
+#if __has_include(<vecLib/thread_api.h>)
+#include <vecLib/thread_api.h>
+#define BEAGLE_HAVE_BLAS_THREADING 1
+#endif
 #endif
 
 namespace beagle {
 namespace cpu {
 
 namespace adjoint_batched {
+
+// <a, b> over n doubles with 8 independent partial sums (one serial sum is not vectorized without reassociation)
+inline double dot(const double* a, const double* b, size_t n) {
+    double acc[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    size_t x = 0;
+    for (; x + 8 <= n; x += 8)
+        for (int j = 0; j < 8; j++) acc[j] += a[x + j] * b[x + j];
+    double sum = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+    for (; x < n; x++) sum += a[x] * b[x];
+    return sum;
+}
+
+// The plain-loop C = alpha A B^T + beta C (rows of A against rows of B, both of length k): 4 x 4 blocks of dot products,
+// so each loaded element feeds 4 multiply-adds, with 2 partial sums per product (32 accumulators); the edges use dot
+inline void gemmNTLoops(int m, int n, int k, double alpha, const double* A, int lda,
+                        const double* B, int ldb, double beta, double* C, int ldc) {
+    const int m4 = m - m % 4, n4 = n - n % 4;
+    const size_t k2 = (size_t) k - (size_t) k % 2;
+    for (int i = 0; i < m4; i += 4) {
+        const double* a[4];
+        for (int r = 0; r < 4; ++r) a[r] = A + (size_t) (i + r) * lda;
+        for (int j = 0; j < n4; j += 4) {
+            const double* b[4];
+            for (int c = 0; c < 4; ++c) b[c] = B + (size_t) (j + c) * ldb;
+            double acc[4][4][2] = {};
+            for (size_t p = 0; p < k2; p += 2)
+                for (int r = 0; r < 4; ++r)
+                    for (int c = 0; c < 4; ++c)
+                        for (int h = 0; h < 2; ++h) acc[r][c][h] += a[r][p + h] * b[c][p + h];
+            for (int r = 0; r < 4; ++r)
+                for (int c = 0; c < 4; ++c) {
+                    double v = acc[r][c][0] + acc[r][c][1];
+                    if (k2 < (size_t) k) v += a[r][k2] * b[c][k2];
+                    double& out = C[(size_t) (i + r) * ldc + j + c];
+                    out = ((beta == 0.0) ? 0.0 : beta * out) + alpha * v;
+                }
+        }
+        for (int r = 0; r < 4; ++r)
+            for (int j = n4; j < n; ++j) {
+                double& out = C[(size_t) (i + r) * ldc + j];
+                out = ((beta == 0.0) ? 0.0 : beta * out) + alpha * dot(a[r], B + (size_t) j * ldb, (size_t) k);
+            }
+    }
+    for (int i = m4; i < m; ++i)
+        for (int j = 0; j < n; ++j) {
+            double& out = C[(size_t) i * ldc + j];
+            out = ((beta == 0.0) ? 0.0 : beta * out) + alpha * dot(A + (size_t) i * lda, B + (size_t) j * ldb, (size_t) k);
+        }
+}
 
 // Row-major C (m x n) = alpha op(A) op(B) + beta C. op(A) = A (m x k, row stride lda) or A^T (A stored k x m);
 // op(B) = B (k x n, row stride ldb) or B^T (B stored n x k). Returns at once when m or n is 0. Also used by
@@ -63,20 +116,12 @@ inline void gemm(bool transA, bool transB, int m, int n, int k, double alpha, co
     cblas_dgemm(CblasRowMajor, transA ? CblasTrans : CblasNoTrans, transB ? CblasTrans : CblasNoTrans,
                 m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
 #else
+    if (transB && !transA) { // rows of A against rows of B
+        gemmNTLoops(m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
+        return;
+    }
     for (int i = 0; i < m; ++i) {
         double* c = C + (size_t) i * ldc;
-        if (transB && !transA) { // rows of A against rows of B: contiguous dot products
-            const double* a = A + (size_t) i * lda;
-            for (int j = 0; j < n; ++j) {
-                const double* b = B + (size_t) j * ldb;
-                double dot = 0.0;
-                for (int p = 0; p < k; ++p) {
-                    dot += a[p] * b[p];
-                }
-                c[j] = ((beta == 0.0) ? 0.0 : beta * c[j]) + alpha * dot;
-            }
-            continue;
-        }
         for (int j = 0; j < n; ++j) {
             c[j] = (beta == 0.0) ? 0.0 : beta * c[j];
         }
@@ -117,14 +162,35 @@ inline void syrkLower(int n, int k, double alpha, const double* A, int lda, doub
         const double* a = A + (size_t) i * lda;
         double* c = C + (size_t) i * ldc;
         for (int j = 0; j <= i; ++j) {
-            const double* b = A + (size_t) j * lda;
-            double dot = 0.0;
-            for (int p = 0; p < k; ++p) {
-                dot += a[p] * b[p];
-            }
-            c[j] += alpha * dot;
+            c[j] += alpha * dot(a, A + (size_t) j * lda, (size_t) k);
         }
     }
+#endif
+}
+
+// Make BLAS single-threaded on the calling thread, for work that already runs on several BEAGLE threads (so BLAS
+// does not oversubscribe the cores). Accelerate (macOS 15 and later) keeps this setting per thread; returns the
+// previous setting for blasThreadingRestore, or -1 where there is nothing to change.
+inline int blasSingleThreadedBegin() {
+#if defined(BEAGLE_HAVE_BLAS_THREADING)
+    if (__builtin_available(macOS 15.0, iOS 18.0, *)) {
+        const int saved = (int) BLASGetThreading();
+        BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
+        return saved;
+    }
+#endif
+    return -1;
+}
+
+inline void blasThreadingRestore(int saved) {
+#if defined(BEAGLE_HAVE_BLAS_THREADING)
+    if (saved >= 0) {
+        if (__builtin_available(macOS 15.0, iOS 18.0, *)) {
+            BLASSetThreading((enum BLAS_THREADING) saved);
+        }
+    }
+#else
+    (void) saved;
 #endif
 }
 

@@ -79,9 +79,9 @@ struct HessianTopology {
 // accumulators and scratch (all allocated before any job starts) and its outcome
 struct HessianJob {
     int first = 0, count = 0;           // the patterns [first, first + count)
-    int B = 1, TX = 1;                  // pattern block size; X tile, in slots
+    int B = 1, TX = 1, T = 1;           // pattern block size; X tile and cache pass, in slots
     std::vector<double> A, D, grad;     // m x m (cases above the diagonal, sum omega g g^T on and below), m, m
-    std::vector<double> G, X, z1, z2, u, pz, sv, w, f1, f2, Pd, g, gs, lPrime, lk, rho, omega;  // scratch
+    std::vector<double> G, X, z1, z2, u, pz, sv, w, f1, f2, Pd, Qd, pb, qb, Lt, g, gs, lPrime, lk, rho, omega;  // scratch
     int returnCode = 0;
     bool floatingPoint = false;
 };
