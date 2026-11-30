@@ -545,6 +545,53 @@ JNIEXPORT jint JNICALL Java_beagle_BeagleJNIWrapper_calculateEdgeDifferentials
     return errCode;
 }
 
+/*
+ * Class:     beagle_BeagleJNIWrapper
+ * Method:    calculateEdgeHessian
+ * Signature: (I[I[I[I[II[II[D[D)I
+ */
+JNIEXPORT jint JNICALL Java_beagle_BeagleJNIWrapper_calculateEdgeHessian
+        (JNIEnv *env, jobject obj, jint instance,
+                jintArray postBufferIndices,
+                jintArray preBufferIndices,
+                jintArray derivativeMatrixIndices,
+                jintArray categoryWeightsIndices,
+                jint count,
+                jintArray preOrderOperations,
+                jint operationCount,
+                jdoubleArray outSumDerivatives,
+                jdoubleArray outHessian) {
+
+    // a NULL array reaches the library as NULL (BEAGLE_ERROR_GENERAL); the operations are BeagleOperation[] as ints
+    jint* jPostBufferIndices = postBufferIndices == NULL ? NULL : env->GetIntArrayElements(postBufferIndices, NULL);
+    jint* jPreBufferIndices = preBufferIndices == NULL ? NULL : env->GetIntArrayElements(preBufferIndices, NULL);
+    jint* jDerivativeMatrixIndices = derivativeMatrixIndices == NULL ?
+            NULL : env->GetIntArrayElements(derivativeMatrixIndices, NULL);
+    jint* jCategoryWeightsIndices = categoryWeightsIndices == NULL ?
+            NULL : env->GetIntArrayElements(categoryWeightsIndices, NULL);
+    jint* jOperations = preOrderOperations == NULL ? NULL : env->GetIntArrayElements(preOrderOperations, NULL);
+    jdouble* jOutSumDerivatives = outSumDerivatives == NULL ?
+            NULL : env->GetDoubleArrayElements(outSumDerivatives, NULL);
+    jdouble* jOutHessian = outHessian == NULL ? NULL : env->GetDoubleArrayElements(outHessian, NULL);
+
+    jint errCode = (jint)beagleCalculateEdgeHessian(instance, (int*)jPostBufferIndices, (int*)jPreBufferIndices,
+                                                    (int*)jDerivativeMatrixIndices, (int*)jCategoryWeightsIndices,
+                                                    count, (BeagleOperation*)jOperations, operationCount,
+                                                    jOutSumDerivatives, jOutHessian);
+
+    if (postBufferIndices != NULL) env->ReleaseIntArrayElements(postBufferIndices, jPostBufferIndices, JNI_ABORT);
+    if (preBufferIndices != NULL) env->ReleaseIntArrayElements(preBufferIndices, jPreBufferIndices, JNI_ABORT);
+    if (derivativeMatrixIndices != NULL)
+        env->ReleaseIntArrayElements(derivativeMatrixIndices, jDerivativeMatrixIndices, JNI_ABORT);
+    if (categoryWeightsIndices != NULL)
+        env->ReleaseIntArrayElements(categoryWeightsIndices, jCategoryWeightsIndices, JNI_ABORT);
+    if (preOrderOperations != NULL) env->ReleaseIntArrayElements(preOrderOperations, jOperations, JNI_ABORT);
+    if (outSumDerivatives != NULL) env->ReleaseDoubleArrayElements(outSumDerivatives, jOutSumDerivatives, 0);
+    if (outHessian != NULL) env->ReleaseDoubleArrayElements(outHessian, jOutHessian, 0);
+
+    return errCode;
+}
+
 JNIEXPORT jint JNICALL Java_beagle_BeagleJNIWrapper_calculateCrossProductDifferentials
   (JNIEnv *env, jobject obj, jint instance,
 		jintArray postBufferIndices,

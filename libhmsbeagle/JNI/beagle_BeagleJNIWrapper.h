@@ -396,6 +396,14 @@ JNIEXPORT jint JNICALL Java_beagle_BeagleJNIWrapper_calculateEdgeDifferentials
 
 /*
  * Class:     beagle_BeagleJNIWrapper
+ * Method:    calculateEdgeHessian
+ * Signature: (I[I[I[I[II[II[D[D)I
+ */
+JNIEXPORT jint JNICALL Java_beagle_BeagleJNIWrapper_calculateEdgeHessian
+  (JNIEnv *, jobject, jint, jintArray, jintArray, jintArray, jintArray, jint, jintArray, jint, jdoubleArray, jdoubleArray);
+
+/*
+ * Class:     beagle_BeagleJNIWrapper
  * Method:    calculateCrossProductDifferentials
  * Signature: (I[I[I[I[II[D[D[D)I
  */

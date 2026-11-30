@@ -484,6 +484,20 @@ public class GeneralBeagleImpl implements Beagle {
 		throw new RuntimeException("Not yet implemented");
     }
 
+    @Override
+    public void calculateEdgeHessian(final int[] postBufferIndices,
+                                     final int[] preBufferIndices,
+                                     final int[] derivativeMatrixIndices,
+                                     final int[] categoryWeightsIndices,
+                                     int count,
+                                     final int[] preOrderOperations,
+                                     int operationCount,
+                                     double[] outSumDerivatives,
+                                     double[] outHessian) {
+        // a BeagleException, as from the native GPU implementations, so callers can fall back alike
+        throw new BeagleException("calculateEdgeHessian", BeagleErrorCode.NO_IMPLEMENTATION_ERROR.getErrCode());
+    }
+
 	@Override
     public void calculateCrossProductDifferentials(final int[] postBufferIndices,
                                            		   final int[] preBufferIndices,

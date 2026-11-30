@@ -266,6 +266,17 @@ public class BeagleJNIWrapper {
 	                                             double[] outSumDerivatives,
        		                                     double[] outSumSquaredDerivatives);
 
+    public native int calculateEdgeHessian(final int instance,
+                                           final int[] postBufferIndices,
+                                           final int[] preBufferIndices,
+                                           final int[] derivativeMatrixIndices,
+                                           final int[] categoryWeightsIndices,
+                                           int count,
+                                           final int[] preOrderOperations,
+                                           int operationCount,
+                                           double[] outSumDerivatives,
+                                           double[] outHessian);
+
     public native int calculateCrossProductDifferentials(final int instance,
     													 final int[] postBufferIndices,
         												 final int[] preBufferIndices,
