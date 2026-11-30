@@ -50,14 +50,14 @@
  *   SPECTRAL_COMMON_SMEM_GPU()
  *   SPECTRAL_LOAD_PARTIALS1_GPU() / SPECTRAL_LOAD_PARTIALS2_GPU()
  *   SPECTRAL_LOAD_SCALE_GPU()
- *   SPECTRAL_EXP_TERMS_GPU(N)                 — e^{Dt} of child N: sDsN, sCsN, sNbN
+ *   SPECTRAL_EXP_TERMS_GPU(N)                 — e^{Dt} - I of child N: sDsN, sCsN, sNbN
  *   SPECTRAL_TO_EIGEN_GPU(DIR, N, X)          — unrolled: V^{-1} X or V^T X → sQN
  *   SPECTRAL_TO_EIGEN_STATES_GPU(DIR, N, ST)  — a matrix row for a tip state → sQN
  *   SPECTRAL_TO_EIGEN_BOTH_GPU(D1, X1, D2, X2) — both children behind one fence
- *   SPECTRAL_EXP_GPU(DIR, N)                  — sQN ← e^{Dt} sQN or e^{Dt}^T sQN
+ *   SPECTRAL_EXP_GPU(DIR, N)                  — sQN ← (e^{Dt} - I) sQN or (e^{Dt} - I)^T sQN
  *   SPECTRAL_EXP_BOTH_GPU(D1, D2)             — both children
- *   SPECTRAL_FROM_EIGEN_GPU(DIR, N, SUM)      — unrolled: V sQN or V^{-T} sQN
- *   SPECTRAL_FROM_EIGEN_BOTH_GPU(D1, D2)      — both children, into sum1 and sum2
+ *   SPECTRAL_FROM_EIGEN_GPU(DIR, N, SUM, X)   — unrolled: V sQN or V^{-T} sQN, plus x
+ *   SPECTRAL_FROM_EIGEN_BOTH_GPU(D1, X1, D2, X2) — both children, into sum1 and sum2
  *   SPECTRAL_WRITE_NO_SCALE_GPU()
  *   SPECTRAL_WRITE_FIXED_SCALE_GPU()
  *   SPECTRAL_WRITE_AUTO_SCALE_GPU()
@@ -186,7 +186,8 @@
  * imaginary parts | pair positions]; distancesN[matrix] = branch length *
  * category rate. The forward rotation of every eigenstate is then
  *   y_k = sDs[k] u_k + sCs[k] u_{sNb[k]}
- * with sDs = c, sCs = s for the first of a pair, -s for the second and 0 for
+ * with sDs = c - 1 (as e^{at} - 1 - 2 e^{at} sin(bt/2)^2, for the reason given
+ * at SPECTRAL_X_PARTIALS), sCs = s for the first of a pair, -s for the second and 0 for
  * a real eigenvalue, and sNb[k] the other eigenstate of k's pair (k itself if
  * real). Both eigenstates of a pair take a and b from the first, as on the
  * CPU. No fence: the steps that read these start with one. */
@@ -195,11 +196,12 @@
         const int  pos   = (int) eigenValues##N[2 * PADDED_STATE_COUNT + state]; \
         const int  first = (pos < 0) ? state - 1 : state; \
         const REAL t     = distances##N[matrix]; \
-        const REAL e     = exp(eigenValues##N[first] * t); \
-        REAL cv, sv; \
-        SPECTRAL_SINCOS(eigenValues##N[PADDED_STATE_COUNT + first] * t, sv, cv); \
-        sDs##N[state] = e * cv; \
-        sCs##N[state] = (REAL) pos * e * sv; \
+        const REAL em1   = expm1(eigenValues##N[first] * t); \
+        REAL cv, sv; /* of bt / 2 */ \
+        SPECTRAL_SINCOS((REAL) 0.5 * eigenValues##N[PADDED_STATE_COUNT + first] * t, sv, cv); \
+        const REAL es    = (REAL) 2 * sv * (em1 + (REAL) 1); \
+        sDs##N[state] = em1 - es * sv; \
+        sCs##N[state] = (REAL) pos * es * cv; \
         sNb##N[state] = state + pos; \
     }
 
@@ -294,24 +296,34 @@
     } \
     KW_LOCAL_FENCE;
 
-/* ── From the eigen basis: SUM += (B sQN)[state] ────────────────────────── */
+/* ── x itself, which the products add ───────────────────────────────────── */
+/* P x = x + V (e^{Dt} - I) V^{-1} x (P^T x likewise): V e^{Dt} V^{-1} x as it
+ * stands loses the small entries of a short branch's product to cancellation.
+ * x's own element, the X of SPECTRAL_FROM_EIGEN*: from local memory, or a tip
+ * state's (all ones when missing). */
+#define SPECTRAL_X_PARTIALS(X)  X[patIdx][state]
+#define SPECTRAL_X_STATES(STATES_ARR) \
+    ((pattern < totalPatterns && ((STATES_ARR)[pattern] == state || (STATES_ARR)[pattern] >= PADDED_STATE_COUNT)) ? (REAL)1 : (REAL)0)
+
+/* ── From the eigen basis: SUM += X + (B sQN)[state] ─── */
 /* B = V (FORWARD) or V^{-T} (BACKWARD) of child N, through sBufN, with the
  * same coalesced 16-element load as SPECTRAL_TO_EIGEN_GPU; SUM is the
  * caller's accumulator. No trailing fence: a caller that then overwrites sQN
  * fences first. */
-#define SPECTRAL_FROM_EIGEN_GPU(DIRECTION, N, SUM) \
+#define SPECTRAL_FROM_EIGEN_GPU(DIRECTION, N, SUM, X) \
     if (patIdx < PADDED_STATE_COUNT) \
         sBuf##N[patIdx][state] = SPECTRAL_FROM_EIGEN_MATRIX_##DIRECTION(N)[patIdx * PADDED_STATE_COUNT + state]; \
     KW_LOCAL_FENCE; \
     SPECTRAL_FMA(sBuf##N[0][state], sQ##N[patIdx][0], SUM); \
     SPECTRAL_FMA(sBuf##N[1][state], sQ##N[patIdx][1], SUM); \
     SPECTRAL_FMA(sBuf##N[2][state], sQ##N[patIdx][2], SUM); \
-    SPECTRAL_FMA(sBuf##N[3][state], sQ##N[patIdx][3], SUM);
+    SPECTRAL_FMA(sBuf##N[3][state], sQ##N[patIdx][3], SUM); \
+    SUM += X;
 
 /* Both children in one pass with fully unrolled 4-element FMAs. No trailing
  * fence: the global-memory write that follows needs none. Declares sum1, sum2
  * at function scope so SPECTRAL_WRITE_*_GPU can use them. */
-#define SPECTRAL_FROM_EIGEN_BOTH_GPU(DIRECTION1, DIRECTION2) \
+#define SPECTRAL_FROM_EIGEN_BOTH_GPU(DIRECTION1, X1, DIRECTION2, X2) \
     REAL sum1 = (REAL)0, sum2 = (REAL)0; \
     if (patIdx < PADDED_STATE_COUNT) { \
         sBuf1[patIdx][state] = SPECTRAL_FROM_EIGEN_MATRIX_##DIRECTION1(1)[patIdx * PADDED_STATE_COUNT + state]; \
@@ -325,7 +337,9 @@
     SPECTRAL_FMA(sBuf1[2][state], sQ1[patIdx][2], sum1); \
     SPECTRAL_FMA(sBuf2[2][state], sQ2[patIdx][2], sum2); \
     SPECTRAL_FMA(sBuf1[3][state], sQ1[patIdx][3], sum1); \
-    SPECTRAL_FMA(sBuf2[3][state], sQ2[patIdx][3], sum2);
+    SPECTRAL_FMA(sBuf2[3][state], sQ2[patIdx][3], sum2); \
+    sum1 += X1; \
+    sum2 += X2;
 
 /* ── Output writers ─────────────────────────────────────────────────────── */
 /* P x is computed as V (e^{Dt} (V^{-1} x)), so cancellation can leave small negative values; as the CPU's nonNegative
@@ -453,7 +467,17 @@ KW_DEVICE_FUNC void kernelSpectralBody(
 #endif
 
     SPECTRAL_EXP_BOTH_GPU(FORWARD, FORWARD)
-    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, FORWARD)   /* declares sum1, sum2 */
+#ifdef SPECTRAL_CHILD1_STATES
+    const REAL x1 = SPECTRAL_X_STATES(states1);
+#else
+    const REAL x1 = SPECTRAL_X_PARTIALS(sP1);
+#endif
+#ifdef SPECTRAL_CHILD2_STATES
+    const REAL x2 = SPECTRAL_X_STATES(states2);
+#else
+    const REAL x2 = SPECTRAL_X_PARTIALS(sP2);
+#endif
+    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, x1, FORWARD, x2)   /* declares sum1, sum2 */
 
 #ifdef SPECTRAL_USE_SCALING
     SPECTRAL_WRITE_FIXED_SCALE_GPU()
@@ -495,7 +519,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsNoScaleSpectral(
     SPECTRAL_EXP_TERMS_GPU(2)
     SPECTRAL_TO_EIGEN_BOTH_GPU(FORWARD, sP1, FORWARD, sP2)
     SPECTRAL_EXP_BOTH_GPU(FORWARD, FORWARD)
-    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, FORWARD)
+    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, SPECTRAL_X_PARTIALS(sP1), FORWARD, SPECTRAL_X_PARTIALS(sP2))
     SPECTRAL_WRITE_NO_SCALE_GPU()
 }
 
@@ -522,7 +546,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsFixedScaleSpectral(
     SPECTRAL_EXP_TERMS_GPU(2)
     SPECTRAL_TO_EIGEN_BOTH_GPU(FORWARD, sP1, FORWARD, sP2)
     SPECTRAL_EXP_BOTH_GPU(FORWARD, FORWARD)
-    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, FORWARD)
+    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, SPECTRAL_X_PARTIALS(sP1), FORWARD, SPECTRAL_X_PARTIALS(sP2))
     SPECTRAL_WRITE_FIXED_SCALE_GPU()
 }
 
@@ -551,7 +575,7 @@ KW_GLOBAL_KERNEL void kernelStatesPartialsNoScaleSpectral(
     SPECTRAL_TO_EIGEN_STATES_GPU(FORWARD, 1, states1)
     SPECTRAL_TO_EIGEN_GPU(FORWARD, 2, sP2)
     SPECTRAL_EXP_BOTH_GPU(FORWARD, FORWARD)
-    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, FORWARD)
+    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, SPECTRAL_X_STATES(states1), FORWARD, SPECTRAL_X_PARTIALS(sP2))
     SPECTRAL_WRITE_NO_SCALE_GPU()
 }
 
@@ -578,7 +602,7 @@ KW_GLOBAL_KERNEL void kernelStatesPartialsFixedScaleSpectral(
     SPECTRAL_TO_EIGEN_STATES_GPU(FORWARD, 1, states1)
     SPECTRAL_TO_EIGEN_GPU(FORWARD, 2, sP2)
     SPECTRAL_EXP_BOTH_GPU(FORWARD, FORWARD)
-    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, FORWARD)
+    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, SPECTRAL_X_STATES(states1), FORWARD, SPECTRAL_X_PARTIALS(sP2))
     SPECTRAL_WRITE_FIXED_SCALE_GPU()
 }
 
@@ -605,7 +629,7 @@ KW_GLOBAL_KERNEL void kernelStatesStatesNoScaleSpectral(
     SPECTRAL_TO_EIGEN_STATES_GPU(FORWARD, 1, states1)
     SPECTRAL_TO_EIGEN_STATES_GPU(FORWARD, 2, states2)
     SPECTRAL_EXP_BOTH_GPU(FORWARD, FORWARD)
-    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, FORWARD)
+    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, SPECTRAL_X_STATES(states1), FORWARD, SPECTRAL_X_STATES(states2))
     SPECTRAL_WRITE_NO_SCALE_GPU()
 }
 
@@ -631,7 +655,7 @@ KW_GLOBAL_KERNEL void kernelStatesStatesFixedScaleSpectral(
     SPECTRAL_TO_EIGEN_STATES_GPU(FORWARD, 1, states1)
     SPECTRAL_TO_EIGEN_STATES_GPU(FORWARD, 2, states2)
     SPECTRAL_EXP_BOTH_GPU(FORWARD, FORWARD)
-    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, FORWARD)
+    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, SPECTRAL_X_STATES(states1), FORWARD, SPECTRAL_X_STATES(states2))
     SPECTRAL_WRITE_FIXED_SCALE_GPU()
 }
 
@@ -659,7 +683,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsAutoScaleSpectral(
     SPECTRAL_EXP_TERMS_GPU(2)
     SPECTRAL_TO_EIGEN_BOTH_GPU(FORWARD, sP1, FORWARD, sP2)
     SPECTRAL_EXP_BOTH_GPU(FORWARD, FORWARD)
-    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, FORWARD)
+    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, SPECTRAL_X_PARTIALS(sP1), FORWARD, SPECTRAL_X_PARTIALS(sP2))
     SPECTRAL_WRITE_AUTO_SCALE_GPU()
 }
 
@@ -698,7 +722,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowingSpectral(
     SPECTRAL_EXP_GPU(FORWARD, 2)
     {
         REAL sibling = (REAL)0;
-        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 2, sibling)
+        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 2, sibling, SPECTRAL_X_PARTIALS(sP2))
         KW_LOCAL_FENCE;                      /* every thread has read sQ2 */
         sQ2[patIdx][state] = sibling * sP1[patIdx][state];   /* p_par ⊙ P_2 x_sib */
     }
@@ -706,7 +730,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowingSpectral(
     SPECTRAL_EXP_GPU(BACKWARD, 1)
     {
         REAL sum = (REAL)0;
-        SPECTRAL_FROM_EIGEN_GPU(BACKWARD, 1, sum)
+        SPECTRAL_FROM_EIGEN_GPU(BACKWARD, 1, sum, SPECTRAL_X_PARTIALS(sQ2))
         if (pattern < totalPatterns)
             partials3[u] = sum;
     }
@@ -734,7 +758,7 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesGrowingSpectral(
     SPECTRAL_EXP_GPU(FORWARD, 2)
     {
         REAL sibling = (REAL)0;
-        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 2, sibling)
+        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 2, sibling, SPECTRAL_X_STATES(states2))
         KW_LOCAL_FENCE;                      /* every thread has read sQ2 */
         sQ2[patIdx][state] = sibling * sP1[patIdx][state];   /* p_par ⊙ P_2 e_s */
     }
@@ -742,7 +766,7 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesGrowingSpectral(
     SPECTRAL_EXP_GPU(BACKWARD, 1)
     {
         REAL sum = (REAL)0;
-        SPECTRAL_FROM_EIGEN_GPU(BACKWARD, 1, sum)
+        SPECTRAL_FROM_EIGEN_GPU(BACKWARD, 1, sum, SPECTRAL_X_PARTIALS(sQ2))
         if (pattern < totalPatterns)
             partials3[u] = sum;
     }
@@ -769,7 +793,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowingTopSpectral(
     SPECTRAL_EXP_TERMS_GPU(2)
     SPECTRAL_TO_EIGEN_BOTH_GPU(BACKWARD, sP1, FORWARD, sP2)
     SPECTRAL_EXP_BOTH_GPU(BACKWARD, FORWARD)
-    SPECTRAL_FROM_EIGEN_BOTH_GPU(BACKWARD, FORWARD)
+    SPECTRAL_FROM_EIGEN_BOTH_GPU(BACKWARD, SPECTRAL_X_PARTIALS(sP1), FORWARD, SPECTRAL_X_PARTIALS(sP2))
     SPECTRAL_WRITE_NO_SCALE_GPU()           /* (P_1^T p_par) ⊙ (P_2 p_sib) */
 }
 
@@ -794,7 +818,7 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesGrowingTopSpectral(
     SPECTRAL_TO_EIGEN_GPU(BACKWARD, 1, sP1)
     SPECTRAL_TO_EIGEN_STATES_GPU(FORWARD, 2, states2)
     SPECTRAL_EXP_BOTH_GPU(BACKWARD, FORWARD)
-    SPECTRAL_FROM_EIGEN_BOTH_GPU(BACKWARD, FORWARD)
+    SPECTRAL_FROM_EIGEN_BOTH_GPU(BACKWARD, SPECTRAL_X_PARTIALS(sP1), FORWARD, SPECTRAL_X_STATES(states2))
     SPECTRAL_WRITE_NO_SCALE_GPU()           /* (P_1^T p_par) ⊙ (P_2 e_s) */
 }
 
@@ -816,7 +840,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowingTopRootSpectral(
     SPECTRAL_EXP_GPU(FORWARD, 2)
     {
         REAL sibling = (REAL)0;
-        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 2, sibling)
+        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 2, sibling, SPECTRAL_X_PARTIALS(sP2))
         if (pattern < totalPatterns)
             partials3[u] = sibling * sP1[patIdx][state];
     }
@@ -839,7 +863,7 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesGrowingTopRootSpectral(
     SPECTRAL_EXP_GPU(FORWARD, 2)
     {
         REAL sibling = (REAL)0;
-        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 2, sibling)
+        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 2, sibling, SPECTRAL_X_STATES(states2))
         if (pattern < totalPatterns)
             partials3[u] = sibling * sP1[patIdx][state];
     }
@@ -872,7 +896,7 @@ KW_GLOBAL_KERNEL void kernelPartialsDegree2NoScaleSpectral(
     SPECTRAL_EXP_GPU(FORWARD, 1)
     {
         REAL sum = (REAL)0;
-        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 1, sum)
+        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 1, sum, SPECTRAL_X_PARTIALS(sP1))
         if (pattern < totalPatterns)
             partials3[u] = SPECTRAL_NON_NEGATIVE(sum);
     }
@@ -896,7 +920,7 @@ KW_GLOBAL_KERNEL void kernelPartialsDegree2FixedScaleSpectral(
     SPECTRAL_EXP_GPU(FORWARD, 1)
     {
         REAL sum = (REAL)0;
-        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 1, sum)
+        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 1, sum, SPECTRAL_X_PARTIALS(sP1))
         if (pattern < totalPatterns)
             partials3[u] = SPECTRAL_NON_NEGATIVE(sum) * ((REAL)1 / sScale[patIdx]);
     }
@@ -917,7 +941,7 @@ KW_GLOBAL_KERNEL void kernelStatesDegree2NoScaleSpectral(
     SPECTRAL_EXP_GPU(FORWARD, 1)
     {
         REAL sum = (REAL)0;
-        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 1, sum)
+        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 1, sum, SPECTRAL_X_STATES(states1))
         if (pattern < totalPatterns)
             partials3[u] = SPECTRAL_NON_NEGATIVE(sum);
     }
@@ -940,7 +964,7 @@ KW_GLOBAL_KERNEL void kernelStatesDegree2FixedScaleSpectral(
     SPECTRAL_EXP_GPU(FORWARD, 1)
     {
         REAL sum = (REAL)0;
-        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 1, sum)
+        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 1, sum, SPECTRAL_X_STATES(states1))
         if (pattern < totalPatterns)
             partials3[u] = SPECTRAL_NON_NEGATIVE(sum) * ((REAL)1 / sScale[patIdx]);
     }
@@ -962,7 +986,7 @@ KW_GLOBAL_KERNEL void kernelPartialsDegree2GrowingSpectral(
     SPECTRAL_EXP_GPU(BACKWARD, 1)
     {
         REAL sum = (REAL)0;
-        SPECTRAL_FROM_EIGEN_GPU(BACKWARD, 1, sum)
+        SPECTRAL_FROM_EIGEN_GPU(BACKWARD, 1, sum, SPECTRAL_X_PARTIALS(sP1))
         if (pattern < totalPatterns)
             partials3[u] = SPECTRAL_NON_NEGATIVE(sum);
     }

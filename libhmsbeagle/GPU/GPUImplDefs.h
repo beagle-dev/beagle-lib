@@ -205,6 +205,8 @@ enum BeagleDeviceImplementationCodes {
     // helper targets for tinygrad's generated kernels).
     extern "C" __attribute__((device)) float  __ocml_exp_f32(float);
     extern "C" __attribute__((device)) double __ocml_exp_f64(double);
+    extern "C" __attribute__((device)) float  __ocml_expm1_f32(float);
+    extern "C" __attribute__((device)) double __ocml_expm1_f64(double);
     extern "C" __attribute__((device)) float  __ocml_cos_f32(float);
     extern "C" __attribute__((device)) double __ocml_cos_f64(double);
     extern "C" __attribute__((device)) float  __ocml_sin_f32(float);
@@ -217,6 +219,8 @@ enum BeagleDeviceImplementationCodes {
     extern "C" __attribute__((device)) double __ocml_round_f64(double);
     static inline __attribute__((device)) float  exp(float x) { return __ocml_exp_f32(x); }
     static inline __attribute__((device)) double exp(double x) { return __ocml_exp_f64(x); }
+    static inline __attribute__((device)) float  expm1(float x) { return __ocml_expm1_f32(x); }
+    static inline __attribute__((device)) double expm1(double x) { return __ocml_expm1_f64(x); }
     static inline __attribute__((device)) float  cos(float x) { return __ocml_cos_f32(x); }
     static inline __attribute__((device)) double cos(double x) { return __ocml_cos_f64(x); }
     static inline __attribute__((device)) float  sin(float x) { return __ocml_sin_f32(x); }
