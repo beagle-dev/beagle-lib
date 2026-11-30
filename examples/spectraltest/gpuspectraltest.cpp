@@ -819,11 +819,14 @@ int main(int argc, char** argv) {
                     deepPost.push_back(ch[k]);
                     deepPre.push_back(E + ch[k]);
                 }
-                std::vector<int> edgePost, edgePre, edgeMatrix;   // tips first, the order in which the GPU returns the edges
-                for (int n = 0; n < deepRoot; n++) { edgePost.push_back(n); edgePre.push_back(E + n); edgeMatrix.push_back(E); }
+                std::vector<int> edgePost, edgePre, edgeMatrix;   // the edges in shuffled order: tips and partials mixed
+                for (int n = 0; n < deepRoot; n++) { edgePost.push_back(n); edgeMatrix.push_back(E); }
+                std::shuffle(edgePost.begin(), edgePost.end(), deepRng);
+                std::vector<double> edgeLengths;
+                for (int n : edgePost) { edgePre.push_back(E + n); edgeLengths.push_back(deepLengths[n]); }
                 std::vector<double> differential((size_t) K * S * S);
                 for (double& x : differential) x = std::uniform_real_distribution<double>(-1.0, 1.0)(deepRng);
-                std::vector<double> deepRef, edgeRef, deepPrior;
+                std::vector<double> deepRef, edgeRef, siteRef, squareRef, crossRef, deepPrior;
                 for (int x = 0; x < K * Q; x++) deepPrior.insert(deepPrior.end(), model.pi.begin(), model.pi.begin() + S);
                 for (const int run : {0, 1, 2, 3}) {   // the reference, the CPU, the CPU with dense matrices, the GPU
                     const bool onGpu = (run == 3), reads = (run > 0);
@@ -867,19 +870,37 @@ int main(int argc, char** argv) {
                                 deepRoot, 0, (int) deepPost.size(), g.data(), NULL, NULL, reads ? NULL : preScale.data(), BEAGLE_OP_NONE);
                     ops = downBottom;
                     if (reads) for (BeagleOperation& op : ops) op.destinationScaleRead = op.child1Partials - E - D;
-                    std::vector<double> edges(deepRoot, NAN);
+                    std::vector<double> edges(deepRoot, NAN), squares(deepRoot, NAN), edgeSites((size_t) deepRoot * Q, NAN), cross(S * S, 0.0);
                     if (rc == BEAGLE_SUCCESS) rc = beagleSetPartials(inst, E + deepRoot, deepPrior.data());
                     if (rc == BEAGLE_SUCCESS)
                         rc = beagleUpdatePrePartials_v5(inst, ops.data(), (int) ops.size(), BEAGLE_OP_NONE, BEAGLE_PARTIALS_BOTTOM);
                     if (rc == BEAGLE_SUCCESS) rc = beagleSetDifferentialMatrix(inst, E, differential.data());
                     if (rc == BEAGLE_SUCCESS)
                         rc = beagleCalculateEdgeDerivatives(inst, edgePost.data(), edgePre.data(), edgeMatrix.data(), &zero, deepRoot,
-                                                            NULL, edges.data(), NULL);
+                                                            edgeSites.data(), edges.data(), squares.data());
+                    if (rc == BEAGLE_SUCCESS)
+                        rc = beagleCalculateCrossProductDerivative(inst, edgePost.data(), edgePre.data(), &zero, &zero, edgeLengths.data(),
+                                                                   deepRoot, cross.data(), NULL);
+                    // a call of one edge: a tip's, and an internal one's
+                    double alone[2] = {NAN, NAN};
+                    const int tip = (int) (std::find_if(edgePost.begin(), edgePost.end(), [&](int n) { return n < D; }) - edgePost.begin());
+                    const int inner = (int) (std::find_if(edgePost.begin(), edgePost.end(), [&](int n) { return n >= D; }) - edgePost.begin());
+                    for (int e = 0; e < 2 && rc == BEAGLE_SUCCESS; e++)
+                        rc = beagleCalculateEdgeDerivatives(inst, &edgePost[e ? inner : tip], &edgePre[e ? inner : tip], edgeMatrix.data(), &zero, 1,
+                                                            NULL, &alone[e], NULL);
                     const std::string where = onGpu ? "" : run == 1 ? " (CPU)" : " (CPU, dense)";
                     if (run == 0) {
                         deepRef = g;
                         edgeRef = edges;
+                        siteRef = edgeSites;
+                        squareRef = squares;
+                        crossRef = cross;
                     } else {
+                        const std::vector<double> aloneRef = {edgeRef[tip], edgeRef[inner]}, aloneOut = {alone[0], alone[1]};
+                        record("deep tree, edge derivatives alone" + where, rc == BEAGLE_SUCCESS ? relativeError(aloneOut, aloneRef, 0) : INFINITY);
+                        record("deep tree, edge site derivatives" + where, rc == BEAGLE_SUCCESS ? relativeError(edgeSites, siteRef, 0) : INFINITY);
+                        record("deep tree, edge squares" + where, rc == BEAGLE_SUCCESS ? relativeError(squares, squareRef, 0) : INFINITY);
+                        record("deep tree, cross products" + where, rc == BEAGLE_SUCCESS ? relativeError(cross, crossRef, 0) : INFINITY);
                         record("deep tree, TOP reads the factors" + where, rc == BEAGLE_SUCCESS ? relativeError(g, deepRef, 0) : INFINITY);
                         record("deep tree, edge derivatives" + where, rc == BEAGLE_SUCCESS ? relativeError(edges, edgeRef, 0) : INFINITY);
                     }
