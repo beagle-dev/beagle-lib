@@ -4,7 +4,9 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowing(KW_GLOBAL_VAR REAL* KW_RESTR
                                                     KW_GLOBAL_VAR REAL* KW_RESTRICT partials3,
                                                     KW_GLOBAL_VAR REAL* KW_RESTRICT matrices1,
                                                     KW_GLOBAL_VAR REAL* KW_RESTRICT matrices2,
-                                                    int totalPatterns) {
+                                                    KW_GLOBAL_VAR REAL* KW_RESTRICT scalingFactors,
+                                                    int totalPatterns,
+                                                    int fixedScale) {
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     todo(); // TODO
 #else // GPU implementation
@@ -25,7 +27,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowing(KW_GLOBAL_VAR REAL* KW_RESTR
     /* copy PADDED_STATE_COUNT*PATTERN_BLOCK_SIZE lengthed partials */
     /* These are all coherent global memory reads; checked in Profiler */
     if (pattern < totalPatterns) {
-        sPartials1[patIdx][state] = partials1[y + state];
+        sPartials1[patIdx][state] = partials1[y + state] * GROWING_SCALE_GPU(pattern);
         sPartials2[patIdx][state] = partials2[y + state];
     } else {
         sPartials1[patIdx][state] = 0;
@@ -87,7 +89,9 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesGrowing(KW_GLOBAL_VAR REAL* KW_RESTRIC
                                                   KW_GLOBAL_VAR REAL* KW_RESTRICT partials3,
                                                   KW_GLOBAL_VAR REAL* KW_RESTRICT matrices1,
                                                   KW_GLOBAL_VAR REAL* KW_RESTRICT matrices2,
-                                                  int totalPatterns) {
+                                                  KW_GLOBAL_VAR REAL* KW_RESTRICT scalingFactors,
+                                                  int totalPatterns,
+                                                  int fixedScale) {
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     todo(); // TODO
 #else // GPU implementation
@@ -105,7 +109,7 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesGrowing(KW_GLOBAL_VAR REAL* KW_RESTRIC
     /* copy PADDED_STATE_COUNT*PATTERN_BLOCK_SIZE lengthed partials */
     /* These are all coherent global memory reads; checked in Profiler */
     if (pattern < totalPatterns) {
-        sPartials1[patIdx][state] = partials1[y + state];
+        sPartials1[patIdx][state] = partials1[y + state] * GROWING_SCALE_GPU(pattern);
     } else {
         sPartials1[patIdx][state] = 0;
     }

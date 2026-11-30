@@ -1065,6 +1065,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::createInstance(int tipCount,
     } else {
         kFlags |= BEAGLE_FLAG_SCALING_MANUAL;
         kFlags |= BEAGLE_FLAG_SCALERS_RAW;
+        kFlags |= BEAGLE_FLAG_PREORDER_SCALE_READ;
     }
 
     if (preferenceFlags & BEAGLE_FLAG_EIGEN_COMPLEX || requirementFlags & BEAGLE_FLAG_EIGEN_COMPLEX) {
@@ -6731,14 +6732,19 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::upPrePartialsBottom(bool byPartition,
         GPUPtr tipStates1 = dStates[child1Index];
         GPUPtr tipStates2 = dStates[child2Index];
 
+        const bool fixedScale = (kFlags & BEAGLE_FLAG_PREORDER_SCALE_READ) && readScalingIndex >= 0;
+        GPUPtr scalingFactors = fixedScale ? dScalingFactors[readScalingIndex] : partials1;   // never read without
+
         if (tipStates2 != 0) {
             kernels->PartialsStatesGrowing(partials1, tipStates2, partials3,
                                            matrices1, matrices2,
+                                           scalingFactors, fixedScale,
                                            kPaddedPatternCount, kCategoryCount,
                                            sizeof(Real));
         } else {
             kernels->PartialsPartialsGrowing(partials1, partials2, partials3,
                                              matrices1, matrices2,
+                                             scalingFactors, fixedScale,
                                              kPaddedPatternCount, kCategoryCount,
                                              sizeof(Real));
         }

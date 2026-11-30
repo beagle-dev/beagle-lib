@@ -811,6 +811,9 @@ int BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::upPrePartialsImpl(
                                         startPattern, endPattern, currentPartition);
         }
 
+        if ((kFlags & BEAGLE_FLAG_PREORDER_SCALE_READ) && readScalingIndex >= 0)
+            this->divideByScaleFactors(destPartials, gScaleBuffers[readScalingIndex], startPattern, endPattern);
+
         if (kUseSpectralCache) {
             setOpContext(currentPartition, nullptr);
             bumpPartials(parIndex, byPartition ? currentPartition : -1);
