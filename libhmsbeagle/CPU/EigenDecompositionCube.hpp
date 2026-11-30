@@ -267,7 +267,7 @@ void EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatrices(
                 for (int l = 0; l < kCategoryCount; l++) {
 
                     for (int i = 0; i < kStateCount; i++) {
-                        matrixTmp[i] = static_cast<REALTYPE>(exp(gEigenValues[eigenIndex][i] * ((REALTYPE)edgeLengths[u] * categoryRates[l])));
+                        matrixTmp[i] = static_cast<REALTYPE>(expm1(gEigenValues[eigenIndex][i] * ((REALTYPE)edgeLengths[u] * categoryRates[l])));
                     }
 
                     REALTYPE* tmpCMatrices = gCMatrices[eigenIndex];
@@ -291,6 +291,7 @@ void EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatrices(
 							sum += *tmpCMatrices++ * matrixTmp[k];
 						}
 #endif
+                            if (i == j) sum += 1;
                             if (sum > 0)
                                 transitionMat[n] = sum;
                             else
@@ -322,8 +323,9 @@ void EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatrices(
 
                     for (int i = 0; i < kStateCount; i++) {
                         REALTYPE scaledEigenValue = gEigenValues[eigenIndex][i] * ((REALTYPE)categoryRates[l]);
-                        matrixTmp[i] = exp(scaledEigenValue * ((REALTYPE)edgeLengths[u]));
-                        firstDerivTmp[i] = scaledEigenValue * matrixTmp[i];
+                        const REALTYPE expTmp = exp(scaledEigenValue * ((REALTYPE)edgeLengths[u]));
+                        matrixTmp[i] = expm1(scaledEigenValue * ((REALTYPE)edgeLengths[u]));
+                        firstDerivTmp[i] = scaledEigenValue * expTmp;
                     }
 
                     int m = 0;
@@ -336,6 +338,7 @@ void EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatrices(
                                 sumD1 += gCMatrices[eigenIndex][m] * firstDerivTmp[k];
                                 m++;
                             }
+                            if (i == j) sum += 1;
                             if (sum > 0)
                                 transitionMat[n] = sum;
                             else
@@ -361,8 +364,9 @@ void EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatrices(
 
                     for (int i = 0; i < kStateCount; i++) {
                         REALTYPE scaledEigenValue = gEigenValues[eigenIndex][i] * ((REALTYPE)categoryRates[l]);
-                        matrixTmp[i] = exp(scaledEigenValue * ((REALTYPE)edgeLengths[u]));
-                        firstDerivTmp[i] = scaledEigenValue * matrixTmp[i];
+                        const REALTYPE expTmp = exp(scaledEigenValue * ((REALTYPE)edgeLengths[u]));
+                        matrixTmp[i] = expm1(scaledEigenValue * ((REALTYPE)edgeLengths[u]));
+                        firstDerivTmp[i] = scaledEigenValue * expTmp;
                         secondDerivTmp[i] = scaledEigenValue * firstDerivTmp[i];
                     }
 
@@ -378,6 +382,7 @@ void EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatrices(
                                 sumD2 += gCMatrices[eigenIndex][m] * secondDerivTmp[k];
                                 m++;
                             }
+                            if (i == j) sum += 1;
                             if (sum > 0)
                                 transitionMat[n] = sum;
                             else
@@ -441,7 +446,7 @@ void EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatricesW
 			for (int l = 0; l < kCategoryCount; l++) {
 				
                 for (int i = 0; i < kStateCount; i++) {
-					matrixTmp[i] = exp(gEigenValues[eigenIndices[l]][i] * ((REALTYPE)edgeLengths[u]));
+					matrixTmp[i] = expm1(gEigenValues[eigenIndices[l]][i] * ((REALTYPE)edgeLengths[u]));
                 }
 				
                 REALTYPE* tmpCMatrices = gCMatrices[eigenIndices[l]];
@@ -465,6 +470,7 @@ void EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatricesW
 							sum += *tmpCMatrices++ * matrixTmp[k];
 						}
 #endif						
+						if (i == j) sum += 1;
 						if (sum > 0)
 							transitionMat[n] = sum;
 						else
@@ -496,8 +502,9 @@ if (T_PAD != 0) {
 				
 				for (int i = 0; i < kStateCount; i++) {
 					REALTYPE scaledEigenValue = gEigenValues[eigenIndices[l]][i];
-					matrixTmp[i] = exp(scaledEigenValue * ((REALTYPE)edgeLengths[u]));
-					firstDerivTmp[i] = scaledEigenValue * matrixTmp[i];
+					const REALTYPE expTmp = exp(scaledEigenValue * ((REALTYPE)edgeLengths[u]));
+					matrixTmp[i] = expm1(scaledEigenValue * ((REALTYPE)edgeLengths[u]));
+					firstDerivTmp[i] = scaledEigenValue * expTmp;
 				}
 				
 				int m = 0;
@@ -510,6 +517,7 @@ if (T_PAD != 0) {
 							sumD1 += gCMatrices[eigenIndices[l]][m] * firstDerivTmp[k];
 							m++;
 						}
+						if (i == j) sum += 1;
 						if (sum > 0)
 							transitionMat[n] = sum;
 						else
@@ -535,8 +543,9 @@ if (T_PAD != 0) {
 				
 				for (int i = 0; i < kStateCount; i++) {
 					REALTYPE scaledEigenValue = gEigenValues[eigenIndices[l]][i];
-					matrixTmp[i] = exp(scaledEigenValue * ((REALTYPE)edgeLengths[u]));
-					firstDerivTmp[i] = scaledEigenValue * matrixTmp[i];
+					const REALTYPE expTmp = exp(scaledEigenValue * ((REALTYPE)edgeLengths[u]));
+					matrixTmp[i] = expm1(scaledEigenValue * ((REALTYPE)edgeLengths[u]));
+					firstDerivTmp[i] = scaledEigenValue * expTmp;
 					secondDerivTmp[i] = scaledEigenValue * firstDerivTmp[i];
 				}
 				
@@ -552,6 +561,7 @@ if (T_PAD != 0) {
 							sumD2 += gCMatrices[eigenIndices[l]][m] * secondDerivTmp[k];
 							m++;
 						}
+						if (i == j) sum += 1;
 						if (sum > 0)
 							transitionMat[n] = sum;
 						else

@@ -16,7 +16,11 @@
  * pair's first imaginary part reversed (with the matching eigenvectors) and under a diagonal similarity, so that
  * P^T x differs from P x.
  *
- * usage: gpuspectraltest [--states S ...] [--patterns P] [--scale x] [--resource r] [--tolerance t] [--single]
+ * --dense: the same on a GPU instance with dense transition matrices (TOP pre-order as pruning operations, the adjoint from the
+ * eigen decomposition), on a tree without degree-2 nodes, which such instances refuse. --fused: the fused implementation
+ * (BEAGLE_FLAG_PARALLELOPS_FUSED), spectral or dense, on the same tree. Both also run the whole traversals in one call each.
+ *
+ * usage: gpuspectraltest [--states S ...] [--patterns P] [--scale x] [--resource r] [--tolerance t] [--single] [--dense] [--fused]
  * --patterns: P site patterns (default 37); at most 4 runs the GPU's low-rank adjoint (ADJOINT_LOWRANK_MAX_PATTERNS).
  * --single: single precision on a resource that offers double. Prints SKIP and exits 77 when no GPU resource offers the
  * spectral representation (or --resource names one that does not); a failed GPU instance on such a resource is a FAIL.
@@ -210,10 +214,19 @@ struct Tree {
     std::vector<double> lengths;
 };
 
+// Without degree-2 nodes (--dense)
+Tree binaryTree() {
+    Tree t;
+    t.nodes = 15;
+    t.root = 14;
+    t.children = {{}, {}, {}, {}, {}, {}, {}, {}, {0, 1}, {2, 3}, {8, 9}, {5, 6}, {4, 11}, {10, 12}, {13, 7}};
+    return t;
+}
+
 // The first 15 lengths, drawn first as before the tree had degree-2 nodes; moreLengths draws the other two after the
 // models, so the tips, the prior and the models are drawn as before
-Tree randomLengths(std::mt19937& rng, double scale) {
-    Tree t;
+Tree randomLengths(std::mt19937& rng, double scale, bool dense) {
+    Tree t = dense ? binaryTree() : Tree();
     for (int n = 0; n < 15; n++) t.lengths.push_back(scale * std::uniform_real_distribution<double>(0.1, 0.5)(rng));
     return t;
 }
@@ -234,7 +247,7 @@ int main(int argc, char** argv) {
     std::vector<int> stateCounts;
     double scale = 10.0, tolerance = -1.0;
     int gpuResource = -1, patterns = 37;
-    bool single = false;
+    bool single = false, dense = false, fused = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--states")) { while (i + 1 < argc && argv[i + 1][0] != '-') stateCounts.push_back(atoi(argv[++i])); }
         else if (!strcmp(argv[i], "--patterns") && i + 1 < argc) patterns = atoi(argv[++i]);
@@ -242,19 +255,23 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--resource") && i + 1 < argc) gpuResource = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--tolerance") && i + 1 < argc) tolerance = atof(argv[++i]);
         else if (!strcmp(argv[i], "--single")) single = true;
-        else { fprintf(stderr, "usage: gpuspectraltest [--states S ...] [--patterns P] [--scale x] [--resource r] [--tolerance t] [--single]\n"); return 2; }
+        else if (!strcmp(argv[i], "--dense")) dense = true;
+        else if (!strcmp(argv[i], "--fused")) fused = true;
+        else { fprintf(stderr, "usage: gpuspectraltest [--states S ...] [--patterns P] [--scale x] [--resource r] [--tolerance t] [--single] [--dense] [--fused]\n"); return 2; }
     }
     // padded 4, 16, 64, 80, 192 and 256: the last two above the adjoint kernel's 128 threads
     if (stateCounts.empty()) stateCounts = {4, 17, 61, 70, 150, 256};
 
     BeagleResourceList* resources = beagleGetResourceList();
-    const long long gpuSpectral = BEAGLE_FLAG_PROCESSOR_GPU | BEAGLE_FLAG_SPECTRAL_REPRESENTATION;
+    const bool binary = dense || fused;   // a tree without degree-2 nodes
+    const long long gpuSpectral = BEAGLE_FLAG_PROCESSOR_GPU | (dense ? 0 : BEAGLE_FLAG_SPECTRAL_REPRESENTATION) |
+                                  (fused ? BEAGLE_FLAG_PARALLELOPS_FUSED : 0);
     if (gpuResource < 0)   // the first GPU resource that offers the spectral representation
         for (int r = 0; r < resources->length && gpuResource < 0; r++)
             if ((resources->list[r].supportFlags & gpuSpectral) == gpuSpectral) gpuResource = r;
     if (gpuResource < 0 || gpuResource >= resources->length ||
         (resources->list[gpuResource].supportFlags & gpuSpectral) != gpuSpectral) {
-        printf("SKIP: no GPU resource with the spectral representation\n");
+        printf("SKIP: no GPU resource with the %s\n", binary ? "implementation asked for" : "spectral representation");
         return 77;
     }
     const bool gpuDouble = !single && (resources->list[gpuResource].supportFlags & BEAGLE_FLAG_PRECISION_DOUBLE);
@@ -282,7 +299,7 @@ int main(int argc, char** argv) {
 
     for (const int S : stateCounts) {
         std::mt19937 rng(S);
-        Tree tree = randomLengths(rng, scale);
+        Tree tree = randomLengths(rng, scale, binary);
         const int M = tree.nodes, root = tree.root;
         std::vector<std::vector<int>> states(N, std::vector<int>(C));
         for (auto& tip : states) for (int k = 0; k < C; k++) // every 11th pattern missing, or the last of 2 to 5
@@ -291,7 +308,9 @@ int main(int argc, char** argv) {
         for (auto& x : prior) x = std::uniform_real_distribution<double>(0.5, 1.5)(rng);
 
         const Model circ = circulant(rng, S);
-        const std::vector<Model> models = {reversible(rng, S), circ, skewed(flipped(circ, S), rng, S)};
+        // dense instances give a missing tip the partial 1, which is a row's sum only for a stochastic matrix: no skewed model
+        std::vector<Model> models = {reversible(rng, S), circ, flipped(circ, S)};
+        if (!dense) models[2] = skewed(models[2], rng, S);
         moreLengths(tree, rng, scale);
 
         // buffers: post-order 0..M-1, BOTTOM pre-order M..2M-1, TOP pre-order 2M..3M-1; the ones-and-identity encoding
@@ -345,7 +364,8 @@ int main(int argc, char** argv) {
             auto create = [&](bool gpu, std::string& name, long long scaling = BEAGLE_FLAG_SCALING_MANUAL,
                               long long scalers = BEAGLE_FLAG_SCALERS_RAW) -> int {
                 const long long flags = (model.complex ? BEAGLE_FLAG_EIGEN_COMPLEX : BEAGLE_FLAG_EIGEN_REAL) |
-                                   BEAGLE_FLAG_SPECTRAL_REPRESENTATION | BEAGLE_FLAG_PREORDER_TRANSPOSE_AUTO |
+                                   (gpu && dense ? 0 : BEAGLE_FLAG_SPECTRAL_REPRESENTATION) | (gpu && fused ? BEAGLE_FLAG_PARALLELOPS_FUSED : 0) |
+                                   BEAGLE_FLAG_PREORDER_TRANSPOSE_AUTO |
                                    (gpu ? BEAGLE_FLAG_PROCESSOR_GPU : BEAGLE_FLAG_PROCESSOR_CPU) |
                                    (gpu && !gpuDouble ? BEAGLE_FLAG_PRECISION_SINGLE : BEAGLE_FLAG_PRECISION_DOUBLE);
                 int resource = gpu ? gpuResource : 0;
@@ -397,7 +417,7 @@ int main(int argc, char** argv) {
 
             const int gpu = create(true, gpuName);
             if (gpu < 0) {   // the resource offers spectral, so this is a failure, not a skip
-                printf("FAIL: no spectral instance on resource %d (%d)\n", gpuResource, gpu);
+                printf("FAIL: no %s instance on resource %d (%d)\n", fused ? "fused" : dense ? "standard" : "spectral", gpuResource, gpu);
                 return 1;
             }
             // a NaN fill of each tested destination: an operation that did not run then reads as an infinite error
@@ -455,6 +475,7 @@ int main(int argc, char** argv) {
             }
             // root copies (op[4] = BEAGLE_OP_NONE, no sibling): exactly the tested instance's own source buffer
             for (const bool isTop : {true, false}) {
+                if (binary) break;   // degree 2
                 const int source = isTop ? 2 * M + root : M + root;
                 const BeagleOperation copy = {COPY, BEAGLE_OP_NONE, BEAGLE_OP_NONE, source, BEAGLE_OP_NONE,
                                               BEAGLE_OP_NONE, BEAGLE_OP_NONE};
@@ -470,6 +491,23 @@ int main(int argc, char** argv) {
             rc = beagleCalculateAdjointDerivative(gpu, branches.data(), 0, 0, root, 0, (int) branches.size(),
                                                   gpuGradient.data(), NULL);
             record("adjoint gradient", rc == BEAGLE_SUCCESS ? relativeError(gpuGradient, cpuGradient, 0) : INFINITY);
+            if (binary) {   // the whole traversals, one call each, then the adjoint from their own partials
+                for (int b = N; b < 3 * M; b++) poison(gpu, b);
+                beagleSetPartials(gpu, M + root, prior.data());
+                beagleSetPartials(gpu, 2 * M + root, prior.data());
+                rc = beagleUpdatePartials(gpu, post.data(), (int) post.size(), BEAGLE_OP_NONE);
+                rc |= beagleUpdatePrePartials_v5(gpu, bottom.data(), (int) bottom.size(), BEAGLE_OP_NONE, BEAGLE_PARTIALS_BOTTOM);
+                rc |= beagleUpdatePrePartials_v5(gpu, top.data(), (int) top.size(), BEAGLE_OP_NONE, BEAGLE_PARTIALS_TOP);
+                for (const auto* ops : {&post, &bottom, &top})
+                    for (auto& op : *ops)
+                        record(ops == &post ? "post-order, one call" : ops == &bottom ? "BOTTOM, one call" : "TOP, one call",
+                               rc == BEAGLE_SUCCESS ? relativeError(partials(gpu, op.destinationPartials),
+                                                                    ref[op.destinationPartials], S) : INFINITY);
+                std::fill(gpuGradient.begin(), gpuGradient.end(), NAN);
+                rc |= beagleCalculateAdjointDerivative(gpu, branches.data(), 0, 0, root, 0, (int) branches.size(),
+                                                       gpuGradient.data(), NULL);
+                record("adjoint gradient, one call each", rc == BEAGLE_SUCCESS ? relativeError(gpuGradient, cpuGradient, 0) : INFINITY);
+            }
             // the same on a new instance, whose padded patterns (at 4 states, C = 37 is padded to 40) beagleSetPartials
             // copies from a partials cache: zero at the root, before any beagleGetPartials, so its padded site
             // likelihoods are 0, and not zero in the TOP buffers, after reading a post-order operation's output.
@@ -581,6 +619,7 @@ int main(int argc, char** argv) {
             if (&model == &models.front())
                 for (const bool onesEncoding : {false, true})
                 for (const long long scaling : {BEAGLE_FLAG_SCALING_ALWAYS, BEAGLE_FLAG_SCALING_AUTO}) {
+                    if (dense && fused) break;   // MANUAL only
                     std::string name;
                     const int scaled = create(true, name, scaling);
                     const int rootBuffer = onesEncoding ? shift(root) : root;
@@ -699,6 +738,36 @@ int main(int argc, char** argv) {
                     record(prefix + "uncorrected misses",
                            computed && relativeError(uncorrected, cpuGradient, 0) > 0.1 ? 0.0 : INFINITY);
                     record(prefix + "all NONE as none", computed ? relativeError(allNone, uncorrected, 0) : INFINITY);
+                    if (scalers == BEAGLE_FLAG_SCALERS_RAW) {   // the TOP pre-order divided by the parents' factors (read as raw)
+                        std::vector<BeagleOperation> readTop = top;
+                        for (BeagleOperation& op : readTop) op.destinationScaleRead = op.child1Partials - 2 * M - N;
+                        if (rc == BEAGLE_SUCCESS)
+                            rc = beagleUpdatePrePartials_v5(inst, readTop.data(), (int) readTop.size(), BEAGLE_OP_NONE,
+                                                            BEAGLE_PARTIALS_TOP);
+                        const std::vector<double> read = adjoint(count, NULL, NULL, BEAGLE_OP_NONE);
+                        record(prefix + "TOP reads the factors", rc == BEAGLE_SUCCESS ? relativeError(read, cpuGradient, 0) : INFINITY);
+                        // BOTTOM: at every node, its post-order and pre-order partials together are the root's scaled likelihoods
+                        std::vector<BeagleOperation> readBottom = bottom;
+                        for (BeagleOperation& op : readBottom) op.destinationScaleRead = op.child1Partials - M - N;
+                        if (rc == BEAGLE_SUCCESS) rc = beagleSetPartials(inst, M + root, prior.data());
+                        if (rc == BEAGLE_SUCCESS)
+                            rc = beagleUpdatePrePartials_v5(inst, readBottom.data(), (int) readBottom.size(), BEAGLE_OP_NONE,
+                                                            BEAGLE_PARTIALS_BOTTOM);
+                        auto likelihoods = [&](int n) {
+                            const std::vector<double> below = n < N ? std::vector<double>() : partials(inst, n), above = partials(inst, M + n);
+                            std::vector<double> sites(C, 0.0);
+                            for (int l = 0; l < K; l++) for (int k = 0; k < C; k++) for (int i = 0; i < S; i++) {
+                                const size_t u = ((size_t) l * C + k) * S + i;
+                                const double x = n >= N ? below[u] : states[n][k] == S || states[n][k] == i ? 1.0 : 0.0;
+                                sites[k] += weights[l] * above[u] * x;
+                            }
+                            return sites;
+                        };
+                        const std::vector<double> atRoot = rc == BEAGLE_SUCCESS ? likelihoods(root) : std::vector<double>(C, NAN);
+                        for (int n = 0; n < M; n++)
+                            if (n != root)
+                                record(prefix + "BOTTOM reads the factors", rc == BEAGLE_SUCCESS ? relativeError(likelihoods(n), atRoot, 1) : INFINITY);
+                    }
                     if (!onGpu) cpuHalf = halfBeast;
                     else record(prefix + "half the branches", computed ? relativeError(halfBeast, cpuHalf, 0) : INFINITY);
                     // the GPU refuses a real index under AUTO (char exponents) and one past its scale buffers
@@ -720,6 +789,131 @@ int main(int argc, char** argv) {
                         record("rescaled adjoint: refused past the buffers, and under AUTO",
                                rcRange == BEAGLE_ERROR_OUT_OF_RANGE && rcAuto == BEAGLE_ERROR_NO_IMPLEMENTATION ?
                                0.0 : INFINITY);
+                    }
+                    if (inst >= 0) beagleFinalizeInstance(inst);
+                }
+            }
+
+            // a deep tree (a caterpillar), where single precision needs the TOP pre-order divided by the parents' factors: an
+            // unscaled pre-order partial underflows well before the root's far end. On the CPU (double) and the GPU, against
+            // the CPU's unscaled TOP pre-order with BEAST's scale indices
+            if (S <= 80) {
+                const int D = 120, E = 2 * D - 1, deepRoot = E - 1, Q = C;
+                std::mt19937 deepRng(S);
+                std::vector<std::vector<int>> deepStates(D, std::vector<int>(Q));
+                for (auto& tip : deepStates) for (int& x : tip) x = std::uniform_int_distribution<int>(0, S - 1)(deepRng);
+                std::vector<int> deepMatrices;
+                std::vector<double> deepLengths, ones(Q, 1.0);
+                for (int n = 0; n < deepRoot; n++) {
+                    deepMatrices.push_back(n);
+                    deepLengths.push_back(0.1 * scale * std::uniform_real_distribution<double>(0.1, 0.5)(deepRng));
+                }
+                // post-order n, TOP and then BOTTOM E + n; node n writes scale buffer n - D. Matrix E: an arbitrary differential matrix
+                std::vector<BeagleOperation> up, down, downBottom;
+                for (int n = D; n < E; n++) up.push_back({n, n - D, BEAGLE_OP_NONE, n == D ? 0 : n - 1, n == D ? 0 : n - 1, n - D + 1, n - D + 1});
+                std::vector<int> deepPost, deepPre, deepNeg(E, BEAGLE_OP_NONE);
+                for (int n = deepRoot; n >= D; n--) for (int k = 0; k < 2; k++) {
+                    const int ch[2] = {up[n - D].child1Partials, up[n - D].child2Partials};
+                    down.push_back({E + ch[k], BEAGLE_OP_NONE, BEAGLE_OP_NONE, E + n, n == deepRoot ? BEAGLE_OP_NONE : n, ch[1 - k], ch[1 - k]});
+                    downBottom.push_back({E + ch[k], BEAGLE_OP_NONE, BEAGLE_OP_NONE, E + n, ch[k], ch[1 - k], ch[1 - k]});
+                    deepPost.push_back(ch[k]);
+                    deepPre.push_back(E + ch[k]);
+                }
+                std::vector<int> edgePost, edgePre, edgeMatrix;   // the edges in shuffled order: tips and partials mixed
+                for (int n = 0; n < deepRoot; n++) { edgePost.push_back(n); edgeMatrix.push_back(E); }
+                std::shuffle(edgePost.begin(), edgePost.end(), deepRng);
+                std::vector<double> edgeLengths;
+                for (int n : edgePost) { edgePre.push_back(E + n); edgeLengths.push_back(deepLengths[n]); }
+                std::vector<double> differential((size_t) K * S * S);
+                for (double& x : differential) x = std::uniform_real_distribution<double>(-1.0, 1.0)(deepRng);
+                std::vector<double> deepRef, edgeRef, siteRef, squareRef, crossRef, deepPrior;
+                for (int x = 0; x < K * Q; x++) deepPrior.insert(deepPrior.end(), model.pi.begin(), model.pi.begin() + S);
+                for (const int run : {0, 1, 2, 3}) {   // the reference, the CPU, the CPU with dense matrices, the GPU
+                    const bool onGpu = (run == 3), reads = (run > 0);
+                    const long long flags = (model.complex ? BEAGLE_FLAG_EIGEN_COMPLEX : BEAGLE_FLAG_EIGEN_REAL) |
+                                       (run == 2 || (onGpu && dense) ? 0 : BEAGLE_FLAG_SPECTRAL_REPRESENTATION) | (onGpu && fused ? BEAGLE_FLAG_PARALLELOPS_FUSED : 0) |
+                                       BEAGLE_FLAG_PREORDER_TRANSPOSE_AUTO | (onGpu ? BEAGLE_FLAG_PROCESSOR_GPU : BEAGLE_FLAG_PROCESSOR_CPU) |
+                                       (onGpu && !gpuDouble ? BEAGLE_FLAG_PRECISION_SINGLE : BEAGLE_FLAG_PRECISION_DOUBLE);
+                    int resource = onGpu ? gpuResource : 0;
+                    BeagleInstanceDetails details;
+                    const int inst = beagleCreateInstance(D, 2 * E, D, S, Q, 1, E + 1, K, D + E, &resource, 1,
+                                                          BEAGLE_FLAG_SCALERS_RAW | BEAGLE_FLAG_SCALING_MANUAL, flags, &details);
+                    int rc = inst < 0 ? inst : BEAGLE_SUCCESS;
+                    if (rc == BEAGLE_SUCCESS && !(details.flags & BEAGLE_FLAG_PREORDER_SCALE_READ)) rc = BEAGLE_ERROR_NO_IMPLEMENTATION;
+                    for (int t = 0; t < D && rc == BEAGLE_SUCCESS; t++) rc = beagleSetTipStates(inst, t, deepStates[t].data());
+                    if (rc == BEAGLE_SUCCESS) {
+                        beagleSetCategoryRates(inst, rates);
+                        beagleSetPatternWeights(inst, ones.data());
+                        beagleSetStateFrequencies(inst, 0, model.pi.data());
+                        beagleSetCategoryWeights(inst, 0, weights);
+                        beagleSetEigenDecomposition(inst, 0, model.evec.data(), model.ivec.data(), model.eval.data());
+                        rc = beagleUpdateTransitionMatrices(inst, 0, deepMatrices.data(), NULL, NULL, deepLengths.data(), deepRoot);
+                    }
+                    std::vector<BeagleOperation> ops = down;
+                    if (reads) for (BeagleOperation& op : ops) op.destinationScaleRead = op.child1Partials - E - D;
+                    if (rc == BEAGLE_SUCCESS) rc = beagleUpdatePartials(inst, up.data(), (int) up.size(), BEAGLE_OP_NONE);
+                    if (rc == BEAGLE_SUCCESS) rc = beagleSetPartials(inst, E + deepRoot, deepPrior.data());
+                    if (rc == BEAGLE_SUCCESS)
+                        rc = beagleUpdatePrePartials_v5(inst, ops.data(), (int) ops.size(), BEAGLE_OP_NONE, BEAGLE_PARTIALS_TOP);
+                    std::vector<int> preScale;
+                    for (const BeagleOperation& op : down) {   // BEAST's indices, for the reference
+                        const int c = op.destinationPartials - E, n = op.child1Partials - E, parentScale = n - D;
+                        deepNeg[c] = D + c;
+                        preScale.push_back(D + c);
+                        if (reads || rc != BEAGLE_SUCCESS) continue;
+                        rc = n == deepRoot ? beagleResetScaleFactors(inst, D + c) : beagleCopyScaleFactors(inst, D + c, deepNeg[n]);
+                        if (rc == BEAGLE_SUCCESS) rc = beagleRemoveScaleFactors(inst, &parentScale, 1, D + c);
+                    }
+                    std::vector<double> g(S * S, NAN);
+                    if (rc == BEAGLE_SUCCESS)
+                        rc = beagleCalculateAdjointCrossProductDerivative(inst, deepPost.data(), deepPre.data(), deepPost.data(), &zero, &zero,
+                                deepRoot, 0, (int) deepPost.size(), g.data(), NULL, NULL, reads ? NULL : preScale.data(), BEAGLE_OP_NONE);
+                    ops = downBottom;
+                    if (reads) for (BeagleOperation& op : ops) op.destinationScaleRead = op.child1Partials - E - D;
+                    std::vector<double> edges(deepRoot, NAN), squares(deepRoot, NAN), edgeSites((size_t) deepRoot * Q, NAN), cross(S * S, 0.0);
+                    if (rc == BEAGLE_SUCCESS) rc = beagleSetPartials(inst, E + deepRoot, deepPrior.data());
+                    if (rc == BEAGLE_SUCCESS)
+                        rc = beagleUpdatePrePartials_v5(inst, ops.data(), (int) ops.size(), BEAGLE_OP_NONE, BEAGLE_PARTIALS_BOTTOM);
+                    if (rc == BEAGLE_SUCCESS) rc = beagleSetDifferentialMatrix(inst, E, differential.data());
+                    if (rc == BEAGLE_SUCCESS)
+                        rc = beagleCalculateEdgeDerivatives(inst, edgePost.data(), edgePre.data(), edgeMatrix.data(), &zero, deepRoot,
+                                                            edgeSites.data(), edges.data(), squares.data());
+                    if (rc == BEAGLE_SUCCESS)
+                        rc = beagleCalculateCrossProductDerivative(inst, edgePost.data(), edgePre.data(), &zero, &zero, edgeLengths.data(),
+                                                                   deepRoot, cross.data(), NULL);
+                    // a call of one edge: a tip's, and an internal one's
+                    double alone[2] = {NAN, NAN};
+                    const int tip = (int) (std::find_if(edgePost.begin(), edgePost.end(), [&](int n) { return n < D; }) - edgePost.begin());
+                    const int inner = (int) (std::find_if(edgePost.begin(), edgePost.end(), [&](int n) { return n >= D; }) - edgePost.begin());
+                    for (int e = 0; e < 2 && rc == BEAGLE_SUCCESS; e++)
+                        rc = beagleCalculateEdgeDerivatives(inst, &edgePost[e ? inner : tip], &edgePre[e ? inner : tip], edgeMatrix.data(), &zero, 1,
+                                                            NULL, &alone[e], NULL);
+                    // the sums without the sites: both, and the squares alone
+                    std::vector<double> sums(deepRoot, NAN), sumSquares(deepRoot, NAN), onlySquares(deepRoot, NAN);
+                    if (rc == BEAGLE_SUCCESS)
+                        rc = beagleCalculateEdgeDerivatives(inst, edgePost.data(), edgePre.data(), edgeMatrix.data(), &zero, deepRoot,
+                                                            NULL, sums.data(), sumSquares.data());
+                    if (rc == BEAGLE_SUCCESS)
+                        rc = beagleCalculateEdgeDerivatives(inst, edgePost.data(), edgePre.data(), edgeMatrix.data(), &zero, deepRoot,
+                                                            NULL, NULL, onlySquares.data());
+                    const std::string where = onGpu ? "" : run == 1 ? " (CPU)" : " (CPU, dense)";
+                    if (run == 0) {
+                        deepRef = g;
+                        edgeRef = edges;
+                        siteRef = edgeSites;
+                        squareRef = squares;
+                        crossRef = cross;
+                    } else {
+                        const std::vector<double> aloneRef = {edgeRef[tip], edgeRef[inner]}, aloneOut = {alone[0], alone[1]};
+                        record("deep tree, edge derivatives alone" + where, rc == BEAGLE_SUCCESS ? relativeError(aloneOut, aloneRef, 0) : INFINITY);
+                        record("deep tree, edge site derivatives" + where, rc == BEAGLE_SUCCESS ? relativeError(edgeSites, siteRef, 0) : INFINITY);
+                        record("deep tree, edge squares" + where, rc == BEAGLE_SUCCESS ? relativeError(squares, squareRef, 0) : INFINITY);
+                        record("deep tree, edge sums without sites" + where, rc == BEAGLE_SUCCESS ? relativeError(sums, edgeRef, 0) : INFINITY);
+                        record("deep tree, edge squares without sites" + where, rc == BEAGLE_SUCCESS ? relativeError(sumSquares, squareRef, 0) : INFINITY);
+                        record("deep tree, edge squares alone" + where, rc == BEAGLE_SUCCESS ? relativeError(onlySquares, squareRef, 0) : INFINITY);
+                        record("deep tree, cross products" + where, rc == BEAGLE_SUCCESS ? relativeError(cross, crossRef, 0) : INFINITY);
+                        record("deep tree, TOP reads the factors" + where, rc == BEAGLE_SUCCESS ? relativeError(g, deepRef, 0) : INFINITY);
+                        record("deep tree, edge derivatives" + where, rc == BEAGLE_SUCCESS ? relativeError(edges, edgeRef, 0) : INFINITY);
                     }
                     if (inst >= 0) beagleFinalizeInstance(inst);
                 }

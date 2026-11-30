@@ -34,8 +34,8 @@ namespace cpu {
 namespace spectral_sse4 {
 
 /*
- * (lo, hi) = exp(D t) (lo, hi): y_i = A_i u_i + B_i u_p(i), where A = exp(at) cos(bt) (exp(at) for a real
- * eigenvalue), B = exp(at) sin(bt) (0 for a real eigenvalue, negated for the second of a pair) and p(i) is the
+ * (lo, hi) = (exp(D t) - I) (lo, hi): y_i = A_i u_i + B_i u_p(i), where A = exp(at) cos(bt) - 1 (exp(at) - 1 for a
+ * real eigenvalue), B = exp(at) sin(bt) (0 for a real eigenvalue, negated for the second of a pair) and p(i) is the
  * other index of i's conjugate pair; B is negated going backward (P^T).
  */
 template <bool Backward>
@@ -64,6 +64,10 @@ inline void exponential(const int pairs, const double* A, const double* B, V_Rea
     lo = ylo;
     hi = yhi;
 }
+
+/* a tip's partials by state, 4 for a missing one */
+alignas(16) static const double tipPartials4[5][4] = {
+    {1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}, {1, 1, 1, 1}};
 
 } // namespace spectral_sse4
 
@@ -166,7 +170,8 @@ void BeagleCPU4StateSpectralSSEImpl<T_PAD, P_PAD>::postOrder(double* destP,
             uhi = VEC_LOAD(m.inverseColumns + 4 * state + 2);
         }
         spectral_sse4::exponential<false>(m.pairs, A, B, ulo, uhi);
-        simd::product4(m.columns, ulo, uhi, lo, hi);
+        const double* own = (x != nullptr) ? x : spectral_sse4::tipPartials4[state];
+        simd::product4(m.columns, ulo, uhi, VEC_LOADU(own), VEC_LOADU(own + 2), lo, hi);
         const V_Real zero = VEC_SETZERO();
         lo = VEC_MAX(zero, lo);
         hi = VEC_MAX(zero, hi);
@@ -178,9 +183,9 @@ void BeagleCPU4StateSpectralSSEImpl<T_PAD, P_PAD>::postOrder(double* destP,
 
     for (int l = 0; l < kCategoryCount; l++) {
         const int catOffset = l * 4;
-        const double* A1 = info1.expatcosbt + catOffset;
+        const double* A1 = info1.expm1cosbt + catOffset;
         const double* B1 = info1.expatsinbt + catOffset;
-        const double* A2 = info2.expatcosbt + catOffset;
+        const double* A2 = info2.expm1cosbt + catOffset;
         const double* B2 = info2.expatsinbt + catOffset;
 
         for (int k = startPattern; k < endPattern; k++) {
@@ -256,9 +261,10 @@ void BeagleCPU4StateSpectralSSEImpl<T_PAD, P_PAD>::preOrder(double* destP, Spect
                     ulo = VEC_LOAD(m2->inverseColumns + 4 * states2[k]);
                     uhi = VEC_LOAD(m2->inverseColumns + 4 * states2[k] + 2);
                 }
-                spectral_sse4::exponential<false>(m2->pairs, info2->expatcosbt + catOffset,
+                spectral_sse4::exponential<false>(m2->pairs, info2->expm1cosbt + catOffset,
                                                   info2->expatsinbt + catOffset, ulo, uhi);
-                simd::product4(m2->columns, ulo, uhi, siblingLo, siblingHi);
+                const double* own = (x != nullptr) ? x : spectral_sse4::tipPartials4[states2[k]];
+                simd::product4(m2->columns, ulo, uhi, VEC_LOADU(own), VEC_LOADU(own + 2), siblingLo, siblingHi);
                 siblingLo = VEC_MAX(zero, siblingLo);
                 siblingHi = VEC_MAX(zero, siblingHi);
                 VEC_STORE(computed, siblingLo);
@@ -286,9 +292,9 @@ void BeagleCPU4StateSpectralSSEImpl<T_PAD, P_PAD>::preOrder(double* destP, Spect
             } else {
                 V_Real ulo, uhi;
                 simd::product4(m1->transposeColumns, xlo, xhi, ulo, uhi);
-                spectral_sse4::exponential<true>(m1->pairs, info1->expatcosbt + catOffset,
+                spectral_sse4::exponential<true>(m1->pairs, info1->expm1cosbt + catOffset,
                                                  info1->expatsinbt + catOffset, ulo, uhi);
-                simd::product4(m1->inverseTransposeColumns, ulo, uhi, lo, hi);
+                simd::product4(m1->inverseTransposeColumns, ulo, uhi, xlo, xhi, lo, hi);
                 lo = VEC_MAX(zero, lo);
                 hi = VEC_MAX(zero, hi);
                 VEC_STORE(computed, lo);

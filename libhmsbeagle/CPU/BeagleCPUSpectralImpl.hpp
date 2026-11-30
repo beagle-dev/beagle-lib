@@ -443,22 +443,21 @@ int BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::getTransitionMatrix(int matrixInd
     for (int l = 0; l < kCategoryCount; l++) {
         // Reuse the exp(eval*t)/cos(bt)/sin(bt) products already computed per branch
         // in updateBranchEigenInfo() rather than recomputing exp/cos/sin here.
-        const REALTYPE* expat      = &info.expat[l * kPartialsPaddedStateCount];
-        const REALTYPE* expatcosbt = &info.expatcosbt[l * kPartialsPaddedStateCount];
+        const REALTYPE* expm1cosbt = &info.expm1cosbt[l * kPartialsPaddedStateCount];
         const REALTYPE* expatsinbt = &info.expatsinbt[l * kPartialsPaddedStateCount];
 
         for (int i = 0; i < kStateCount; i++) {
             if (EvalImag == NULL || EvalImag[i] == REALTYPE(0)) {
                 for (int j = 0; j < kStateCount; j++) {
-                    matrixTmp[i * kStateCount + j] = Ievc[i * stride + j] * expat[i];
+                    matrixTmp[i * kStateCount + j] = Ievc[i * stride + j] * expm1cosbt[i];
                 }
             } else {
                 const int i2 = i + 1;
                 for (int j = 0; j < kStateCount; j++) {
-                    matrixTmp[i * kStateCount + j]  = expatcosbt[i]  * Ievc[i * stride + j] +
+                    matrixTmp[i * kStateCount + j]  = expm1cosbt[i]  * Ievc[i * stride + j] +
                                                        expatsinbt[i] * Ievc[i2 * stride + j];
                     matrixTmp[i2 * kStateCount + j] = expatsinbt[i2] * Ievc[i * stride + j] +
-                                                       expatcosbt[i2] * Ievc[i2 * stride + j];
+                                                       expm1cosbt[i2] * Ievc[i2 * stride + j];
                 }
                 i++; // processed two conjugate rows
             }
@@ -470,6 +469,7 @@ int BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::getTransitionMatrix(int matrixInd
                 for (int k = 0; k < kStateCount; k++) {
                     sum += Evec[i * stride + k] * matrixTmp[k * kStateCount + j];
                 }
+                if (i == j) sum += 1; // P = I + V (exp(D t) - 1) V^{-1}
                 *offsetOutMatrix++ = (sum > 0) ? (double) sum : 0.0;
             }
         }
@@ -811,6 +811,9 @@ int BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::upPrePartialsImpl(
                                         startPattern, endPattern, currentPartition);
         }
 
+        if ((kFlags & BEAGLE_FLAG_PREORDER_SCALE_READ) && readScalingIndex >= 0)
+            this->divideByScaleFactors(destPartials, gScaleBuffers[readScalingIndex], startPattern, endPattern);
+
         if (kUseSpectralCache) {
             setOpContext(currentPartition, nullptr);
             bumpPartials(parIndex, byPartition ? currentPartition : -1);
@@ -1044,8 +1047,10 @@ void BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::expScaledMatrixVectorMultiple2(
 }
 
 /*
- * out = exp(D t) V^{-1} x for one child, where exp(D t) is diagonal except for a 2x2 rotation block
- * exp(at) [cos(bt) sin(bt); -sin(bt) cos(bt)] for each complex conjugate pair a +/- bi
+ * out = (exp(D t) - I) V^{-1} x for one child, where exp(D t) is diagonal except for a 2x2 rotation block
+ * exp(at) [cos(bt) sin(bt); -sin(bt) cos(bt)] for each complex conjugate pair a +/- bi. The caller adds x to V out:
+ * P x = x + V (exp(D t) - I) V^{-1} x, as V exp(D t) V^{-1} x loses the small entries of a short branch's P x to
+ * cancellation.
  */
 BEAGLE_CPU_TEMPLATE template <typename T, typename Direction>
 void BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::expScaledMatrixVector(
@@ -1086,7 +1091,7 @@ void BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::expScaledMatrixVector(
                 sum = (suma + sumb) + (sumc + sumd);
             }
 
-            out[i] = info.expat[catOffset + i] * sum;
+            out[i] = info.expm1cosbt[catOffset + i] * sum;
 
         } else {
             // 2x2 conjugate block: if A is 2x2 with complex conjugate pair eigenvalues a +/- bi, then
@@ -1094,7 +1099,7 @@ void BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::expScaledMatrixVector(
             const int i2 = i + 1;
             const int row_i2 = i2 * matrixIncr;
 
-            const REALTYPE expatcosbt = info.expatcosbt[catOffset + i];
+            const REALTYPE expatcosbt = info.expm1cosbt[catOffset + i];
             const REALTYPE expatsinbt = std::is_same_v<Direction, Backward> ?
                     -info.expatsinbt[catOffset + i] : info.expatsinbt[catOffset + i];
 
@@ -1154,6 +1159,12 @@ inline REALTYPE nonNegative(const REALTYPE x) {
     return x < REALTYPE(0) ? REALTYPE(0) : x;
 }
 
+/* A tip's partials: e_state, or all ones for a missing state (S or more) */
+template <typename REALTYPE>
+inline REALTYPE tipPartial(const int state, const int i, const int S) {
+    return (i == state || state >= S) ? REALTYPE(1) : REALTYPE(0);
+}
+
 BEAGLE_CPU_TEMPLATE template <typename Sibling>
 void BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::prePartialsTopCached(REALTYPE* dest, ptrdiff_t offset,
         const REALTYPE* parentPartials, const BranchEigenInfo& info1,
@@ -1179,7 +1190,8 @@ void BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::prePartialsTopCached(REALTYPE* d
             eigenVectors2, input, 0,
             matrixIncr,
             [&](int i, REALTYPE, REALTYPE sum2) {
-                message[i] = nonNegative(sum2);
+                const REALTYPE x = std::is_same_v<Sibling, States> ? tipPartial<REALTYPE>(siblingState, i, kStateCount) : siblingPartials[i];
+                message[i] = nonNegative(sum2 + x);
             });
         cache.computedMessage(offset, message, kStateCount);
         m = message;
@@ -1198,7 +1210,7 @@ void BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::prePartialsTopCached(REALTYPE* d
             nullptr, nullptr, 0,
             matrixIncr,
             [&](int i, REALTYPE sum1, REALTYPE) {
-                pushDown[i] = nonNegative(sum1);
+                pushDown[i] = nonNegative(sum1 + parentPartials[i]);
             });
         cache.computedPushDown(offset, pushDown, kStateCount);
         b = pushDown;
@@ -1300,8 +1312,8 @@ void BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::calcPartialsPartials(
                 eigenVectors2, tmp2, 0,
                 matrixIncr,
                 [&](int i, REALTYPE sum1, REALTYPE sum2) {
-                    const REALTYPE m1 = nonNegative(sum1);
-                    const REALTYPE m2 = nonNegative(sum2);
+                    const REALTYPE m1 = nonNegative(sum1 + partials1Ptr[i]);
+                    const REALTYPE m2 = nonNegative(sum2 + partials2Ptr[i]);
                     if (message1 != nullptr) {
                         message1[i] = m1;
                     }
@@ -1378,8 +1390,8 @@ void BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::calcStatesPartials(
                 eigenVectors2, tmp2, 0,
                 matrixIncr,
                 [&](int i, REALTYPE sum1, REALTYPE sum2) {
-                    const REALTYPE m1 = nonNegative(sum1);
-                    const REALTYPE m2 = nonNegative(sum2);
+                    const REALTYPE m1 = nonNegative(sum1 + tipPartial<REALTYPE>(state1, i, kStateCount));
+                    const REALTYPE m2 = nonNegative(sum2 + partials2Ptr[i]);
                     if (message1 != nullptr) {
                         message1[i] = m1;
                     }
@@ -1456,8 +1468,8 @@ void BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::calcStatesStates(
                 eigenVectors2, tmp2, 0,
                 matrixIncr,
                 [&](int i, REALTYPE sum1, REALTYPE sum2) {
-                    const REALTYPE m1 = nonNegative(sum1);
-                    const REALTYPE m2 = nonNegative(sum2);
+                    const REALTYPE m1 = nonNegative(sum1 + tipPartial<REALTYPE>(state1, i, kStateCount));
+                    const REALTYPE m2 = nonNegative(sum2 + tipPartial<REALTYPE>(state2, i, kStateCount));
                     if (message1 != nullptr) {
                         message1[i] = m1;
                     }
@@ -1525,7 +1537,7 @@ void BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::calcPrePartialsPartials(
                     nullptr, 0, info_1, nullptr,
                     matrixIncr, l * kPartialsPaddedStateCount);
 
-                MATRIX_VECTOR_SINGLE(parent[i] = nonNegative(sum2) * partials1Ptr[i], // fused Hadamard product
+                MATRIX_VECTOR_SINGLE(parent[i] = nonNegative(sum2 + partials2Ptr[i]) * partials1Ptr[i], // fused Hadamard product
                     eigenVectors2, intermediate, sum2)
 
                 // second step
@@ -1535,7 +1547,7 @@ void BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::calcPrePartialsPartials(
                     nullptr, 0, info_2, nullptr,
                     matrixIncr, l * kPartialsPaddedStateCount);
 
-                MATRIX_VECTOR_SINGLE(destPtr[i] = nonNegative(sum1), eigenVectors1, intermediate, sum1);
+                MATRIX_VECTOR_SINGLE(destPtr[i] = nonNegative(sum1 + parent[i]), eigenVectors1, intermediate, sum1);
 
             } else if constexpr (std::is_same_v<T, Top>) {
 
@@ -1547,7 +1559,7 @@ void BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::calcPrePartialsPartials(
                         nullptr, 0, info_1, nullptr,
                         matrixIncr, l * kPartialsPaddedStateCount);
 
-                    MATRIX_VECTOR_SINGLE(destPtr[i] = nonNegative(sum2) * partials1Ptr[i], // fused Hadamard product
+                    MATRIX_VECTOR_SINGLE(destPtr[i] = nonNegative(sum2 + partials2Ptr[i]) * partials1Ptr[i], // fused Hadamard product
                         eigenVectors2, intermediate, sum2)
 
                 } else if (cache.messageSlot != nullptr && cache.pushDownSlot != nullptr) {
@@ -1572,7 +1584,7 @@ void BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::calcPrePartialsPartials(
                         eigenVectors2, parent, 0,
                         matrixIncr,
                         [&](int i, REALTYPE sum1, REALTYPE sum2) {
-                            destPtr[i] = nonNegative(sum1) * nonNegative(sum2);
+                            destPtr[i] = nonNegative(sum1 + partials1Ptr[i]) * nonNegative(sum2 + partials2Ptr[i]);
                         });
 
                 }
@@ -1642,7 +1654,7 @@ void BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::calcPrePartialsStates(
                     nullptr, 0, info_1, nullptr,
                     matrixIncr, l * kPartialsPaddedStateCount);
 
-                MATRIX_VECTOR_SINGLE(parent[i] = nonNegative(sum2) * partials1Ptr[i], // fused Hadamard product
+                MATRIX_VECTOR_SINGLE(parent[i] = nonNegative(sum2 + tipPartial<REALTYPE>(state2, i, kStateCount)) * partials1Ptr[i], // fused Hadamard product
                     eigenVectors2, intermediate, sum2)
 
                 // second step
@@ -1652,7 +1664,7 @@ void BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::calcPrePartialsStates(
                     nullptr, 0, info_2, nullptr,
                     matrixIncr, l * kPartialsPaddedStateCount);
 
-                MATRIX_VECTOR_SINGLE(destPtr[i] = nonNegative(sum1), eigenVectors1, intermediate, sum1);
+                MATRIX_VECTOR_SINGLE(destPtr[i] = nonNegative(sum1 + parent[i]), eigenVectors1, intermediate, sum1);
 
             } else if constexpr (std::is_same_v<T, Top>) {
 
@@ -1664,7 +1676,7 @@ void BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::calcPrePartialsStates(
                         nullptr, 0, info_1, nullptr,
                         matrixIncr, l * kPartialsPaddedStateCount);
 
-                    MATRIX_VECTOR_SINGLE(destPtr[i] = nonNegative(sum2) * partials1Ptr[i], // fused Hadamard product
+                    MATRIX_VECTOR_SINGLE(destPtr[i] = nonNegative(sum2 + tipPartial<REALTYPE>(state2, i, kStateCount)) * partials1Ptr[i], // fused Hadamard product
                         eigenVectors2, intermediate, sum2)
 
                 } else if (cache.messageSlot != nullptr && cache.pushDownSlot != nullptr) {
@@ -1686,8 +1698,8 @@ void BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::calcPrePartialsStates(
                         eigenVectors1, intermediate, 0,
                         eigenVectors2, parent, 0,
                         matrixIncr,
-                        [&](int index, REALTYPE sum1, REALTYPE sum2) {
-                            destPtr[index] = nonNegative(sum1) * nonNegative(sum2);
+                        [&](int i, REALTYPE sum1, REALTYPE sum2) {
+                            destPtr[i] = nonNegative(sum1 + partials1Ptr[i]) * nonNegative(sum2 + tipPartial<REALTYPE>(state2, i, kStateCount));
                         });
                 }
 
@@ -1737,6 +1749,9 @@ void BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::calcDegree2Partials(
         for (int k = startPattern; k < endPattern; k++) {
 
             const int state1 = std::is_same_v<First, States> ? states1[k] : 0;
+            auto x1 = [&](int i) {
+                return std::is_same_v<First, States> ? tipPartial<REALTYPE>(state1, i, kStateCount) : partials1Ptr[i];
+            };
 
             expScaledMatrixVectorMultiple2<First,None,Forward>(
                 tmp1, nullptr,
@@ -1746,9 +1761,9 @@ void BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::calcDegree2Partials(
 
             if constexpr (T::useScaleFactors) {
                 const REALTYPE oneOverScaleFactor = REALTYPE(1.0) / scaleFactors[k];
-                MATRIX_VECTOR_SINGLE(destPtr[i] = nonNegative(sum1) * oneOverScaleFactor, eigenVectors1, tmp1, sum1);
+                MATRIX_VECTOR_SINGLE(destPtr[i] = nonNegative(sum1 + x1(i)) * oneOverScaleFactor, eigenVectors1, tmp1, sum1);
             } else {
-                MATRIX_VECTOR_SINGLE(destPtr[i] = nonNegative(sum1), eigenVectors1, tmp1, sum1);
+                MATRIX_VECTOR_SINGLE(destPtr[i] = nonNegative(sum1 + x1(i)), eigenVectors1, tmp1, sum1);
             }
 
             destPtr += kPartialsPaddedStateCount;
@@ -1802,7 +1817,7 @@ void BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::calcDegree2PrePartials(
                 nullptr, 0, info_1, nullptr,
                 matrixIncr, l * kPartialsPaddedStateCount);
 
-            MATRIX_VECTOR_SINGLE(destPtr[i] = nonNegative(sum1), eigenVectors1, intermediate, sum1);
+            MATRIX_VECTOR_SINGLE(destPtr[i] = nonNegative(sum1 + partials1Ptr[i]), eigenVectors1, intermediate, sum1);
 
             destPtr += kPartialsPaddedStateCount;
             partials1Ptr += kPartialsPaddedStateCount;

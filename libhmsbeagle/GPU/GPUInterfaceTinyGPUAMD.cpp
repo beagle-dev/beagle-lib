@@ -91,9 +91,15 @@ bool AmdSupportsSpectral() {
     return false;
 }
 
-// fused-handoff/PLAN-fused-uppartials.md section 6: the HSACOs are compiled from the standard OpenCL header, which never
-// holds kernelsFused.cu (decision D2)
-bool AmdSupportsFused() { return false; }
+// The build's FUSED_ HSACOs (BUILD_FUSED with comgr, TEST): the standard kernels plus kernelsFused.cu's, which a
+// BeagleGPUFusedImpl's instance loads
+bool AmdSupportsFused() {
+#ifdef TINYGPU_AMD_HSACO
+    for (const TinyGPUAMDHsaco& h : kTinyGPUAMDHsacos)
+        if (strncmp(h.variant, "FUSED_", 6) == 0) return true;
+#endif
+    return false;
+}
 
 // ── Opt-in profiling (BEAGLE_AMD_PROFILE=1): each operation's host time, the GPU's work included where it waits ─────
 static bool amd_profile_enabled() {
@@ -609,7 +615,10 @@ void AmdSetDevice(GPUInterface* self, int paddedStateCount, int categoryCount,
     // a BeagleGPUSpectralImpl's instance (SPECTRAL in its kFlags) loads the SPEC_ variant, the standard kernels plus the
     // spectral ones (TODO.md plan step S8.2)
     const bool spectral = (flags & BEAGLE_FLAG_SPECTRAL_REPRESENTATION) != 0;
-    const std::string variant = std::string(spectral ? "SPEC_" : "") + (dp ? "DP_" : "SP_") + std::to_string(paddedStateCount);
+    // a BeagleGPUFusedImpl's (PARALLELOPS_FUSED among the flags it sets the device with) loads the FUSED_ variant
+    const bool fused = !spectral && (flags & BEAGLE_FLAG_PARALLELOPS_FUSED) != 0;
+    const std::string variant = std::string(spectral ? "SPEC_" : fused ? "FUSED_" : "") + (dp ? "DP_" : "SP_") +
+                                std::to_string(paddedStateCount);
     AMDInstance* in = (AMDInstance*)self->amdInstance;
     if (!in) {   // the first: it boots the card
         self->amdInstance = in = new AMDInstance;

@@ -23,6 +23,8 @@ LIB_VA = 0x7f_8000_0000
 hdrs = {"": (tgpaths.GPU_DIR / "kernels/BeagleOpenCL_kernels.h").read_text().split("\n")}
 if '"SPEC_' in (tgpaths.GPU_DIR / "kernels/TinyGPUAMDHsaco.h").read_text():   # the build has the spectral variants
     hdrs["SPEC_"] = (tgpaths.GPU_DIR / "kernels/BeagleOpenCLSpectral_kernels.h").read_text().split("\n")
+if '"FUSED_' in (tgpaths.GPU_DIR / "kernels/TinyGPUAMDHsaco.h").read_text():   # ... and the fused ones (BUILD_FUSED)
+    hdrs["FUSED_"] = (tgpaths.GPU_DIR / "kernels/BeagleOpenCLFused_kernels.h").read_text().split("\n")
 def variant(name, prefix=""):   # as amd_compile_probe.py: the KERNELS_STRING_<name> the plugin sends the daemon
     hdr = hdrs[prefix]
     i = next(k for k, l in enumerate(hdr) if l.startswith(f"#define {name} \""))

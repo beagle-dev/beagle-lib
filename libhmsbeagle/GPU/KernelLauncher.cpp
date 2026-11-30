@@ -379,7 +379,18 @@ void KernelLauncher::LoadKernels() {
         fStatesDegree2NoScaleSpectral          = gpu->GetFunction("kernelStatesDegree2NoScaleSpectral");
         fStatesDegree2FixedScaleSpectral       = gpu->GetFunction("kernelStatesDegree2FixedScaleSpectral");
         fPartialsDegree2GrowingSpectral        = gpu->GetFunction("kernelPartialsDegree2GrowingSpectral");
+        fPartialsDivideSpectral                = gpu->GetFunction("kernelPartialsDivideSpectral");
 
+        if (kPaddedStateCount != 4) {
+            fPruningLevel        = gpu->GetFunction("kernelPruningLevel");
+            fGrowingLevel        = gpu->GetFunction("kernelGrowingLevel");
+            fGrowingTopLevel     = gpu->GetFunction("kernelGrowingTopLevel");
+            fGrowingTopRootLevel = gpu->GetFunction("kernelGrowingTopRootLevel");
+        }
+    }
+
+    kAdjoint = !kCPUImplementation || (kFlags & BEAGLE_FLAG_SPECTRAL_REPRESENTATION) != 0;
+    if (kAdjoint) {
         if (kPaddedStateCount == 4) {
             fAdjointMerged4 = gpu->GetFunction("kernelAdjointMerged4");
         } else {
@@ -387,10 +398,6 @@ void KernelLauncher::LoadKernels() {
             fAdjointLowRankPrepN   = gpu->GetFunction("kernelAdjointLowRankPrepN");
             fAdjointLowRankSlabN   = gpu->GetFunction("kernelAdjointLowRankSlabN");
             fAdjointLowRankReduceN = gpu->GetFunction("kernelAdjointLowRankReduceN");
-            fPruningLevel        = gpu->GetFunction("kernelPruningLevel");
-            fGrowingLevel        = gpu->GetFunction("kernelGrowingLevel");
-            fGrowingTopLevel     = gpu->GetFunction("kernelGrowingTopLevel");
-            fGrowingTopRootLevel = gpu->GetFunction("kernelGrowingTopRootLevel");
         }
         fAdjointScaledSiteLogLk = gpu->GetFunction("kernelAdjointScaledSiteLogLk");
     }
@@ -1123,6 +1130,8 @@ void KernelLauncher::PartialsStatesGrowing(GPUPtr partials1,
                                            GPUPtr partials3,
                                            GPUPtr matrices1,
                                            GPUPtr matrices2,
+                                           GPUPtr scalingFactors,
+                                           int fixedScale,
                                            unsigned int patternCount,
                                            unsigned int categoryCount,
                                            int sizeReal) {
@@ -1137,9 +1146,9 @@ void KernelLauncher::PartialsStatesGrowing(GPUPtr partials1,
 #endif
     gpu->LaunchKernel(fPartialsStatesGrowing,
                       bgPeelingBlock, bgPeelingGrid,
-                      5, 6,
-                      partials1, states2, partials3, matrices1, matrices2,
-                      patternCount);
+                      6, 8,
+                      partials1, states2, partials3, matrices1, matrices2, scalingFactors,
+                      patternCount, fixedScale);
     SYNCHRONIZE_FOR_ORDER();
 #ifdef CUDA_TENSOR_CORES
     if (kPaddedStateCount > 4 && !kCPUImplementation && ! kAppleCPUImplementation) {
@@ -1156,6 +1165,8 @@ void KernelLauncher::PartialsPartialsGrowing(GPUPtr partials1,
                                              GPUPtr partials3,
                                              GPUPtr matrices1,
                                              GPUPtr matrices2,
+                                             GPUPtr scalingFactors,
+                                             int fixedScale,
                                              unsigned int patternCount,
                                              unsigned int categoryCount,
                                              int sizeReal) {
@@ -1233,9 +1244,9 @@ void KernelLauncher::PartialsPartialsGrowing(GPUPtr partials1,
 #endif
     gpu->LaunchKernel(fPartialsPartialsGrowing,
                       bgPeelingBlock, bgPeelingGrid,
-                      5, 6,
-                      partials1, partials2, partials3, matrices1, matrices2,
-                      patternCount);
+                      6, 8,
+                      partials1, partials2, partials3, matrices1, matrices2, scalingFactors,
+                      patternCount, fixedScale);
     SYNCHRONIZE_FOR_ORDER();
 #ifdef CUDA_TENSOR_CORES
     if (kPaddedStateCount > 4 && !kCPUImplementation && ! kAppleCPUImplementation) {
@@ -1391,6 +1402,17 @@ void KernelLauncher::PartialsDegree2GrowingSpectral(GPUPtr partials1,
     SYNCHRONIZE_FOR_ORDER();
 }
 
+void KernelLauncher::PartialsDivideSpectral(GPUPtr partials3,
+                                            GPUPtr scalingFactors,
+                                            unsigned int patternCount) {
+    gpu->LaunchKernel(fPartialsDivideSpectral,
+                      bgSpectralPeelingBlock, bgSpectralPeelingGrid,
+                      2, 3,
+                      partials3, scalingFactors,
+                      patternCount);
+    SYNCHRONIZE_FOR_ORDER();
+}
+
 void KernelLauncher::PruningLevelSpectral(GPUPtr partialsOrigin,
                                           GPUPtr statesOrigin,
                                           GPUPtr ievcOrigin, GPUPtr evecOrigin,
@@ -1420,6 +1442,7 @@ void KernelLauncher::GrowingLevelSpectral(bool isTop, bool isRoot,
                                           GPUPtr evecTOrigin, GPUPtr ievcTOrigin,
                                           GPUPtr ievcOrigin, GPUPtr evecOrigin,
                                           GPUPtr evalOrigin, GPUPtr distOrigin,
+                                          GPUPtr scaleOrigin,
                                           GPUPtr levelQueue,
                                           int queueStart,
                                           int opCount,
@@ -1429,10 +1452,10 @@ void KernelLauncher::GrowingLevelSpectral(bool isTop, bool isRoot,
         Dim3Int grid(bgSpectralPeelingGrid.x, bgSpectralPeelingGrid.y, ops);
         gpu->LaunchKernel(!isTop ? fGrowingLevel : (isRoot ? fGrowingTopRootLevel : fGrowingTopLevel),
                           bgSpectralPeelingBlock, grid,
-                          9, 11,
+                          10, 12,
                           partialsOrigin, statesOrigin,
                           evecTOrigin, ievcTOrigin, ievcOrigin, evecOrigin, evalOrigin, distOrigin,
-                          levelQueue,
+                          scaleOrigin, levelQueue,
                           queueStart + first, patternCount);
     }
     SYNCHRONIZE_FOR_ORDER();

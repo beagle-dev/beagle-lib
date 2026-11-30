@@ -60,6 +60,7 @@ class BeagleGPUImpl : public BeagleImpl {
 
 protected:
     long long kFlags;
+    long long kDeviceFlags = 0;   // flags SetDevice gets besides kFlags (BeagleGPUFusedImpl's, for the AMD kernels it loads)
 
     int kStateCount;
     int kPaddedStateCount;     //   * kPaddedStateCount is a multiple of 16
@@ -535,6 +536,24 @@ protected:
 
     double** hCategoryRates;
 
+    // What the adjoint kernels read besides the partials, filled for the call: eigenvectors row by row (evecT), inverse
+    // eigenvectors column by column (ievc) and eigenvalues (real, imaginary, pair positions) by eigen decomposition, distances
+    // by matrix index, and the gradient's accumulators by eigen decomposition.
+    struct AdjointBuffers {
+        GPUPtr evecT, ievc, eval, distances, gradient;
+        const int*   eigenIndexForMatrix;
+        const void*  allReal;   // bool by eigen decomposition
+        unsigned int evalStride, distanceStride;   // Reals
+        int          eigenCount;
+    };
+    virtual int adjointBuffers(AdjointBuffers& buffers);
+
+    // Top pre-order operations as post-order ones (7 ints each) that the pruning kernels compute: child 1 the sibling, child 2 the
+    // parent's top partials through its own branch's matrix transposed, or through the identity where it has none (the root).
+    // Writes the transposed matrices into scratch matrices. BEAGLE_ERROR_NO_IMPLEMENTATION where operations rescale by themselves
+    // (auto, always and dynamic scaling).
+    int topAsPruningOperations(const int* operations, int operationCount, std::vector<int>& pruning);
+
     // True when the matrix pool exists only once a matrix is written densely (spectral: matrices hold eigen-systems).
     // Then a dense read of an index that was never written densely returns BEAGLE_ERROR_OUT_OF_RANGE.
     virtual bool denseMatricesOnDemand() const { return false; }
@@ -584,13 +603,24 @@ protected:
     unsigned int getMatrixStrideElements() const { return kIndexOffsetMat; }
     GPUPtr getScalingFactorsOriginRaw() const { return dScalingFactorsOrigin; }
     unsigned int getScaleBufferSizeElements() const { return (unsigned int) kScaleBufferSize; }
-    // BeagleGPUSpectralImpl's adjoint: the valid scale indices, and the pool's buffer of zeros (raw scalers) after them
+    // the valid scale indices; the pool's buffer of zeros (raw scalers) follows them
     int getScaleBufferCount() const { return kScaleBufferCount; }
     // BeagleGPUSpectralImpl's level-batched traversals: the valid buffer indices, and a scale buffer's handle
     int getBufferCount() const { return kBufferCount; }
     GPUPtr getScalingFactors(int index) const { return dScalingFactors[index]; }
-    // BeagleGPUSpectralImpl's adjoint: the patterns summed (unpadded), which choose the low-rank kernels
+    // the patterns summed (unpadded)
     int getPatternCount() const { return kPatternCount; }
+
+    // Room for count matrices after the instance's own (from index kMatrixCount), whose contents do not outlive a call
+    int ensureScratchMatrices(int count);
+
+    // PREORDER_TRANSPOSE_AUTO: transposes each operation's own matrix into scratch matrices, which newOperation names
+    int transposeTransitionMatricesOnTheFly(const int *operations,
+                                            int operationCount,
+                                            std::vector<int>& newOperation);
+
+    // BeagleGPUFusedImpl's pre-order: the matrices are transposed on the fly (PREORDER_TRANSPOSE_AUTO, more than 4 states)
+    bool usesAutoTranspose() const { return kUsingAutoTranspose; }
 
     // Gives each of count operations a level from 0: one past every earlier operation that writes a buffer it reads or
     // writes, or reads the buffer it writes, so that a level's operations may run together after the levels before it.
@@ -1068,11 +1098,62 @@ private:
 
     void  allocateMultiGridBuffers();
 
+    // The adjoint (calculateAdjointCrossProducts)
+    /* The adjoint's per-site log likelihoods (unscaled), sized like
+     * dIntegrationTmp but apart from it: getSiteLogLikelihoods reads
+     * dIntegrationTmp, the last likelihood calculation's (scaled) values.
+     * Row 0 is the root's; rows 1.. (kAdjointSiteLogLkRows in all, each
+     * kAdjointSiteLogLkStride Reals) hold the rescaled branches' own
+     * (kernelAdjointScaledSiteLogLk), grown with the most branches rescaled
+     * in one call. */
+    GPUPtr  dAdjointSiteLogLk;
+    int          kAdjointSiteLogLkRows;
+    unsigned int kAdjointSiteLogLkStride;
+
+    /* Offset-queue for the batched adjoint kernel: one 13-unsigned-int record
+     * per branch (see STATUS.md for fields 0-8; 9-12 are the branch's row in
+     * dAdjointSiteLogLk, 0 if not rescaled, and its post, pre and root scale
+     * buffers' offsets in the scale pool), addressed via
+     * integer offsets into the pooled partials/states/evec/ievc/eigenvalue/
+     * distance/gradient origins — never per-branch device pointers. Grown
+     * lazily since branch count varies per calculateAdjointCrossProducts
+     * call and isn't known at createInstance time. */
+    static const int kAdjointQueueFieldsPerBranch = 13;
+    GPUPtr        dAdjointQueue;
+    unsigned int* hAdjointQueue;
+    int           kAdjointQueueCapacity;
+
+    /* The low-rank adjoint (more than 4 states, at most ADJOINT_LOWRANK_MAX_PATTERNS patterns:
+     * kernelAdjointLowRank{Prep,Slab,Reduce}N), all set up in calculateAdjointCrossProducts. hAdjointQueuePos: a call's
+     * branches' records, stably sorted by eigen decomposition. dAdjointLowRankScratch: a chunk's slot records, then one
+     * S x S plane per slab; grown only. */
+    std::vector<int> hAdjointQueuePos;
+    GPUPtr           dAdjointLowRankScratch;
+    size_t           kAdjointLowRankScratchReals;
+
+    /* A dense instance's adjoint: what its kernels read besides the partials. The host keeps each eigen decomposition as
+     * given, and each matrix's eigen decomposition (-1: none) and distances (edge length times category rate); the device
+     * buffers are made and filled on the first adjoint call (adjointBuffers), so other instances have none. The spectral
+     * implementation has buffers of its own. */
+    struct AdjointEigen { std::vector<double> evec, ievc, eval; bool set = false, dirty = false; };
+    std::vector<AdjointEigen> hAdjointEigen;
+    std::vector<int>  hAdjointEigenIndex;
+    std::vector<Real> hAdjointDistances;
+    std::vector<char> hAdjointAllReal;
+    bool              kAdjointDistancesDirty;
+    unsigned int      kAdjointDistanceStride, kAdjointEvalStride;
+    int               kAdjointDistanceCapacity;   // matrices in dAdjointDistances
+    GPUPtr dAdjointEvecT, dAdjointIevc, dAdjointEval, dAdjointDistances, dAdjointGradient;
+
+    // updateTransitionMatrices*: the branches' eigen decompositions (eigenIndices, or eigenIndex for all) and lengths
+    void recordAdjointBranches(const int* eigenIndices, int eigenIndex, const int* categoryRateIndices,
+                               const int* matrixIndices, const double* edgeLengths, int count);
+
     int  reorderPatternsByPartition();
 
-    int transposeTransitionMatricesOnTheFly(const int *operations,
-                                            int operationCount,
-                                            std::vector<int>& newOperation);
+    // a buffer of pattern weights, those of the padding patterns 0: setPatternWeights and the reordering write the first
+    // kPatternCount, and calcEdgeFirstDerivatives and calcCrossProducts read kPaddedPatternCount
+    GPUPtr allocatePatternWeights();
 
     int setMatrixBufferImpl(int matrixIndex,
                             const double* inMatrix,

@@ -205,6 +205,8 @@ enum BeagleDeviceImplementationCodes {
     // helper targets for tinygrad's generated kernels).
     extern "C" __attribute__((device)) float  __ocml_exp_f32(float);
     extern "C" __attribute__((device)) double __ocml_exp_f64(double);
+    extern "C" __attribute__((device)) float  __ocml_expm1_f32(float);
+    extern "C" __attribute__((device)) double __ocml_expm1_f64(double);
     extern "C" __attribute__((device)) float  __ocml_cos_f32(float);
     extern "C" __attribute__((device)) double __ocml_cos_f64(double);
     extern "C" __attribute__((device)) float  __ocml_sin_f32(float);
@@ -217,6 +219,8 @@ enum BeagleDeviceImplementationCodes {
     extern "C" __attribute__((device)) double __ocml_round_f64(double);
     static inline __attribute__((device)) float  exp(float x) { return __ocml_exp_f32(x); }
     static inline __attribute__((device)) double exp(double x) { return __ocml_exp_f64(x); }
+    static inline __attribute__((device)) float  expm1(float x) { return __ocml_expm1_f32(x); }
+    static inline __attribute__((device)) double expm1(double x) { return __ocml_expm1_f64(x); }
     static inline __attribute__((device)) float  cos(float x) { return __ocml_cos_f32(x); }
     static inline __attribute__((device)) double cos(double x) { return __ocml_cos_f64(x); }
     static inline __attribute__((device)) float  sin(float x) { return __ocml_sin_f32(x); }
@@ -730,6 +734,9 @@ enum BeagleDeviceImplementationCodes {
 #define REORDER_BLOCK_SIZE           32
 #define REORDER_BLOCK_SIZE_CPU      256
 #define REORDER_BLOCK_SIZE_APPLECPU 128
+// kernelPartials{Partials,States}Growing: an operation's read scale factor for pattern K, on the parent's partials
+#define GROWING_SCALE_GPU(K) (fixedScale ? ((REAL)1 / scalingFactors[K]) : (REAL)1)
+
 // kernelAdjointMergedN's block: 64 threads where FW_OPENCL_AMDGPU is defined (AMD and Apple GPUs; faster
 // there on an AMD gfx906 and an Apple M1 Max), 128 elsewhere (NVIDIA, CUDA: not measured at 64). Host code
 // never has FW_OPENCL_AMDGPU; KernelLauncher picks the same width from the device's implementation code.
@@ -754,6 +761,8 @@ enum BeagleDeviceImplementationCodes {
 #define SPECTRAL_LEVEL_CHILD1_STATES    1u   // post-order: child 1 is a tip's states
 #define SPECTRAL_LEVEL_CHILD2_STATES    2u   // child 2, or the pre-order sibling, is a tip's states
 #define SPECTRAL_LEVEL_FIXED_SCALE      4u   // post-order: divide by the scale buffer (field 10)
+#define SPECTRAL_FUSED_ROOT             8u   // kernelsSpectralFused.cu, TOP: the parent is the root (no branch 1)
+#define SPECTRAL_FUSED_BACKWARD         16u  // ... TOP: branch 1 goes backward
 // TinyGPU's deferred scale-factor operations (BeagleGPUImpl::flushScaleOps, kernelLevelScaleFactors): one record per
 // operation, {kind, destination, source, factor buffer} as offsets into the scale pool. The kind is a copy or a reset of
 // the destination, a one-index remove (SUB) of the factor buffer from it, or a copy or reset then that remove.

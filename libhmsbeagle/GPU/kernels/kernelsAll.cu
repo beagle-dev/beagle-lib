@@ -150,6 +150,11 @@ KW_GLOBAL_KERNEL void kernelReorderPatterns(      KW_GLOBAL_VAR REAL*           
     }
 }
 
+/* The transition matrices: P = I + V (exp(D t) - I) V^{-1}. V exp(D t) V^{-1} as it stands loses the small entries of a
+   short branch's P to cancellation: in single precision, up to all of their digits */
+#define MATRIX_ADB_IDENTITY \
+    if (MULTIPLY_BLOCK_SIZE * by + ty == MULTIPLY_BLOCK_SIZE * bx + tx) Csub += 1;
+
 KW_GLOBAL_KERNEL void kernelMatrixMulADBMulti(KW_GLOBAL_VAR REAL* dMatrices,
                                               KW_GLOBAL_VAR unsigned int* offsets,
                                               KW_GLOBAL_VAR REAL* Alist,
@@ -201,7 +206,7 @@ KW_GLOBAL_KERNEL void kernelMatrixMulADBMulti(KW_GLOBAL_VAR REAL* dMatrices,
     for (int i = 0; i < BLOCKS - 1; i++) {
 
         if (ty == 0)
-            Ds[tx] = exp(D[d + tx] * distance);
+            Ds[tx] = expm1(D[d + tx] * distance);
 
         As[ty][tx] = A[a + PADDED_STATE_COUNT * ty + tx];
         Bs[ty][tx] = B[b + PADDED_STATE_COUNT * ty + tx];
@@ -221,7 +226,7 @@ KW_GLOBAL_KERNEL void kernelMatrixMulADBMulti(KW_GLOBAL_VAR REAL* dMatrices,
     // Last block is too long
     if (tx < EDGE && ty < EDGE) {
         if (ty == 0)
-            Ds[tx] = exp(D[d + tx] * distance);
+            Ds[tx] = expm1(D[d + tx] * distance);
 
         As[ty][tx] = A[a + PADDED_STATE_COUNT * ty + tx];
         Bs[ty][tx] = B[b + PADDED_STATE_COUNT * ty + tx];
@@ -245,6 +250,7 @@ KW_GLOBAL_KERNEL void kernelMatrixMulADBMulti(KW_GLOBAL_VAR REAL* dMatrices,
     // Write the block sub-matrix to device memory;
     // each thread writes one element
 
+    MATRIX_ADB_IDENTITY
     if ((tx < EDGE || bx < BLOCKS - 1) && (ty < EDGE || by < BLOCKS - 1)) { // It's OK to write
         if (Csub < 0)
             C[PADDED_STATE_COUNT* MULTIPLY_BLOCK_SIZE * by + MULTIPLY_BLOCK_SIZE * bx +
@@ -323,7 +329,7 @@ KW_GLOBAL_KERNEL void kernelMatrixMulADB(KW_GLOBAL_VAR REAL* dMatrices,
     for (int i = 0; i < BLOCKS - 1; i++) {
 
         if (ty == 0)
-            Ds[tx] = exp(D[d + tx] * distance);
+            Ds[tx] = expm1(D[d + tx] * distance);
 
         As[ty][tx] = A[a + PADDED_STATE_COUNT * ty + tx];
         Bs[ty][tx] = B[b + PADDED_STATE_COUNT * ty + tx];
@@ -343,7 +349,7 @@ KW_GLOBAL_KERNEL void kernelMatrixMulADB(KW_GLOBAL_VAR REAL* dMatrices,
     // Last block is too long
     if (tx < EDGE && ty < EDGE) {
         if (ty == 0)
-            Ds[tx] = exp(D[d + tx] * distance);
+            Ds[tx] = expm1(D[d + tx] * distance);
 
         As[ty][tx] = A[a + PADDED_STATE_COUNT * ty + tx];
         Bs[ty][tx] = B[b + PADDED_STATE_COUNT * ty + tx];
@@ -403,6 +409,7 @@ KW_GLOBAL_KERNEL void kernelMatrixMulADB(KW_GLOBAL_VAR REAL* dMatrices,
     // Write the block sub-matrix to device memory;
     // each thread writes one element
 
+    MATRIX_ADB_IDENTITY
     if ((tx < EDGE || bx < BLOCKS - 1) && (ty < EDGE || by < BLOCKS - 1)) { // It's OK to write
         if (Csub < 0)
             C[PADDED_STATE_COUNT* MULTIPLY_BLOCK_SIZE * by + MULTIPLY_BLOCK_SIZE * bx +
@@ -483,8 +490,8 @@ KW_GLOBAL_KERNEL void kernelMatrixMulADBFirstDeriv(KW_GLOBAL_VAR REAL* dMatrices
 
         if (ty == 0) {
             REAL scaledEigenTmp = D[d + tx] * distanceRate;
-            Ds[tx][0] = exp(scaledEigenTmp * distanceLength);
-            Ds[tx][1] = scaledEigenTmp * Ds[tx][0];
+            Ds[tx][0] = expm1(scaledEigenTmp * distanceLength);
+            Ds[tx][1] = scaledEigenTmp * exp(scaledEigenTmp * distanceLength);
         }
 
         As[ty][tx] = A[a + PADDED_STATE_COUNT * ty + tx];
@@ -508,8 +515,8 @@ KW_GLOBAL_KERNEL void kernelMatrixMulADBFirstDeriv(KW_GLOBAL_VAR REAL* dMatrices
     if (tx < EDGE && ty < EDGE) {
         if (ty == 0) {
             REAL scaledEigenTmp = D[d + tx] * distanceRate;
-            Ds[tx][0] = exp(scaledEigenTmp * distanceLength);
-            Ds[tx][1] = scaledEigenTmp * Ds[tx][0];
+            Ds[tx][0] = expm1(scaledEigenTmp * distanceLength);
+            Ds[tx][1] = scaledEigenTmp * exp(scaledEigenTmp * distanceLength);
                 }
 
         As[ty][tx] = A[a + PADDED_STATE_COUNT * ty + tx];
@@ -538,6 +545,7 @@ KW_GLOBAL_KERNEL void kernelMatrixMulADBFirstDeriv(KW_GLOBAL_VAR REAL* dMatrices
     // Write the block sub-matrix to device memory;
     // each thread writes one element
 
+    MATRIX_ADB_IDENTITY
     if ((tx < EDGE || bx < BLOCKS - 1) && (ty < EDGE || by < BLOCKS - 1)) { // It's OK to write
         if (Csub < 0)
             C[PADDED_STATE_COUNT* MULTIPLY_BLOCK_SIZE * by + MULTIPLY_BLOCK_SIZE * bx +
@@ -626,8 +634,8 @@ KW_GLOBAL_KERNEL void kernelMatrixMulADBSecondDeriv(KW_GLOBAL_VAR REAL* dMatrice
 
         if (ty == 0) {
             REAL scaledEigenTmp = D[d + tx] * distanceRate;
-            Ds[tx][0] = exp(scaledEigenTmp * distanceLength);
-            Ds[tx][1] = scaledEigenTmp * Ds[tx][0];
+            Ds[tx][0] = expm1(scaledEigenTmp * distanceLength);
+            Ds[tx][1] = scaledEigenTmp * exp(scaledEigenTmp * distanceLength);
             Ds[tx][2] = scaledEigenTmp * Ds[tx][1];
         }
 
@@ -653,8 +661,8 @@ KW_GLOBAL_KERNEL void kernelMatrixMulADBSecondDeriv(KW_GLOBAL_VAR REAL* dMatrice
     if (tx < EDGE && ty < EDGE) {
         if (ty == 0) {
             REAL scaledEigenTmp = D[d + tx] * distanceRate;
-            Ds[tx][0] = exp(scaledEigenTmp * distanceLength);
-            Ds[tx][1] = scaledEigenTmp * Ds[tx][0];
+            Ds[tx][0] = expm1(scaledEigenTmp * distanceLength);
+            Ds[tx][1] = scaledEigenTmp * exp(scaledEigenTmp * distanceLength);
             Ds[tx][2] = scaledEigenTmp * Ds[tx][1];
                 }
 
@@ -686,6 +694,7 @@ KW_GLOBAL_KERNEL void kernelMatrixMulADBSecondDeriv(KW_GLOBAL_VAR REAL* dMatrice
     // Write the block sub-matrix to device memory;
     // each thread writes one element
 
+    MATRIX_ADB_IDENTITY
     if ((tx < EDGE || bx < BLOCKS - 1) && (ty < EDGE || by < BLOCKS - 1)) { // It's OK to write
         if (Csub < 0)
             C[PADDED_STATE_COUNT* MULTIPLY_BLOCK_SIZE * by + MULTIPLY_BLOCK_SIZE * bx +
@@ -947,17 +956,18 @@ kernelMatrixMulADBComplexMulti(KW_GLOBAL_VAR REAL* dMatrices,
 
 //      READ_SCHUR_VALUES();
         if (ty == 0) {
-            Ds[tx] = exp(D[d + tx] * distance);
+            Ds[tx] = expm1(D[d + tx] * distance);
             Cs[tx] = D[d + PADDED_STATE_COUNT + tx] * distance;
             if (Cs[tx]) {
-                REAL expat = Ds[tx];
-                REAL cosbt = cos(Cs[tx]);
+                REAL expat = Ds[tx] + 1;
+                REAL cosHalf = cos((REAL) 0.5 * Cs[tx]);   /* cos(bt) = 1 - 2 sin(bt/2)^2 */
 #ifdef FW_OPENCL_AMDGPU
-                Cs[tx] = -expat * sin(Cs[tx] + 0.0);
+                REAL sinHalf = sin((REAL) 0.5 * Cs[tx] + 0.0);
 #else
-                Cs[tx] = -expat * sin(Cs[tx]);
+                REAL sinHalf = sin((REAL) 0.5 * Cs[tx]);
 #endif
-                Ds[tx] *= cosbt;
+                Cs[tx] = -2 * expat * sinHalf * cosHalf;
+                Ds[tx] -= 2 * expat * sinHalf * sinHalf;
             }
         }
 
@@ -998,6 +1008,8 @@ kernelMatrixMulADBComplexMulti(KW_GLOBAL_VAR REAL* dMatrices,
         }
 
 
+        KW_LOCAL_FENCE; // the other threads have read the first entries, which are overwritten next
+
         // Move last entries in B0 and E0 to first entries in Bs and Es
         if (ty == 0) {
             Bm1[tx] = Bm1[MULTIPLY_BLOCK_SIZE*MULTIPLY_BLOCK_SIZE + tx];
@@ -1019,17 +1031,18 @@ kernelMatrixMulADBComplexMulti(KW_GLOBAL_VAR REAL* dMatrices,
 
 //      READ_SCHUR_VALUES();
         if (ty == 0) {
-            Ds[tx] = exp(D[d + tx] * distance);
+            Ds[tx] = expm1(D[d + tx] * distance);
             Cs[tx] = D[d + PADDED_STATE_COUNT + tx] * distance;
             if (Cs[tx]) {
-                REAL expat = Ds[tx];
-                REAL cosbt = cos(Cs[tx]);
+                REAL expat = Ds[tx] + 1;
+                REAL cosHalf = cos((REAL) 0.5 * Cs[tx]);   /* cos(bt) = 1 - 2 sin(bt/2)^2 */
 #ifdef FW_OPENCL_AMDGPU
-                Cs[tx] = -expat * sin(Cs[tx] + 0.0);
+                REAL sinHalf = sin((REAL) 0.5 * Cs[tx] + 0.0);
 #else
-                Cs[tx] = -expat * sin(Cs[tx]);
+                REAL sinHalf = sin((REAL) 0.5 * Cs[tx]);
 #endif
-                Ds[tx] *= cosbt;
+                Cs[tx] = -2 * expat * sinHalf * cosHalf;
+                Ds[tx] -= 2 * expat * sinHalf * sinHalf;
             }
         }
 
@@ -1082,6 +1095,7 @@ kernelMatrixMulADBComplexMulti(KW_GLOBAL_VAR REAL* dMatrices,
     // Write the block sub-matrix to device memory;
     // each thread writes one element
 
+    MATRIX_ADB_IDENTITY
     if (Csub < 0)
         Csub = 0;
 
@@ -1181,17 +1195,18 @@ kernelMatrixMulADBComplex(KW_GLOBAL_VAR REAL* dMatrices,
 
 //      READ_SCHUR_VALUES();
 		if (ty == 0) {
-			Ds[tx] = exp(D[d + tx] * distance);
+			Ds[tx] = expm1(D[d + tx] * distance);
 			Cs[tx] = D[d + PADDED_STATE_COUNT + tx] * distance;
 			if (Cs[tx]) {
-            	REAL expat = Ds[tx];
-            	REAL cosbt = cos(Cs[tx]);
+            	REAL expat = Ds[tx] + 1;
+            	REAL cosHalf = cos((REAL) 0.5 * Cs[tx]);   /* cos(bt) = 1 - 2 sin(bt/2)^2 */
 #ifdef FW_OPENCL_AMDGPU
-                Cs[tx] = -expat * sin(Cs[tx] + 0.0);
+                REAL sinHalf = sin((REAL) 0.5 * Cs[tx] + 0.0);
 #else
-                Cs[tx] = -expat * sin(Cs[tx]);
+                REAL sinHalf = sin((REAL) 0.5 * Cs[tx]);
 #endif
-            	Ds[tx] *= cosbt;
+            	Cs[tx] = -2 * expat * sinHalf * cosHalf;
+            	Ds[tx] -= 2 * expat * sinHalf * sinHalf;
             }
         }
 
@@ -1232,6 +1247,8 @@ kernelMatrixMulADBComplex(KW_GLOBAL_VAR REAL* dMatrices,
 		}
 
 
+        KW_LOCAL_FENCE; // the other threads have read the first entries, which are overwritten next
+
         // Move last entries in B0 and E0 to first entries in Bs and Es
         if (ty == 0) {
         	Bm1[tx] = Bm1[MULTIPLY_BLOCK_SIZE*MULTIPLY_BLOCK_SIZE + tx];
@@ -1253,17 +1270,18 @@ kernelMatrixMulADBComplex(KW_GLOBAL_VAR REAL* dMatrices,
 
 //      READ_SCHUR_VALUES();
 		if (ty == 0) {
-			Ds[tx] = exp(D[d + tx] * distance);
+			Ds[tx] = expm1(D[d + tx] * distance);
 			Cs[tx] = D[d + PADDED_STATE_COUNT + tx] * distance;
 			if (Cs[tx]) {
-            	REAL expat = Ds[tx];
-            	REAL cosbt = cos(Cs[tx]);
+            	REAL expat = Ds[tx] + 1;
+            	REAL cosHalf = cos((REAL) 0.5 * Cs[tx]);   /* cos(bt) = 1 - 2 sin(bt/2)^2 */
 #ifdef FW_OPENCL_AMDGPU
-            	Cs[tx] = -expat * sin(Cs[tx] + 0.0);
+            	REAL sinHalf = sin((REAL) 0.5 * Cs[tx] + 0.0);
 #else
-                Cs[tx] = -expat * sin(Cs[tx]);
+                REAL sinHalf = sin((REAL) 0.5 * Cs[tx]);
 #endif
-            	Ds[tx] *= cosbt;
+            	Cs[tx] = -2 * expat * sinHalf * cosHalf;
+            	Ds[tx] -= 2 * expat * sinHalf * sinHalf;
             }
         }
 
@@ -1316,6 +1334,7 @@ kernelMatrixMulADBComplex(KW_GLOBAL_VAR REAL* dMatrices,
     // Write the block sub-matrix to device memory;
     // each thread writes one element
 
+    MATRIX_ADB_IDENTITY
     if (Csub < 0)
     	Csub = 0;
 

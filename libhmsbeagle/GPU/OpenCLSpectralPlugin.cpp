@@ -46,6 +46,9 @@ Plugin("GPU-OpenCL-Spectral", "GPU-OpenCL-Spectral")
                                     BEAGLE_FLAG_INVEVEC_STANDARD | BEAGLE_FLAG_INVEVEC_TRANSPOSED |
                                     BEAGLE_FLAG_PARALLELOPS_GRID | BEAGLE_FLAG_PARALLELOPS_STREAMS |
                                     BEAGLE_FLAG_SPECTRAL_REPRESENTATION |
+#ifdef BEAGLE_SPECTRAL_FUSED
+                                    BEAGLE_FLAG_PARALLELOPS_FUSED |
+#endif
                                     BEAGLE_FLAG_FRAMEWORK_OPENCL;
 
             long long deviceTypeFlag = gpu.GetDeviceTypeFlag(i);

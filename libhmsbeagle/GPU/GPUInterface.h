@@ -273,7 +273,8 @@ public:
     void ReportOutOfMemory(size_t memSize);
     // The build embeds this vendor's spectral modules (SPEC_), which a BeagleGPUSpectralImpl loads
     bool GetSupportsSpectral(int deviceNumber);
-    // The build's standard modules hold kernelUpPartialsFused, which a BeagleGPUFusedImpl launches (BUILD_FUSED, TEST)
+    // The build's modules (NV: the standard ones; AMD: the FUSED_ variants) hold kernelUpPartialsFused, which a
+    // BeagleGPUFusedImpl launches (BUILD_FUSED, TEST)
     bool GetSupportsFused(int deviceNumber);
 #endif
 

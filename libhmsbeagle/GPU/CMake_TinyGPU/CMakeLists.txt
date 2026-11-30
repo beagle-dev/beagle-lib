@@ -70,6 +70,9 @@ if(BUILD_FUSED)   # the TEST fused implementation: another factory in this plugi
     # kernelUpPartialsFused (fused-handoff/PLAN-fused-uppartials.md section 6)
     target_sources(hmsbeagle-tinygpu PRIVATE ../BeagleGPUFusedImpl.h ../BeagleGPUFusedImpl.hpp)
     target_compile_definitions(hmsbeagle-tinygpu PRIVATE BEAGLE_TINYGPU_FUSED)
+    if(BUILD_SPECTRAL)
+        target_compile_definitions(hmsbeagle-tinygpu PRIVATE BEAGLE_SPECTRAL_FUSED)
+    endif()
 endif()
 if(TINYGPU_COMGR)   # the AMD C++ runtime's ahead-of-time HSACOs (../CMakeLists.txt, TODO.md plan step A1j)
     set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/../kernels/BeagleTinyGPU_hsaco.S" PROPERTIES GENERATED TRUE

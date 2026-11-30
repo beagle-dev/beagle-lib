@@ -29,10 +29,8 @@ class TinyGPUImplFactory : public BeagleImplFactory {
     Factory<double> dp_;
     const bool double_;
     const char* const name_;
-    const long long hidden_;   // flags the factory does not offer here (plan decision D9)
 public:
-    TinyGPUImplFactory(bool supportsDouble, const char* name, long long hidden)
-        : double_(supportsDouble), name_(name), hidden_(hidden) {}
+    TinyGPUImplFactory(bool supportsDouble, const char* name) : double_(supportsDouble), name_(name) {}
     BeagleImpl* createImpl(int tipCount, int partialsBufferCount, int compactBufferCount, int stateCount, int patternCount,
                            int eigenBufferCount, int matrixBufferCount, int categoryCount, int scaleBufferCount,
                            int resourceNumber, int pluginResourceNumber, long long preferenceFlags, long long requirementFlags,
@@ -52,7 +50,7 @@ public:
                             preferenceFlags, requirementFlags, errorCode);
     }
     const char* getName() { return double_ ? name_ : sp_.getName(); }
-    const long long getFlags() { return (sp_.getFlags() | (double_ ? dp_.getFlags() : 0)) & ~hidden_; }
+    const long long getFlags() { return sp_.getFlags() | (double_ ? dp_.getFlags() : 0); }
 };
 }  // namespace
 
@@ -89,6 +87,7 @@ TinyGPUPlugin::TinyGPUPlugin() :
                 BEAGLE_FLAG_SCALERS_LOG        | BEAGLE_FLAG_SCALERS_RAW |
                 BEAGLE_FLAG_EIGEN_COMPLEX      | BEAGLE_FLAG_EIGEN_REAL |
                 BEAGLE_FLAG_INVEVEC_STANDARD   | BEAGLE_FLAG_INVEVEC_TRANSPOSED |
+                BEAGLE_FLAG_PREORDER_TRANSPOSE_MANUAL | BEAGLE_FLAG_PREORDER_TRANSPOSE_AUTO |
                 BEAGLE_FLAG_FRAMEWORK_TINYGPU;
 
             if (gpu.GetSupportsDoublePrecision(i)) {
@@ -96,9 +95,8 @@ TinyGPUPlugin::TinyGPUPlugin() :
                 anyGPUSupDP = true;
             }
 #ifdef BEAGLE_TINYGPU_SPECTRAL
-            if (gpu.GetSupportsSpectral(i)) {   // every spectral caller requires a pre-order transpose flag
-                resource.supportFlags |= BEAGLE_FLAG_SPECTRAL_REPRESENTATION |
-                                         BEAGLE_FLAG_PREORDER_TRANSPOSE_MANUAL | BEAGLE_FLAG_PREORDER_TRANSPOSE_AUTO;
+            if (gpu.GetSupportsSpectral(i)) {
+                resource.supportFlags |= BEAGLE_FLAG_SPECTRAL_REPRESENTATION;
                 anyGPUSpectral = true;
             }
 #endif
@@ -114,23 +112,19 @@ TinyGPUPlugin::TinyGPUPlugin() :
         }
     }
 
-    // the standard implementation keeps today's reach: with a spectral device the resource offers the pre-order transposes,
-    // which the standard factory hides, so requests that require them still do not reach it (plan decision D9)
-    const long long transposes = BEAGLE_FLAG_PREORDER_TRANSPOSE_MANUAL | BEAGLE_FLAG_PREORDER_TRANSPOSE_AUTO;
     if (anyGPUFound)
-        beagleFactories.push_back(new TinyGPUImplFactory<tinygpu::BeagleGPUImplFactory>(anyGPUSupDP, "GPU-SP-DP-TinyGPU",
-                                                                                       anyGPUSpectral ? transposes : 0));
+        beagleFactories.push_back(new TinyGPUImplFactory<tinygpu::BeagleGPUImplFactory>(anyGPUSupDP, "GPU-SP-DP-TinyGPU"));
 #ifdef BEAGLE_TINYGPU_SPECTRAL
     if (anyGPUSpectral)
         beagleFactories.push_back(new TinyGPUImplFactory<tinygpu::BeagleGPUSpectralImplFactory>(anyGPUSupDP,
-                                                                                    "GPU-SP-DP-TinyGPU-Spectral", 0));
+                                                                                    "GPU-SP-DP-TinyGPU-Spectral"));
 #endif
 #ifdef BEAGLE_TINYGPU_FUSED
-    // the TEST fused implementation, on the standard modules: its createImpl takes only requests that prefer or require
-    // PARALLELOPS_FUSED, and the wrapper above refuses spectral ones (fused-handoff/PLAN-fused-uppartials.md decision D4)
+    // the TEST fused implementation, on the standard modules (NV) or the FUSED_ variants (AMD): its createImpl takes only
+    // requests that prefer or require PARALLELOPS_FUSED, and the wrapper above refuses spectral ones (fused-handoff/PLAN-fused-uppartials.md decision D4)
     if (anyGPUFused)
         beagleFactories.push_back(new TinyGPUImplFactory<tinygpu::BeagleGPUFusedImplFactory>(anyGPUSupDP,
-                                                                                 "GPU-SP-DP-TinyGPU-Fused", 0));
+                                                                                 "GPU-SP-DP-TinyGPU-Fused"));
 #endif
 }
 

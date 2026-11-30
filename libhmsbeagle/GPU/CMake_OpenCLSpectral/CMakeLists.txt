@@ -31,6 +31,9 @@ add_library(hmsbeagle-opencl-spectral SHARED
 add_dependencies(hmsbeagle-opencl-spectral OpenCLSpectralKernels)
 
 target_compile_definitions(hmsbeagle-opencl-spectral PRIVATE BEAGLE_SPECTRAL_KERNELS)
+if(BUILD_FUSED)
+	target_compile_definitions(hmsbeagle-opencl-spectral PRIVATE BEAGLE_SPECTRAL_FUSED)
+endif()
 
 target_link_libraries(hmsbeagle-opencl-spectral ${OpenCL_LIBRARIES})
 
