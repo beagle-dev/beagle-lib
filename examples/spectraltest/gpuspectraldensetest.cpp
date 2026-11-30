@@ -12,7 +12,8 @@
  *     precision (relative 1e-4 of the largest value), and so does the standard GPU implementation against the
  *     standard CPU one. Both sum over the padded states, which must stay zero in every partial. With MANUAL
  *     and more than 4 states the GPU follows the caller's transposes (as in hmctest5): it takes Q^T, and the
- *     standard implementation takes transposed matrices in pre-order operations (spectral transposes them itself);
+ *     standard implementation takes transposed matrices in pre-order operations (spectral transposes them itself).
+ *     The state tip is neither the first edge nor the last, and is also a call's only edge;
  *   - getTransitionMatrix returns matrices set by setTransitionMatrices (and, with MANUAL, setDifferentialMatrix);
  *   - a dense read of an index without dense contents returns BEAGLE_ERROR_OUT_OF_RANGE: calculateEdgeDerivatives,
  *     and getTransitionMatrix of an index written only by updateTransitionMatrices or never written;
@@ -217,12 +218,14 @@ static int setUp(bool gpu, bool spectral, int resource, long long transposeFlag,
     return instance;
 }
 
-static const int postIndices[] = {0, 1, 2, 3, 4, 5};
-static const int preIndices[] = {7, 8, 9, 10, 11, 12};
-static const int derivativeIndices[] = {kQComplex, kQReal, kQComplex, kQReal, kQComplex, kQReal};
+// the edges, not in the order of their nodes: 0 is the state tip, 1 to 3 have partials, 4 and 5 are internal
+static const int postIndices[] = {4, 1, 0, 5, 3, 2};
+static const int preIndices[] = {11, 8, 7, 12, 10, 9};
+static const int derivativeIndices[] = {kQComplex, kQReal, kQComplex, kQReal, kQReal, kQComplex};
+static const int stateEdge = 2;
 
-// setDifferentialMatrix (Q, or Q^T when transposed) and calculateEdgeDerivatives; derivatives per node and pattern,
-// then the per-node sums
+// setDifferentialMatrix (Q, or Q^T when transposed) and calculateEdgeDerivatives; derivatives per edge and pattern,
+// then the per-edge sums and squared sums, then the state tip's sum from a call of its own
 static int derivatives(int instance, int n, bool transposed, std::vector<double>& out) {
     const int categories = 2, patterns = 7;
     const std::vector<double> qComplex = qComplexMatrix(n, transposed);
@@ -231,17 +234,21 @@ static int derivatives(int instance, int n, bool transposed, std::vector<double>
     if (code == BEAGLE_SUCCESS) code = beagleSetDifferentialMatrix(instance, kQReal, qReal.data());
     if (code != BEAGLE_SUCCESS) return code;
     const int weightsIndex = 0;
-    std::vector<double> perPattern(6 * patterns), sums(6);
+    std::vector<double> perPattern(6 * patterns), sums(6), squares(6), alone(1);
     code = beagleCalculateEdgeDerivatives(instance, postIndices, preIndices, derivativeIndices, &weightsIndex, 6,
-                                          perPattern.data(), sums.data(), NULL);
+                                          perPattern.data(), sums.data(), squares.data());
+    if (code == BEAGLE_SUCCESS)
+        code = beagleCalculateEdgeDerivatives(instance, postIndices + stateEdge, preIndices + stateEdge,
+                                              derivativeIndices + stateEdge, &weightsIndex, 1, NULL, alone.data(), NULL);
     out = perPattern;
-    out.insert(out.end(), sums.begin(), sums.end());
+    for (const std::vector<double>* v : {&sums, &squares, &alone})
+        out.insert(out.end(), v->begin(), v->end());
     return code;
 }
 
 // calculateCrossProducts over the same six edges: the stateCount x stateCount sum
 static int crossProducts(int instance, int n, std::vector<double>& out) {
-    const double edgeLengths[] = {0.3, 0.5, 0.7, 0.4, 0.2, 0.6}; // by node, as in setUp
+    const double edgeLengths[] = {0.2, 0.5, 0.3, 0.6, 0.4, 0.7}; // as in setUp
     const int ratesIndex = 0, weightsIndex = 0;
     out.assign(n * n, 0.0);
     return beagleCalculateCrossProductDerivative(instance, postIndices, preIndices, &ratesIndex, &weightsIndex,

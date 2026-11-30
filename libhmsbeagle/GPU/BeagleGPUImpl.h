@@ -1070,6 +1070,10 @@ private:
 
     int  reorderPatternsByPartition();
 
+    // a buffer of pattern weights, those of the padding patterns 0: setPatternWeights and the reordering write the first
+    // kPatternCount, and calcEdgeFirstDerivatives and calcCrossProducts read kPaddedPatternCount
+    GPUPtr allocatePatternWeights();
+
     int transposeTransitionMatricesOnTheFly(const int *operations,
                                             int operationCount,
                                             std::vector<int>& newOperation);
