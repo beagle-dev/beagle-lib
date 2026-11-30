@@ -27,6 +27,7 @@
 #include "libhmsbeagle/CPU/EigenDecomposition.h"
 #include "libhmsbeagle/CPU/AdjointMethods.h"
 
+#include <algorithm>
 #include <memory>
 #include <vector>
 #include <thread>
@@ -1477,7 +1478,7 @@ protected:
     // the BLAS threads of work that one thread of this instance does alone (blasThreadsBegin,
     // BeagleCPUAdjointBatched.hpp): the instance's threads (setCPUThreadCount's, or its pool's), or 1
     int blasThreadsOfInstance() const {
-        return std::max({1, kRequestedThreadCount, (kThreadingEnabled ? kNumThreads : 1)});
+        return std::max(std::max(1, kRequestedThreadCount), kThreadingEnabled ? kNumThreads : 1);
     }
 
 private:
