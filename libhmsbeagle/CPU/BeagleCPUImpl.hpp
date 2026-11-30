@@ -3822,8 +3822,12 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calculateCrossProducts(const int *postBuf
  *
  * With auto-partitioned CPU threads, the patterns are split into J contiguous jobs on the instance's thread pool,
  * each with its own m x m accumulator: J = min(threads, patterns / 16, accumulator budget / 8 m^2), with a budget
- * of 1 GiB (or BEAGLE_HESSIAN_ACCUMULATOR_BYTES). The jobs are summed in order, so a given J is reproducible. Each
- * job runs its BLAS single-threaded (Accelerate on macOS 15 and later), since the jobs already fill the cores.
+ * of 1 GiB (or BEAGLE_HESSIAN_ACCUMULATOR_BYTES). The jobs are summed in order, so a given J is reproducible. The
+ * threads the jobs leave become slot workers: each job gets W = threads / J workers (itself and W - 1 pool threads of
+ * its own), and a node's passes over its descendant slots (the lifts, case 2 and pdot / case 1) are split over them
+ * when each part has at least 2^18 flops (or BEAGLE_HESSIAN_SLOT_FLOPS). The parts write disjoint slots of zdot and
+ * disjoint entries of A, so the result does not depend on W beyond the GEMM row tiling. Every job and worker runs its
+ * BLAS single-threaded (Accelerate on macOS 15 and later), since they already fill the cores.
  */
 
 // in BeagleCPUAdjointBatched.hpp, included at the end of this file
@@ -4056,16 +4060,23 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessian(const HessianTopology& t,
     };
     const size_t budget = bytesFromEnv("BEAGLE_HESSIAN_SCRATCH_BYTES", (size_t) 64 << 20);
     const size_t accumulatorBudget = bytesFromEnv("BEAGLE_HESSIAN_ACCUMULATOR_BYTES", (size_t) 1 << 30);
+    // the least work (flops) per worker for a node's slots to be split over a job's workers
+    const size_t slotFlops = bytesFromEnv("BEAGLE_HESSIAN_SLOT_FLOPS", (size_t) 1 << 18);
 
     // jobs: one per pool thread when the patterns are auto-partitioned, capped by the accumulator budget; each takes
-    // a contiguous range of the patterns, and the jobs are reduced in order (reproducible for a given job count)
-    int J = 1;
-    if (kThreadingEnabled && kAutoPartitioningEnabled && kPartitionCount > 1 && kNumThreads > 1 && kPatternCount > 1) {
+    // a contiguous range of the patterns, and the jobs are reduced in order (reproducible for a given job count).
+    // The threads the jobs leave go to slot workers: each job has W - 1 helper threads of its own, which take parts of
+    // a node's slots (the descendant branches) when a node has enough work
+    int J = 1, W = 1;
+    const bool threaded = kThreadingEnabled && kAutoPartitioningEnabled && kPartitionCount > 1 && kNumThreads > 1;
+    if (threaded && kPatternCount > 1) {
         const size_t accumulatorBytes = sizeof(double) * (size_t) m * m;
         // at least 16 patterns per job: fewer leave the GEMMs thin and cost an m x m reduction each
         J = (int) std::min<size_t>({(size_t) kNumThreads, (size_t) std::max(1, kPatternCount / 16),
                                     std::max<size_t>(1, accumulatorBudget / accumulatorBytes)});
     }
+    if (threaded && m > 1)
+        W = std::min(kNumThreads / J, m); // J = 1 runs on the calling thread, so its helpers are pool threads 0..W-2
 
     // everything is allocated here, before any job starts: std::bad_alloc becomes BEAGLE_ERROR_OUT_OF_MEMORY with
     // the outputs untouched
@@ -4078,16 +4089,24 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessian(const HessianTopology& t,
         job.B = (int) std::max<size_t>(1, std::min<size_t>({budget / perPattern, (size_t) 64,
                                                             (size_t) std::max(job.count, 1)}));
         const size_t V = (size_t) K * job.B * S;
-        // at least 4 slots (the thin case 2 keeps up to 4 there), at most m
-        job.TX = (int) std::min<size_t>(std::max<size_t>(4, budget / 4 / (sizeof(double) * V)), (size_t) m);
+        // at least 4 slots (the thin case 2 keeps up to 4 there), at most m; the W workers' tiles share a quarter of
+        // the budget
+        job.TX = (int) std::min<size_t>(std::max<size_t>(4, budget / 4 / W / (sizeof(double) * V)), (size_t) m);
         job.A.assign((size_t) m * m, 0.0); job.D.assign(m, 0.0); job.grad.assign(m, 0.0);
-        job.G.resize((size_t) m * V); job.X.resize((size_t) job.TX * V);
+        job.G.resize((size_t) m * V);
         for (std::vector<double>* v : {&job.z1, &job.z2, &job.u, &job.pz, &job.sv, &job.w, &job.f1, &job.f2})
             v->resize(V);
         // T: the slots of one pass over a subtree (lift, thin case 2, pdot / case 1 while the slots are in cache; the
         // lift GEMMs for S > 4 run through Lt): the X tile size, a quarter of the budget
         job.T = job.TX;
-        job.Lt.resize((size_t) job.T * job.B * S);
+        job.workers.resize(W);
+        for (HessianWorker& worker : job.workers) {
+            worker.X.resize((size_t) job.TX * V);
+            worker.Lt.resize((size_t) job.T * job.B * S);
+            worker.Pd.resize((size_t) S * S);
+        }
+        job.helperBase = (J == 1) ? 0 : j * W + 1;
+        job.slotFlops = slotFlops;
         job.Pd.resize((size_t) S * S); job.Qd.resize((size_t) S * S);
         job.pb.resize((size_t) job.B * S); job.qb.resize((size_t) job.B * S);
         job.g.resize((size_t) m * job.B); job.gs.resize((size_t) m * job.B);
@@ -4096,7 +4115,10 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessian(const HessianTopology& t,
     }
 
     if (J == 1) {
+        // with helpers, every worker runs its BLAS single-threaded, since the workers fill the cores
+        const int blasThreading = (W > 1) ? adjoint_batched::blasSingleThreadedBegin() : 0;
         jobs[0].returnCode = calcEdgeHessianRange(t, catW, jobs[0]);
+        if (W > 1) adjoint_batched::blasThreadingRestore(blasThreading);
     } else {
         for (int j = 0; j < J; j++) {
             HessianJob* job = &jobs[j];
@@ -4106,7 +4128,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessian(const HessianTopology& t,
                 adjoint_batched::blasThreadingRestore(blasThreading);
             });
             gFutures[j] = task.get_future();
-            threadData* td = &gThreads[j];
+            threadData* td = &gThreads[j * W]; // its helpers are the next W - 1 pool threads
             std::unique_lock<std::mutex> lock(td->m);
             td->jobs.push(std::move(task));
             lock.unlock();
@@ -4170,7 +4192,6 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
     std::vector<double>& D = job.D;
     std::vector<double>& grad = job.grad;
     std::vector<double>& G = job.G;
-    std::vector<double>& X = job.X;
     std::vector<double>& z1 = job.z1;
     std::vector<double>& z2 = job.z2;
     std::vector<double>& u = job.u;
@@ -4183,7 +4204,6 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
     std::vector<double>& Qd = job.Qd;
     std::vector<double>& pb = job.pb;
     std::vector<double>& qb = job.qb;
-    std::vector<double>& Lt = job.Lt;
     std::vector<double>& g = job.g;
     std::vector<double>& gs = job.gs;
     std::vector<double>& lPrime = job.lPrime;
@@ -4226,6 +4246,42 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
             case 3: hessianTimesFixed<3>(rows, In, ldi, Mt, C); break;
             default: hessianTimesFixed<4>(rows, In, ldi, Mt, C); break;
         }
+    };
+
+    // the slots [a, b) of one pass, split over the job's workers when each part has at least slotFlops of work
+    // (flopsPerSlot each): part w runs f(lo, hi, w), part 0 on this thread and the others on the job's helper threads.
+    // The parts write disjoint slots of G and disjoint entries of A, and each uses only its worker's scratch
+    const int W = (int) job.workers.size();
+    auto forSlots = [&](int a, int b, size_t flopsPerSlot, const std::function<void(int, int, int)>& f) {
+        const int n = b - a;
+        if (n <= 0)
+            return;
+        const size_t parts = std::min<size_t>({(size_t) W, (size_t) n,
+                                               (size_t) n * flopsPerSlot / std::max<size_t>(1, job.slotFlops)});
+        if (parts <= 1) {
+            f(a, b, 0);
+            return;
+        }
+        const int P = (int) parts;
+        std::vector<std::future<void>> done;
+        done.reserve(P - 1);
+        for (int w = 1; w < P; w++) {
+            const int lo = a + (int) (((long long) n * w) / P), hi = a + (int) (((long long) n * (w + 1)) / P);
+            std::packaged_task<void()> task([&f, lo, hi, w]() {
+                const int blasThreading = adjoint_batched::blasSingleThreadedBegin();
+                f(lo, hi, w);
+                adjoint_batched::blasThreadingRestore(blasThreading);
+            });
+            done.push_back(task.get_future());
+            threadData* td = &gThreads[job.helperBase + w - 1];
+            std::unique_lock<std::mutex> lock(td->m);
+            td->jobs.push(std::move(task));
+            lock.unlock();
+            td->cv.notify_one();
+        }
+        f(a, a + (int) (n / P), 0);
+        for (std::future<void>& d : done)
+            d.wait();
     };
 
     for (int s0 = 0; s0 < job.count; s0 += B) {
@@ -4304,22 +4360,23 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
             }
         };
 
-        // the lift zdot_{c,i} = P_c pdot_{c,i} of the n slots from i0, in the subtree of c below c: in place for small
-        // S, else T slots per GEMM through Lt
-        auto lift = [&](int c, int i0, int n) {
+        // the lift zdot_{c,i} = P_c pdot_{c,i} of the n slots from i0, in the subtree of c below c, by worker wk: in
+        // place for small S, else T slots per GEMM through its Lt
+        auto lift = [&](int c, int i0, int n, int wk) {
             if (n <= 0)
                 return;
+            double* Lt = job.workers[wk].Lt.data();
             for (int cat = 0; cat < K; cat++) {
                 int ldP;
-                const double* Pc = matrixD(t.P[c], cat, Pd.data(), ldP);
+                const double* Pc = matrixD(t.P[c], cat, job.workers[wk].Pd.data(), ldP);
                 if (smallS) {
                     times(n * Bk, Grow(cat, i0), S, Pc, ldP, true, Grow(cat, i0));
                     continue;
                 }
                 for (int j0 = i0; j0 < i0 + n; j0 += T) {
                     const int tx = std::min(T, i0 + n - j0);
-                    times(tx * Bk, Grow(cat, j0), S, Pc, ldP, true, Lt.data());
-                    std::copy(Lt.data(), Lt.data() + (size_t) tx * R, Grow(cat, j0));
+                    times(tx * Bk, Grow(cat, j0), S, Pc, ldP, true, Lt);
+                    std::copy(Lt, Lt + (size_t) tx * R, Grow(cat, j0));
                 }
             }
         };
@@ -4415,13 +4472,16 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
             }
 
             const int b1 = t.begin[c1], n1 = c1 - b1 + 1;
+            const size_t liftFlops = 2 * L * S, pdotFlops = 2 * L;
             if (c2 < 0) { // degree 2: lift and pdot / case 1 in one pass of T slots (nothing at a degree-2 root)
                 if (k >= 0)
-                    for (int i0 = b1; i0 <= c1; i0 += T) {
-                        const int tx = std::min(T, c1 - i0 + 1);
-                        lift(c1, i0, std::min(tx, c1 - i0));
-                        for (int i = i0; i < i0 + tx; i++) pdotCase1(i, k, f1.data());
-                    }
+                    forSlots(b1, c1 + 1, liftFlops + pdotFlops, [&](int lo, int hi, int wk) {
+                        for (int i0 = lo; i0 < hi; i0 += T) {
+                            const int tx = std::min(T, hi - i0);
+                            lift(c1, i0, std::min(tx, c1 - i0), wk);
+                            for (int i = i0; i < i0 + tx; i++) pdotCase1(i, k, f1.data());
+                        }
+                    });
                 return BEAGLE_SUCCESS;
             }
             const int b2 = t.begin[c2], n2 = c2 - b2 + 1;
@@ -4432,62 +4492,74 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopolog
                 const bool firstSmall = n1 <= n2;
                 const int cs = firstSmall ? c1 : c2, cl = firstSmall ? c2 : c1;
                 const int sb = t.begin[cs], sn = cs - sb + 1, lb = t.begin[cl];
-                lift(cs, sb, sn - 1);
+                double* X = job.workers[0].X.data(); // read by every worker
+                lift(cs, sb, sn - 1, 0);
                 for (int cat = 0; cat < K; cat++) {
                     const double* wc = w.data() + (size_t) cat * R;
                     for (int r = 0; r < sn; r++) {
                         const double* zr = Grow(cat, sb + r);
-                        double* xr = X.data() + ((size_t) cat * sn + r) * R;
+                        double* xr = X + ((size_t) cat * sn + r) * R;
                         for (size_t x = 0; x < R; x++) xr[x] = wc[x] * zr[x];
                     }
                 }
                 const double* fl = firstSmall ? f2.data() : f1.data();
-                for (int i0 = lb; i0 <= cl; i0 += T) {
-                    const int tx = std::min(T, cl - i0 + 1);
-                    lift(cl, i0, std::min(tx, cl - i0));
-                    for (int i = i0; i < i0 + tx; i++) {
-                        double acc[4] = {0.0, 0.0, 0.0, 0.0};
-                        for (int cat = 0; cat < K; cat++) {
-                            const double* zi = Grow(cat, i);
-                            for (int r = 0; r < sn; r++)
-                                acc[r] += adjoint_batched::dot(X.data() + ((size_t) cat * sn + r) * R, zi, R);
+                forSlots(lb, cl + 1, liftFlops + pdotFlops + 2 * L * sn, [&](int lo, int hi, int wk) {
+                    for (int i0 = lo; i0 < hi; i0 += T) {
+                        const int tx = std::min(T, hi - i0);
+                        lift(cl, i0, std::min(tx, cl - i0), wk);
+                        for (int i = i0; i < i0 + tx; i++) {
+                            double acc[4] = {0.0, 0.0, 0.0, 0.0};
+                            for (int cat = 0; cat < K; cat++) {
+                                const double* zi = Grow(cat, i);
+                                for (int r = 0; r < sn; r++)
+                                    acc[r] += adjoint_batched::dot(X + ((size_t) cat * sn + r) * R, zi, R);
+                            }
+                            for (int r = 0; r < sn; r++) {
+                                if (firstSmall) A[(size_t) (sb + r) * m + i] += acc[r];
+                                else            A[(size_t) i * m + (sb + r)] += acc[r];
+                            }
+                            if (k >= 0) pdotCase1(i, k, fl);
                         }
-                        for (int r = 0; r < sn; r++) {
-                            if (firstSmall) A[(size_t) (sb + r) * m + i] += acc[r];
-                            else            A[(size_t) i * m + (sb + r)] += acc[r];
-                        }
-                        if (k >= 0) pdotCase1(i, k, fl);
                     }
-                }
+                });
                 if (k >= 0) {
                     const double* fs = firstSmall ? f1.data() : f2.data();
                     for (int i = sb; i <= cs; i++) pdotCase1(i, k, fs);
                 }
                 return BEAGLE_SUCCESS;
             }
-            // both sides wider: lift both, case 2 as GEMMs of TX weighted slots against the second side, then the
-            // pdot / case 1 pass
-            lift(c1, b1, n1 - 1);
-            lift(c2, b2, n2 - 1);
-            for (int i0 = b1; i0 <= c1; i0 += TX) {
-                const int tx = std::min(TX, c1 - i0 + 1);
-                for (int cat = 0; cat < K; cat++) {
-                    const double* wc = w.data() + (size_t) cat * R;
-                    double* Xc = X.data() + (size_t) cat * TX * R;
-                    for (int r = 0; r < tx; r++) {
-                        const double* zi = Grow(cat, i0 + r);
-                        double* xi = Xc + (size_t) r * R;
-                        for (size_t x = 0; x < R; x++) xi[x] = wc[x] * zi[x];
+            // both sides wider: lift both (one split over the n1 - 1 + n2 - 1 slots below c1 and c2), case 2 as GEMMs
+            // of TX weighted slots of the first side against the second, each tile followed by its pdot / case 1,
+            // then the second side's pdot / case 1
+            forSlots(0, n1 - 1 + n2 - 1, liftFlops, [&](int lo, int hi, int wk) {
+                const int split = n1 - 1;
+                if (lo < split) lift(c1, b1 + lo, std::min(hi, split) - lo, wk);
+                if (hi > split) lift(c2, b2 + std::max(lo, split) - split, hi - std::max(lo, split), wk);
+            });
+            forSlots(b1, c1 + 1, 2 * L * n2 + L + pdotFlops, [&](int lo, int hi, int wk) {
+                double* X = job.workers[wk].X.data();
+                for (int i0 = lo; i0 < hi; i0 += TX) {
+                    const int tx = std::min(TX, hi - i0);
+                    for (int cat = 0; cat < K; cat++) {
+                        const double* wc = w.data() + (size_t) cat * R;
+                        double* Xc = X + (size_t) cat * TX * R;
+                        for (int r = 0; r < tx; r++) {
+                            const double* zi = Grow(cat, i0 + r);
+                            double* xi = Xc + (size_t) r * R;
+                            for (size_t x = 0; x < R; x++) xi[x] = wc[x] * zi[x];
+                        }
                     }
+                    for (int cat = 0; cat < K; cat++)
+                        adjoint_batched::gemm(false, true, tx, n2, (int) R, 1.0, X + (size_t) cat * TX * R,
+                                              (int) R, Grow(cat, b2), (int) R, 1.0, A.data() + (size_t) i0 * m + b2, m);
+                    if (k >= 0)
+                        for (int i = i0; i < i0 + tx; i++) pdotCase1(i, k, f1.data());
                 }
-                for (int cat = 0; cat < K; cat++)
-                    adjoint_batched::gemm(false, true, tx, n2, (int) R, 1.0, X.data() + (size_t) cat * TX * R,
-                                          (int) R, Grow(cat, b2), (int) R, 1.0, A.data() + (size_t) i0 * m + b2, m);
-            }
-            if (k >= 0) {
-                for (int i = b1; i <= c1; i++) pdotCase1(i, k, f1.data());
-                for (int i = b2; i <= c2; i++) pdotCase1(i, k, f2.data());
-            }
+            });
+            if (k >= 0)
+                forSlots(b2, c2 + 1, pdotFlops, [&](int lo, int hi, int) {
+                    for (int i = lo; i < hi; i++) pdotCase1(i, k, f2.data());
+                });
             return BEAGLE_SUCCESS;
         };
 

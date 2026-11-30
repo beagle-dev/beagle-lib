@@ -958,9 +958,10 @@ struct Context {
     bool logLValid = true;                                // false: BEAGLE's log L is known wrong in this mode (§8 #7)
     int blockSize = 4;
     double h = 1e-5;
-    // library reruns with one budget changed (BEAGLE_HESSIAN_SCRATCH_BYTES: block size and X tiles;
-    // BEAGLE_HESSIAN_ACCUMULATOR_BYTES: the thread job count), equal within the block tolerance
-    std::vector<std::pair<const char*, size_t>> budgets;
+    // library reruns, each with some budgets changed (BEAGLE_HESSIAN_SCRATCH_BYTES: block size and X tiles;
+    // BEAGLE_HESSIAN_ACCUMULATOR_BYTES: the thread job count; BEAGLE_HESSIAN_SLOT_FLOPS: when a node's slots are split
+    // over a job's workers), equal within the block tolerance
+    std::vector<std::vector<std::pair<const char*, size_t>>> budgets;
     bool repeat = false;                                  // a second identical library call must be bitwise equal
 };
 
@@ -1050,10 +1051,10 @@ Metrics runOne(const Context& cx, const RunSpec& rs, uint64_t seed) {
             double eb = 0.0;
             for (const auto& budget : cx.budgets) {
                 Vec bH((size_t) B * B, NAN), bG(B, NAN);
-                setBudget(budget.first, budget.second);
+                for (const auto& b : budget) setBudget(b.first, b.second);
                 const int brc = beagleCalculateEdgeHessian(x.inst, posts.data(), pres.data(), qs.data(), &w0, B,
                                                            ops.data(), (int) ops.size(), bG.data(), bH.data());
-                setBudget(budget.first, 0);
+                for (const auto& b : budget) setBudget(b.first, 0);
                 double bsym = 0.0;
                 for (int i = 0; i < B; ++i) for (int j = 0; j < B; ++j) if (!(bH[(size_t) i*B+j] == bH[(size_t) j*B+i])) bsym = INFINITY;
                 const double d = (brc == BEAGLE_SUCCESS) ? std::max({relDiff(bH, libH), relDiff(bG, libG), bsym}) : INFINITY;
@@ -1535,9 +1536,15 @@ int main(int argc, char** argv) {
             const ProblemSpec ps{is.S, 8, ti ? 1024 : 333, ti ? 1 : 2, true, false, true, 1.0, 4242u + ti, 0, false};
             const Problem pr = makeProblem(ps);
             Context cx; cx.pr = &pr; cx.is = is; cx.t0 = pr.tree.length; cx.blockSize = 64;
-            // threaded jobs reproducible, and equal to one job (accumulator budget 1 byte) and to B = 1 per job
+            // threaded jobs reproducible, and equal to one job (accumulator budget 1 byte), to B = 1 per job, and to
+            // every node's slots split over the workers (slot flops 1): one job with 4 workers, and 2 jobs with 2
             cx.repeat = true;
-            cx.budgets = {{"BEAGLE_HESSIAN_ACCUMULATOR_BYTES", 1}, {"BEAGLE_HESSIAN_SCRATCH_BYTES", 1}};
+            const size_t twoJobs = 2 * sizeof(double) * pr.nodeOrder.size() * pr.nodeOrder.size();
+            cx.budgets = {{{"BEAGLE_HESSIAN_ACCUMULATOR_BYTES", 1}}, {{"BEAGLE_HESSIAN_SCRATCH_BYTES", 1}},
+                          {{"BEAGLE_HESSIAN_ACCUMULATOR_BYTES", 1}, {"BEAGLE_HESSIAN_SLOT_FLOPS", 1}},
+                          {{"BEAGLE_HESSIAN_ACCUMULATOR_BYTES", twoJobs}, {"BEAGLE_HESSIAN_SLOT_FLOPS", 1}},
+                          {{"BEAGLE_HESSIAN_ACCUMULATOR_BYTES", 1}, {"BEAGLE_HESSIAN_SLOT_FLOPS", 1},
+                           {"BEAGLE_HESSIAN_SCRATCH_BYTES", 1}}};
             pickSecond(cx, ps.seed);
             const HostResult R1_0 = hostReference(pr, cx.t0, pr.nodeOrder), R1_1 = hostReference(pr, cx.t1, pr.nodeOrder);
             cx.R1_0 = &R1_0; cx.R1_1 = &R1_1;
@@ -1584,8 +1591,8 @@ int main(int argc, char** argv) {
         if (neg) { pr.patternWeights[2] = -0.75; pr.patternWeights[7] = -2.0; pr.patternWeights[149] = -1.0; }
         Context cx; cx.pr = &pr; cx.is = is; cx.t0 = pr.tree.length; cx.blockSize = 16;
         const size_t m = pr.nodeOrder.size();
-        cx.budgets = {{"BEAGLE_HESSIAN_SCRATCH_BYTES", 1},
-                      {"BEAGLE_HESSIAN_SCRATCH_BYTES", 5 * sizeof(double) * m * pr.K * is.S}};
+        cx.budgets = {{{"BEAGLE_HESSIAN_SCRATCH_BYTES", 1}},
+                      {{"BEAGLE_HESSIAN_SCRATCH_BYTES", 5 * sizeof(double) * m * pr.K * is.S}}};
         pickSecond(cx, ps.seed);
         const HostResult R1_0 = hostReference(pr, cx.t0, pr.nodeOrder), R1_1 = hostReference(pr, cx.t1, pr.nodeOrder);
         cx.R1_0 = &R1_0; cx.R1_1 = &R1_1;
