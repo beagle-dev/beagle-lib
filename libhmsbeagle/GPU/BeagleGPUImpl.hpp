@@ -8208,11 +8208,13 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calcEdgeFirstDerivatives(const int *postB
 
     int instructionOffset = 0;
     int statesTipsCount = 0;
+    std::vector<int> position(totalCount); // each edge's place in the queue, where the state tips come first
 
     if (kCompactBufferCount > 0) {
         for (int i = 0; i < totalCount; ++i) {
 
             if (postBufferIndices[i] < kCompactBufferCount) {
+                position[i] = instructionOffset / 3;
                 hDerivativeQueue[instructionOffset++] = hStatesOffsets[postBufferIndices[i]];
                 hDerivativeQueue[instructionOffset++] = hPartialsOffsets[preBufferIndices[i]];
                 hDerivativeQueue[instructionOffset++] = firstDerivativeIndices[i] * kIndexOffsetMat;
@@ -8223,6 +8225,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calcEdgeFirstDerivatives(const int *postB
 
     for (int i = 0; i < totalCount; i++) {
         if (postBufferIndices[i] >= kCompactBufferCount) {
+            position[i] = instructionOffset / 3;
             hDerivativeQueue[instructionOffset++] = hPartialsOffsets[postBufferIndices[i]];
             hDerivativeQueue[instructionOffset++] = hPartialsOffsets[preBufferIndices[i]];
             hDerivativeQueue[instructionOffset++] = firstDerivativeIndices[i] * kIndexOffsetMat;
@@ -8241,18 +8244,20 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calcEdgeFirstDerivatives(const int *postB
                 dMatricesOrigin,
                 dDerivativeQueue,
                 dWeightsOrigin, // TODO Use categoryWeightsIndices
-                0, statesTipsCount, kPaddedPatternCount, kCategoryCount, false);
+                0, statesTipsCount, kPaddedPatternCount, kCategoryCount, statesTipsCount == totalCount);
     }
 
-    kernels->PartialsPartialsEdgeFirstDerivatives(
-            dMultipleDerivatives,
-            dPartialsOrigin,
-            dMatricesOrigin,
-            dDerivativeQueue,
-            dWeightsOrigin, // TODO Use categoryWeightsIndices
-            statesTipsCount, (totalCount - statesTipsCount), kPaddedPatternCount, kCategoryCount, true);
+    if (statesTipsCount < totalCount) {
+        kernels->PartialsPartialsEdgeFirstDerivatives(
+                dMultipleDerivatives,
+                dPartialsOrigin,
+                dMatricesOrigin,
+                dDerivativeQueue,
+                dWeightsOrigin, // TODO Use categoryWeightsIndices
+                statesTipsCount, (totalCount - statesTipsCount), kPaddedPatternCount, kCategoryCount, true);
+    }
 
-    std::vector<Real> hTmp(totalCount * kPaddedPatternCount); // TODO Use existing buffer
+    std::vector<Real> hTmp(totalCount * std::max(kPaddedPatternCount, 2)); // the sites, or both sums. TODO Use existing buffer
 
     if (outFirstDerivatives != NULL) {
 
@@ -8260,7 +8265,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calcEdgeFirstDerivatives(const int *postB
 
         for (int i = 0; i < totalCount; ++i) {
             beagleMemCpy(outFirstDerivatives + i * kPatternCount,
-                         hTmp.data() + i * kPaddedPatternCount,
+                         hTmp.data() + position[i] * kPaddedPatternCount,
                          kPatternCount);
         }
     }
@@ -8292,12 +8297,14 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calcEdgeFirstDerivatives(const int *postB
 
         length = 0;
         if (outSumFirstDerivatives != NULL) {
-            beagleMemCpy(outSumFirstDerivatives, hTmp.data(), totalCount);
+            for (int i = 0; i < totalCount; ++i)
+                outSumFirstDerivatives[i] = (double) hTmp[position[i]];
             length += totalCount;
         }
 
         if (outSumSquaredFirstDerivatives != NULL) {
-            beagleMemCpy(outSumSquaredFirstDerivatives, hTmp.data() + length, totalCount);
+            for (int i = 0; i < totalCount; ++i)
+                outSumSquaredFirstDerivatives[i] = (double) hTmp[length + position[i]];
         }
     }
 
@@ -8339,10 +8346,12 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calcCrossProducts(const int *postBufferIn
 
     int instructionOffset = 0;
     int statesTipsCount = 0;
+    int lengthCount = 0;
 
     if (kCompactBufferCount > 0) {
         for (int i = 0; i < totalCount; ++i) {
             if (postBufferIndices[i] < kCompactBufferCount) {
+                hDistanceQueue[lengthCount++] = (Real) edgeLengths[i]; // in the queue's order, the state tips first
                 hDerivativeQueue[instructionOffset++] = hStatesOffsets[postBufferIndices[i]];
                 hDerivativeQueue[instructionOffset++] = hPartialsOffsets[preBufferIndices[i]];
                 ++statesTipsCount;
@@ -8352,6 +8361,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calcCrossProducts(const int *postBufferIn
 
     for (int i = 0; i < totalCount; i++) {
         if (postBufferIndices[i] >= kCompactBufferCount) {
+            hDistanceQueue[lengthCount++] = (Real) edgeLengths[i];
             hDerivativeQueue[instructionOffset++] = hPartialsOffsets[postBufferIndices[i]];
             hDerivativeQueue[instructionOffset++] = hPartialsOffsets[preBufferIndices[i]];
         }
@@ -8362,10 +8372,6 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calcCrossProducts(const int *postBufferIn
     const double* categoryRates = hCategoryRates[0]; // TODO parameterize index
     const GPUPtr categoryWeights = dWeightsOrigin;
 
-    int lengthCount = 0;
-    for (int i = 0; i < totalCount; i++) {
-        hDistanceQueue[lengthCount++] = (Real) edgeLengths[i];
-    }
     for (int i = 0; i < kCategoryCount; i++) {
         hDistanceQueue[lengthCount++] = (Real) categoryRates[i];
     }
