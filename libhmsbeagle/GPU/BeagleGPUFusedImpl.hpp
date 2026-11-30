@@ -35,7 +35,8 @@ namespace gpu {
 
 BEAGLE_GPU_TEMPLATE
 BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::BeagleGPUFusedImpl()
-    : fFused(0), fFusedLevels(0), fPreLevels(0), kLevelsMode(-1), kPatternsPerGroup(0), kLevelGroupSize(128), kPreGroupSize(128),
+    : fFused(0), fFusedLevels(0), fPreLevels(0), fEdges(0), kEdgeGroupSize(128), kEdgePatterns(128), kEdgesPerGroup(1),
+      dEdgeSums(0), kEdgeSumCapacity(0), kLevelsMode(-1), kPatternsPerGroup(0), kLevelGroupSize(128), kPreGroupSize(128),
       kPreWideGroupSize(128), kReciprocal(true), dFusedOps(0), kOpCapacity(0), hFusedOps(NULL), kFusedOpsBytes(0),
       kFusedOpsPos(0) {
     this->kDeviceFlags = BEAGLE_FLAG_PARALLELOPS_FUSED;   // TinyGPU AMD: the FUSED_ variant
@@ -48,6 +49,7 @@ BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::~BeagleGPUFusedImpl() {
         this->gpu->FreeMemory(dFusedOps);
     }
     if (hFusedOps) this->gpu->FreeHostMemory(hFusedOps);
+    if (dEdgeSums) this->gpu->FreeMemory(dEdgeSums);
 }
 
 BEAGLE_GPU_TEMPLATE
@@ -168,6 +170,18 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::createInstance(
         }
         // at 4 states with many patterns a wide pre-order list fills larger groups (measured on the RTX 4060)
         kPreWideGroupSize = (block == NULL && this->kPaddedStateCount == 4 && this->kPaddedPatternCount >= 1000 ? 256 : kPreGroupSize);
+    }
+
+    const char* edges = getenv("BEAGLE_FUSED_EDGES");
+    if (edges == NULL || atoi(edges) != 0) {
+        fEdges = this->gpu->GetFunction("kernelEdgeDerivativesFused");
+        if (this->kPaddedStateCount != 4) {   // a work-item per four states and pattern, at most FUSED_EDGE_MAX_GROUP (kernelsFused.cu)
+            const int tiles = this->kPaddedStateCount / 4, pairs = 256 / tiles;
+            kEdgePatterns  = std::min(pairs, this->kPaddedPatternCount);
+            kEdgesPerGroup = pairs / kEdgePatterns;
+            if (kEdgePatterns < this->kPaddedPatternCount) kEdgesPerGroup = 1;   // (the pattern sums' local memory)
+            kEdgeGroupSize = kEdgesPerGroup * kEdgePatterns * tiles;
+        }
     }
 
     int capacity = partialsBufferCount + compactBufferCount;
@@ -452,6 +466,70 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::updatePrePartials(const int* operati
     this->gpu->SynchronizeHost();
 #endif
 
+    return BEAGLE_SUCCESS;
+}
+
+/* The sums over the patterns in one launch, a group per branch; the standard path, which the patterns' own derivatives take,
+ * makes a launch for the state tips, one for the other branches and one or two reductions over all the site derivatives. */
+BEAGLE_GPU_TEMPLATE
+int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::calculateEdgeDerivatives(const int* postBufferIndices,
+                                                                     const int* preBufferIndices,
+                                                                     const int* derivativeMatrixIndices,
+                                                                     const int* categoryWeightsIndices,
+                                                                     const int* categoryRatesIndices,
+                                                                     const int* cumulativeScaleIndices,
+                                                                     int count,
+                                                                     double* outDerivatives,
+                                                                     double* outSumDerivatives,
+                                                                     double* outSumSquaredDerivatives) {
+    if (!fEdges || count == 0 || outDerivatives != NULL)
+        return BeagleGPUImpl<Real>::calculateEdgeDerivatives(postBufferIndices, preBufferIndices, derivativeMatrixIndices,
+                                                             categoryWeightsIndices, categoryRatesIndices, cumulativeScaleIndices,
+                                                             count, outDerivatives, outSumDerivatives, outSumSquaredDerivatives);
+    if (outSumDerivatives == NULL && outSumSquaredDerivatives == NULL)
+        return BEAGLE_SUCCESS;
+
+    GPUInterface* gpuIf = this->gpu;
+    if (kEdgeSumCapacity < count) {
+        if (dEdgeSums) gpuIf->FreeMemory(dEdgeSums);
+        kEdgeSumCapacity = std::max(count, this->getBufferCount());
+        dEdgeSums = gpuIf->AllocateMemory(2 * sizeof(Real) * (size_t) kEdgeSumCapacity);
+    }
+
+    const int edgeWords = 4;
+    const int records = (count * edgeWords + kOpTableWords - 1) / kOpTableWords;
+    unsigned int* table = reserveOpTable(records);
+    const unsigned int matrixStride = this->getMatrixStrideElements();
+    for (int i = 0; i < count; i++) {
+        unsigned int* r = table + i * edgeWords;
+        const int post = postBufferIndices[i];
+        const bool states = (this->dStates[post] != 0);
+        r[0] = states ? 2 : 1;
+        r[1] = states ? this->getStatesOffsetElements(post) : this->getPartialsOffsetElements(post);
+        r[2] = this->getPartialsOffsetElements(preBufferIndices[i]);
+        r[3] = derivativeMatrixIndices[i] * matrixStride;
+    }
+    uploadOpTable(table, records);
+
+    const int squaredOffset = (outSumDerivatives != NULL ? count : 0);
+    const int flags = (outSumDerivatives != NULL ? 1 : 0) | (outSumSquaredDerivatives != NULL ? 2 : 0);   // FUSED_EDGE_SUM, _SQUARED
+    GPUPtr partialsOrigin = this->getPartialsOrigin();
+    GPUPtr statesOrigin   = this->getStatesOrigin();
+    gpuIf->LaunchKernel(fEdges, Dim3Int(kEdgeGroupSize), Dim3Int((count + kEdgesPerGroup - 1) / kEdgesPerGroup), 7, 14,
+                        partialsOrigin,
+                        statesOrigin ? statesOrigin : partialsOrigin,   // never read without state tips
+                        this->getMatricesOrigin(), dFusedOps,
+                        this->dWeightsOrigin,   // the first category weights, as the standard path
+                        this->dPatternWeights, dEdgeSums,
+                        this->kPaddedPatternCount, this->kCategoryCount, kEdgeGroupSize, kEdgePatterns, count, squaredOffset, flags);
+
+    std::vector<Real> sums(2 * (size_t) count);
+    gpuIf->MemcpyDeviceToHost(sums.data(), dEdgeSums, sizeof(Real) * (squaredOffset + (outSumSquaredDerivatives != NULL ? count : 0)));
+    for (int i = 0; i < count; i++) {
+        if (outSumDerivatives != NULL)        outSumDerivatives[i] = (double) sums[i];
+        if (outSumSquaredDerivatives != NULL) outSumSquaredDerivatives[i] = (double) sums[squaredOffset + i];
+    }
+    BEAGLE_GPU_RETURN_IF_LOST();
     return BEAGLE_SUCCESS;
 }
 

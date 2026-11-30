@@ -3,8 +3,9 @@ RDNA emulator (test/mockgpu/amd/emu.py at the pinned tree), no hardware: random 
 states-partials and states-states operations, without scaling, reading factors and writing them (raw and log), each computed
 by per-operation standard launches, by kernelUpPartialsFused and by kernelUpPartialsFusedLevels (the launches
 BeagleGPUFusedImpl makes, or with the group sizes given), and their pre-order counterparts (no scaling) by per-operation
-kernelPartials{Partials,States}Growing launches and by kernelPrePartialsFusedLevels. Every partial and every factor must be
-equal bit for bit.
+kernelPartials{Partials,States}Growing launches and by kernelPrePartialsFusedLevels; and random branches' derivatives, summed
+over the patterns, by kernelPartials{Partials,States}EdgeFirstDerivatives and kernelMultipleNodeSite{,Squared}Reduction and by
+kernelEdgeDerivativesFused. Every partial, every factor and every sum must be equal bit for bit.
 
   amd_fused_emu.py [--arch gfx1100|gfx1201] [--variants SP_4,SP_16,...] [--quick] [--reciprocal 0|1]
 
@@ -251,6 +252,54 @@ def pre_case(prog, prec, S, C, P, seed, reads, tips=7):   # reads: most operatio
         print(f"{'ok  ' if not bad and finite else 'FAIL'} {opt.arch} {prec}_{S} C {C} P {P} pre-order{' reading' if reads else ''} seed {seed} (group {g}, {pg} patterns per group, "
               f"{len(starts) - 1} levels)" + (f": {bad} values differ" if bad else "") + ("" if finite else ": not a usable reference"), flush=True)
 
+def edge_case(prog, prec, S, C, P, seed, edges=6):
+    global failures
+    rng = np.random.default_rng(seed)
+    dt = np.float32 if prec == "SP" else np.float64
+    e = dt().nbytes
+    size = P * S * C                     # buffers: the branches' post-order partials, then their pre-order ones
+    def mem(x):
+        m = Mem(x.nbytes); m.array(x.dtype, x.size)[:] = x; return m
+    partials = (rng.random((2 * edges, size)) * 10.0 ** rng.integers(-4, 2, (2 * edges, size))).astype(dt)
+    matrices = (rng.random((2, C, S, S)) - 0.5).astype(dt)
+    if S > 16:
+        partials.reshape(2 * edges, C, P, S)[:, :, :, S - 3:] = 0
+        matrices[:, :, S - 3:, :] = 0; matrices[:, :, :, S - 3:] = 0
+    states = rng.integers(0, S + 1, (edges, P)).astype(np.int32)
+    if S > 16: states = np.where(states >= S - 3, S, states).astype(np.int32)
+    isStates = [i < edges // 2 for i in range(edges)]   # the state tips first, as the standard path queues them
+    which = rng.integers(0, 2, edges)
+    queue = np.zeros((edges, 3), np.uint32)
+    words = np.zeros((edges, 4), np.uint32)
+    for i in range(edges):
+        below = i * P if isStates[i] else i * size
+        queue[i] = [below, (edges + i) * size, which[i] * C * S * S]
+        words[i] = [2 if isStates[i] else 1, below, (edges + i) * size, which[i] * C * S * S]
+    mP, mS, mM = mem(partials.reshape(-1)), mem(states.reshape(-1)), mem(matrices.reshape(-1))
+    mW, mPW = mem((rng.random(C) + 0.1).astype(dt)), mem(rng.integers(1, 9, P).astype(dt))
+    mQ, mT, mSites = mem(queue.reshape(-1)), mem(words.reshape(-1)), Mem(edges * P * e)
+    mRef, mOut = Mem(2 * edges * e), Mem(2 * edges * e)
+    pbs = {4: 16, 128: 4, 192: 2, 256: 2}.get(S, 8)
+    blocks, block = ((P + pbs * 4 - 1) // (pbs * 4), (16, pbs, 1)) if S == 4 else ((P + pbs - 1) // pbs, (S, pbs, 1))
+    n = edges // 2
+    prog.run("kernelPartialsStatesEdgeFirstDerivatives", [mSites.va, mS.va, mP.va, mM.va, mQ.va, mW.va], [0, P, C], (blocks, n, 1), block)
+    prog.run("kernelPartialsPartialsEdgeFirstDerivatives", [mSites.va, mP.va, mM.va, mQ.va, mW.va], [n, P, C], (blocks, edges - n, 1), block)
+    prog.run("kernelMultipleNodeSiteReduction", [mRef.va, mSites.va, mPW.va], [0, P], (edges, 1, 1), (128, 1, 1))
+    prog.run("kernelMultipleNodeSiteSquaredReduction", [mRef.va, mSites.va, mPW.va], [edges, P], (edges, 1, 1), (128, 1, 1))
+    tiles = S // 4
+    per = 128 if S == 4 else min(256 // tiles, P)                                    # BeagleGPUFusedImpl's patterns and branches per group
+    together = 1 if S == 4 or per < P else 256 // tiles // per
+    g = 128 if S == 4 else together * per * tiles
+    prog.run("kernelEdgeDerivativesFused", [mP.va, mS.va, mM.va, mT.va, mW.va, mPW.va, mOut.va], [P, C, g, per, edges, edges, 3],
+             ((edges + together - 1) // together, 1, 1), (g, 1, 1))
+    u = np.uint32 if prec == "SP" else np.uint64
+    ref, out = mRef.array(dt, 2 * edges).copy(), mOut.array(dt, 2 * edges).copy()
+    bad = int((ref.view(u) != out.view(u)).sum())
+    usable = bool(np.isfinite(ref).all() and (ref != 0).all())
+    if bad or not usable: failures += 1
+    print(f"{'ok  ' if not bad and usable else 'FAIL'} {opt.arch} {prec}_{S} C {C} P {P} edge derivatives seed {seed} (group {g}, {together} at once)"
+          + (f": {bad} of {2 * edges} sums differ" if bad else "") + ("" if usable else ": not a usable reference"), flush=True)
+
 for v in opt.variants.split(","):
     prec, S = v.split("_")[0], int(v.split("_")[1])
     prog = Program(f"{opt.dir}/FUSED_{v}_{opt.arch}.hsaco")
@@ -259,5 +308,8 @@ for v in opt.variants.split(","):
         for mode, log in ((0, 0), (1, 0), (2, 0), (2, 1)):
             case(prog, prec, S, C, P, mode, log, seed=100 * C + 10 * mode + log)
         for seed in (7, 8): pre_case(prog, prec, S, C, P, seed + C, seed == 8)
+        edge_case(prog, prec, S, C, P, 20 + C)
+    edge_case(prog, prec, S, 1, 4 if S == 4 else 1, 40, 8)   # a pattern: several branches per group
+    if S <= 16: edge_case(prog, prec, S, 1, 140, 30, 4)   # more patterns than a block of the sums
 print("amd_fused_emu:", "all equal" if not failures else f"{failures} FAILED")
 sys.exit(1 if failures else 0)

@@ -48,6 +48,12 @@ private:
      * BEAGLE_FUSED_LEVELS = 0 never, 1 whenever the call allows it, unset (auto) by takesLevels. */
     GPUFunction    fFusedLevels;
     GPUFunction    fPreLevels;          // kernelPrePartialsFusedLevels: updatePrePartials, one launch (BEAGLE_FUSED_LEVELS = 0: off)
+    /* kernelEdgeDerivativesFused: calculateEdgeDerivatives' sums over the patterns, one launch for all branches
+     * (BEAGLE_FUSED_EDGES = 0: off). Above 4 states a group computes kEdgePatterns patterns at a time of kEdgesPerGroup branches. */
+    GPUFunction    fEdges;
+    int            kEdgeGroupSize, kEdgePatterns, kEdgesPerGroup;
+    GPUPtr         dEdgeSums;           // the sums and the squared sums, kEdgeSumCapacity branches
+    int            kEdgeSumCapacity;
     int            kLevelsMode;
     int            kPatternsPerGroup;   // BEAGLE_FUSED_LEVELS_PATTERNS, 0: by the pattern count
     int            kLevelGroupSize;     // BEAGLE_FUSED_LEVELS_BLOCK
@@ -102,6 +108,17 @@ public:
                           int operationCount,
                           int cumulativeScaleIndex,
                           BeaglePartialsType partialsType) override;
+
+    int calculateEdgeDerivatives(const int* postBufferIndices,
+                                 const int* preBufferIndices,
+                                 const int* derivativeMatrixIndices,
+                                 const int* categoryWeightsIndices,
+                                 const int* categoryRatesIndices,
+                                 const int* cumulativeScaleIndices,
+                                 int count,
+                                 double* outDerivatives,
+                                 double* outSumDerivatives,
+                                 double* outSumSquaredDerivatives) override;
 
     char* getInstanceName() override;
     int getInstanceDetails(BeagleInstanceDetails* returnInfo) override;

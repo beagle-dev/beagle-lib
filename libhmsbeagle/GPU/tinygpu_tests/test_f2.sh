@@ -6,7 +6,7 @@
 # run's variants (FAKE_AMD_HSACO), once per BEAGLE_FUSED_LEVELS 0 and 1: amd_fused_verdict (env.sh). The fake runs no kernel,
 # so fusedbench's checks fail and its exit status means nothing here; amd_fused_emu.py executes the kernels. Also
 # gpuspectraltest --dense --fused at 4 and 17 states: the pre-order calls of a fused instance are kernelPrePartialsFusedLevels
-# launches and no kernelPartials{Partials,States}Growing ones.
+# launches and no kernelPartials{Partials,States}Growing ones, and its edge derivatives' sums kernelEdgeDerivativesFused ones.
 # The runs go in parallel (env.sh pjob), then one PASS or FAIL line per check; exit 0 only if all pass.
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 require_no_launch_guard
@@ -76,8 +76,8 @@ while IFS='|' read -r label args where; do
     done
 done < <(lines)
 for s in 4 17; do
-    check "gradient at $s states on ${FAKE_AMD_CHIP:-gfx1100}: pre-order in kernelPrePartialsFusedLevels launches only, the card finalized $(verdict grad$s | grep -v 'NO ERRORS' | cut -c1-120)" \
-        "grep -qE 'kernel kernelPrePartialsFusedLevels n=[1-9]' $W/grad$s.err && ! grep -q 'Growing n=' $W/grad$s.err && ! grep -qE \"not found in the build's HSACO|TinyGPU/AMD: .*(failed|this instance fails|the GPU is lost)\" $W/grad$s.err \
+    check "gradient at $s states on ${FAKE_AMD_CHIP:-gfx1100}: pre-order in kernelPrePartialsFusedLevels launches only, sums in kernelEdgeDerivativesFused ones, the card finalized $(verdict grad$s | grep -v 'NO ERRORS' | cut -c1-120)" \
+        "grep -qE 'kernel kernelPrePartialsFusedLevels n=[1-9]' $W/grad$s.err && grep -qE 'kernel kernelEdgeDerivativesFused n=[1-9]' $W/grad$s.err && ! grep -q 'Growing n=' $W/grad$s.err && ! grep -qE \"not found in the build's HSACO|TinyGPU/AMD: .*(failed|this instance fails|the GPU is lost)\" $W/grad$s.err \
          && grep -q 'the plugin finalized the GPU itself; exiting' $W/grad$s.tglog && verdict grad$s | grep -q 'NO ERRORS'"
 done
 check "the level kernel ran where it is asked for, and never where it is off" \
