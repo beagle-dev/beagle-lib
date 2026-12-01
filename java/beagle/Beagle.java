@@ -595,7 +595,7 @@ public interface Beagle extends Serializable {
      * rescaling allowed), the root prior in the parent buffer of the root's children, category weights and pattern
      * weights. preOrderOperations is the complete BOTTOM list, one operation per non-root node in any order, packed
      * as in updatePrePartials (7 ints per operation); scale buffers are not read. Dense CPU implementations only;
-     * uses the instance's CPU threads when its patterns are auto-partitioned.
+     * uses the CPU threads set by setCPUThreadCount (THREADING_CPP), at any pattern count.
      *
      * @param postBufferIndices        post-order partials (or compact tip states) of each branch's child node
      * @param preBufferIndices         BOTTOM pre-order partials of each branch's child node

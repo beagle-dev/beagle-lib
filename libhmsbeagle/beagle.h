@@ -1587,8 +1587,8 @@ BEAGLE_DLLEXPORT int beagleCalculateAdjointDerivative(
  * operation lists are rejected. Degree-2 nodes (child2Partials = BEAGLE_OP_NONE) are allowed. If a degree-2 node's
  * two segments share A, or the model is reversible with stationary root frequencies, H is singular. Synchronous;
  * must not run concurrently with another call on the same instance. Dense CPU implementations only. With CPU
- * threads (beagleSetCPUThreadCount and auto-partitioned patterns) the patterns, and the descendant branches of each
- * node when there are threads left, are split over the instance's threads.
+ * threads (BEAGLE_FLAG_THREADING_CPP and beagleSetCPUThreadCount, at any pattern count) the patterns, and the
+ * descendant branches of each node when there are threads left, are split over that many threads.
  *
  * @param instance                 Instance number (input)
  * @param postBufferIndices        Post-order partials or compact tip-state buffer of each branch's child node (input)
