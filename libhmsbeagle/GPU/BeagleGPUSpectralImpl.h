@@ -86,7 +86,7 @@ private:
 
     /* Level-batched traversals (more than 4 states): updatePartials and updatePrePartials group a call's operations
      * into levels (scheduleLevels) and launch each level's operations of one kind as one kernel, from one upload per
-     * call of their records (SPECTRAL_LEVEL_QUEUE_STRIDE, GPUImplDefs.h), at the pools' offsets as the adjoint queue.
+     * call of their records (SPECTRAL_LEVEL_QUEUE_STRIDE, GPUImplDefs.h), as the adjoint queue's.
      * Every upload is ordered after the launches before it, so one queue serves both traversals. */
     GPUPtr        dLevelQueue;
     unsigned int* hLevelQueue;

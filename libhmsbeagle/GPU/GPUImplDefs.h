@@ -112,6 +112,15 @@ enum BeagleDeviceImplementationCodes {
 #define INT         int
 #define SIZE_INT    sizeof(INT)
 
+/* A pool of partials or states can hold 2^32 elements or more. Queues and tables hold the slots of its buffers, 32 bits, which the
+ * kernels multiply by the elements from one buffer to the next. */
+#if defined(OPENCL_KERNEL_BUILD) && !defined(FW_TINYGPU_AMD)
+    #define POOL_OFFSET ulong
+#else
+    #define POOL_OFFSET unsigned long long
+#endif
+#define POOL_SLOT(SLOT, STRIDE) ((POOL_OFFSET) (SLOT) * (unsigned int) (STRIDE))
+
 /* Define keywords for parallel frameworks */
 #ifdef CUDA
     #define BEAGLE_STREAM_COUNT 1024 // max stream count

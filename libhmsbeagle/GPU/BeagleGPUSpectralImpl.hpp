@@ -556,7 +556,7 @@ bool BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::launchFusedLevels(FusedKind kind
     const int headRecords = (levelCount + 1 + FIELDS - 1) / FIELDS;
     ensureLevelQueue((headRecords + count) * FIELDS / SPECTRAL_LEVEL_QUEUE_STRIDE + 1);
     for (int w = 0; w < headRecords * FIELDS; w++)
-        hLevelQueue[w] = w <= levelCount ? (unsigned int) hLevelStart[w] : 0u;
+        hLevelQueue[w] = w <= levelCount ? (unsigned int) (headRecords + hLevelStart[w]) : 0u;
     const unsigned int scaleSize = this->getScaleBufferSizeElements();
     for (int i = 0; i < count; i++) {
         const int* o = operations + hLevelOrder[i] * BEAGLE_OP_COUNT;
@@ -565,16 +565,16 @@ bool BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::launchFusedLevels(FusedKind kind
         const bool states1 = (kind == FUSED_POST && this->dStates[o[3]] != 0);
         const bool states2 = (this->dStates[o[5]] != 0);
         const bool fixed   = (kind == FUSED_POST ? manual : scaleRead) && o[2] >= 0;
-        r[0] = states1 ? this->getStatesOffsetElements(o[3]) : this->getPartialsOffsetElements(o[3]);
-        r[1] = states2 ? this->getStatesOffsetElements(o[5]) : this->getPartialsOffsetElements(o[5]);
-        r[2] = this->getPartialsOffsetElements(o[0]);
+        r[0] = states1 ? this->getStatesSlot(o[3]) : this->getPartialsSlot(o[3]);
+        r[1] = states2 ? this->getStatesSlot(o[5]) : this->getPartialsSlot(o[5]);
+        r[2] = this->getPartialsSlot(o[0]);
         r[3] = (unsigned int) (root ? o[6] : o[4]) * kSpectralDistanceStrideElements;   // not used at the root
         r[4] = (unsigned int) o[6] * kSpectralDistanceStrideElements;
         r[5] = (states1 ? SPECTRAL_LEVEL_CHILD1_STATES : 0u) | (states2 ? SPECTRAL_LEVEL_CHILD2_STATES : 0u) |
                (fixed ? SPECTRAL_LEVEL_FIXED_SCALE : 0u) | (root ? SPECTRAL_FUSED_ROOT : 0u) |
                (kind == FUSED_TOP ? SPECTRAL_FUSED_BACKWARD : 0u);
         r[6] = fixed ? (unsigned int) o[2] * scaleSize : 0u;
-        r[7] = 0u;
+        r[7] = this->getStatesStrideElements();
     }
 
     flushSpectralDistances();
@@ -591,14 +591,14 @@ bool BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::launchFusedLevels(FusedKind kind
         gpuIf->LaunchKernel(fBottomLevels, block, grid, 10, 15,
                             partialsOrigin, statesOrigin, dEvecT[eigen], dIevcT[eigen], this->dIevc[eigen], this->dEvec[eigen],
                             this->dEigenValues[eigen], dSpectralDistancesOrigin, scaleOrigin, dLevelQueue,
-                            headRecords, levelCount, this->kPaddedPatternCount, this->kCategoryCount, perGroup);
+                            levelCount, this->kPaddedPatternCount, this->kCategoryCount, perGroup, this->getPartialsStrideElements());
     else
         gpuIf->LaunchKernel(fProductLevels, block, grid, 10, 15,
                             partialsOrigin, statesOrigin,
                             kind == FUSED_TOP ? dEvecT[eigen] : this->dIevc[eigen], kind == FUSED_TOP ? dIevcT[eigen] : this->dEvec[eigen],
                             this->dIevc[eigen], this->dEvec[eigen],
                             this->dEigenValues[eigen], dSpectralDistancesOrigin, scaleOrigin, dLevelQueue,
-                            headRecords, levelCount, this->kPaddedPatternCount, this->kCategoryCount, perGroup);
+                            levelCount, this->kPaddedPatternCount, this->kCategoryCount, perGroup, this->getPartialsStrideElements());
     return true;
 }
 
@@ -640,9 +640,9 @@ int BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::updatePrePartials(
                     continue;
                 const bool siblingStates = (this->dStates[o[5]] != 0);
                 unsigned int* rec = hLevelQueue + (size_t) records++ * SPECTRAL_LEVEL_QUEUE_STRIDE;
-                rec[0] = this->getPartialsOffsetElements(o[3]);
-                rec[1] = siblingStates ? this->getStatesOffsetElements(o[5]) : this->getPartialsOffsetElements(o[5]);
-                rec[2] = this->getPartialsOffsetElements(o[0]);
+                rec[0] = this->getPartialsSlot(o[3]);
+                rec[1] = siblingStates ? this->getStatesSlot(o[5]) : this->getPartialsSlot(o[5]);
+                rec[2] = this->getPartialsSlot(o[0]);
                 if (isRoot)
                     rec[3] = rec[4] = rec[5] = 0u;
                 else
@@ -720,9 +720,9 @@ int BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::updatePartials(
             const bool child2States = (this->dStates[o[5]] != 0);
             const bool fixedScale   = manual && o[2] >= 0;
             unsigned int* rec = hLevelQueue + (size_t) records++ * SPECTRAL_LEVEL_QUEUE_STRIDE;
-            rec[0] = child1States ? this->getStatesOffsetElements(o[3]) : this->getPartialsOffsetElements(o[3]);
-            rec[1] = child2States ? this->getStatesOffsetElements(o[5]) : this->getPartialsOffsetElements(o[5]);
-            rec[2] = this->getPartialsOffsetElements(o[0]);
+            rec[0] = child1States ? this->getStatesSlot(o[3]) : this->getPartialsSlot(o[3]);
+            rec[1] = child2States ? this->getStatesSlot(o[5]) : this->getPartialsSlot(o[5]);
+            rec[2] = this->getPartialsSlot(o[0]);
             fillLevelBranch(rec + 3, o[4]);
             fillLevelBranch(rec + 6, o[6]);
             rec[9]  = (child1States ? SPECTRAL_LEVEL_CHILD1_STATES : 0u) |

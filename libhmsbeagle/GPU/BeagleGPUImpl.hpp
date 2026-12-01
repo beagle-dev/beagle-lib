@@ -703,8 +703,8 @@ BeagleGPUImpl<BEAGLE_GPU_GENERIC>::~BeagleGPUImpl() {
             if (kPatternsReordered) {
                 free(hPatternsNewOrder);
                 gpu->FreeMemory(dPatternsNewOrder);
-                free(hTipOffsets);
-                gpu->FreeMemory(dTipOffsets);
+                free(hTipSlots);
+                gpu->FreeMemory(dTipSlots);
                 gpu->FreeMemory(dTipTypes);
                 gpu->FreeMemory(dPatternWeightsSort);
                 free(dStatesSort);
@@ -801,8 +801,8 @@ BeagleGPUImpl<BEAGLE_GPU_GENERIC>::~BeagleGPUImpl() {
 
         free(hStreamIndices);
 
-        free(hPartialsOffsets);
-        free(hStatesOffsets);
+        free(hPartialsSlots);
+        free(hStatesSlots);
 
         if (dBastaMemory != (GPUPtr)NULL) // the BASTA buffers exist only after allocateBastaBuffers
             gpu->FreeMemory(dBastaMemory);
@@ -1411,7 +1411,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::createInstance(int tipCount,
     ptrIncrement = gpu->AlignMemOffset(kPartialsSize * sizeof(Real));
     dPartialsOrigin = gpu->AllocateMemory(partialsBufferCountTotal * ptrIncrement); // the pool, which kernels offset
     kPartialsPoolCapacity = partialsBufferCountTotal;
-    hPartialsOffsets = (unsigned int*) calloc(sizeof(unsigned int), bufferCountTotal);
+    hPartialsSlots = (unsigned int*) calloc(sizeof(unsigned int), bufferCountTotal);
     kPartialsHandleCount = bufferCountTotal;
     kIndexOffsetPat = gpu->AlignMemOffset(kPartialsSize * sizeof(Real)) / sizeof(Real);
 
@@ -1423,8 +1423,9 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::createInstance(int tipCount,
     }
     // Internal nodes have 0s so partials are used
     dStates = (GPUPtr*) calloc(sizeof(GPUPtr), kBufferCount);
-    hStatesOffsets = (unsigned int*) calloc(sizeof(unsigned int), kTipCount);
+    hStatesSlots = (unsigned int*) calloc(sizeof(unsigned int), kTipCount);
     kIndexOffsetStates = gpu->AlignMemOffset(kPaddedPatternCount * sizeof(int)) / sizeof(int);
+    kernels->SetPoolStrides(kIndexOffsetPat, kIndexOffsetStates);
 
     dCompactBuffers = (GPUPtr*) malloc(sizeof(GPUPtr) * kCompactBufferCount);
     dTipPartialsBuffers = (GPUPtr*) malloc(sizeof(GPUPtr) * kTipPartialsBufferCount);
@@ -1442,7 +1443,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::createInstance(int tipCount,
         } else {
             int partialsSubIndex = i - (kTipCount - kTipPartialsBufferCount);
             dPartials[i] = createSubPointer(dPartialsOrigin, ptrIncrement*partialsSubIndex, ptrIncrement);
-            hPartialsOffsets[i] = kIndexOffsetPat*partialsSubIndex;
+            hPartialsSlots[i] = partialsSubIndex;
         }
     }
 
@@ -1755,7 +1756,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::growBufferCounts(int partialsBufferCount,
         int* streamIndices = (int*) malloc(sizeof(int) * (size_t) newBuffer * kMaxPartitionCount); // set per use
         if (streamIndices == NULL ||
             !growHostArray(dPartials, kPartialsHandleCount, newPartialsLength) ||
-            !growHostArray(hPartialsOffsets, kPartialsHandleCount, newPartialsLength) ||
+            !growHostArray(hPartialsSlots, kPartialsHandleCount, newPartialsLength) ||
             !growHostArray(dStates, kBufferCount, newBuffer)) {
             free(streamIndices);
             return BEAGLE_ERROR_OUT_OF_MEMORY;
@@ -1821,7 +1822,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::growBufferCounts(int partialsBufferCount,
                                              createSubPointer(dPartialsOrigin, partialsStride * k, partialsStride);
                 for (int i = 0; i < oldLength; i++) {
                     if (dPartials[i] != (GPUPtr)NULL) { // a tip without partials stays unbound
-                        const int slot = hPartialsOffsets[i] / kIndexOffsetPat;
+                        const int slot = hPartialsSlots[i];
                         dPartials[i] = (slot < kTipPartialsBufferCount ? dTipPartialsBuffers[slot] :
                                         lost ? (GPUPtr)NULL :
                                         createSubPointer(dPartialsOrigin, partialsStride * slot, partialsStride));
@@ -1837,7 +1838,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::growBufferCounts(int partialsBufferCount,
         for (int i = oldLength; i < newBuffer; i++) { // new internal buffers, in the slots createInstance gives them
             const int slot = i - kCompactBufferCount;
             dPartials[i] = createSubPointer(dPartialsOrigin, partialsStride * slot, partialsStride);
-            hPartialsOffsets[i] = kIndexOffsetPat * slot;
+            hPartialsSlots[i] = slot;
         }
         kPartialsHandleCount = newPartialsLength; // bindings past the old counts stay, unused, if a later phase fails
     }
@@ -2129,7 +2130,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::setTipStates(int tipIndex,
     if (dStates[tipIndex] == 0) {
         assert(kLastCompactBufferIndex >= 0 && kLastCompactBufferIndex < kCompactBufferCount);
         dStates[tipIndex] = dCompactBuffers[kLastCompactBufferIndex];
-        hStatesOffsets[tipIndex] = kIndexOffsetStates * kLastCompactBufferIndex;
+        hStatesSlots[tipIndex] = kLastCompactBufferIndex;
         kLastCompactBufferIndex--;
     }
     // Copy to GPU device
@@ -2175,7 +2176,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::setTipPartials(int tipIndex,
             assert(kLastTipPartialsBufferIndex >= 0 && kLastTipPartialsBufferIndex <
                                                        kTipPartialsBufferCount);
             dPartials[tipIndex] = dTipPartialsBuffers[kLastTipPartialsBufferIndex];
-            hPartialsOffsets[tipIndex] = kIndexOffsetPat*kLastTipPartialsBufferIndex;
+            hPartialsSlots[tipIndex] = kLastTipPartialsBufferIndex;
             kLastTipPartialsBufferIndex--;
         }
     }
@@ -2227,7 +2228,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::setPartials(int bufferIndex,
             assert(kLastTipPartialsBufferIndex >= 0 && kLastTipPartialsBufferIndex <
                                                        kTipPartialsBufferCount);
             dPartials[bufferIndex] = dTipPartialsBuffers[kLastTipPartialsBufferIndex];
-            hPartialsOffsets[bufferIndex] = kIndexOffsetPat*kLastTipPartialsBufferIndex;
+            hPartialsSlots[bufferIndex] = kLastTipPartialsBufferIndex;
             kLastTipPartialsBufferIndex--;
         }
     }
@@ -2824,26 +2825,26 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::reorderPatternsByPartition() {
 
         int internalBufferIndex = kTipCount;
 
-        hTipOffsets = (int*) calloc(sizeof(int), kTipCount*2);
+        hTipSlots = (int*) calloc(sizeof(int), kTipCount*2);
         for (int i=0; i < kTipCount; i++) {
             if (dStates[i]) {
                 hTipTypes[i] = 1;
 
-                hTipOffsets[i] = hStatesOffsets[i];
+                hTipSlots[i] = hStatesSlots[i];
                 dStatesSort[i] = createSubPointer(dStatesSortOrigin,
                                                   ptrIncrementStates * lastCompactBufferIndex,
                                                   ptrIncrementStates);
-                hTipOffsets[i+kTipCount] = kIndexOffsetStates * lastCompactBufferIndex;
+                hTipSlots[i+kTipCount] = lastCompactBufferIndex;
                 lastCompactBufferIndex--;
             } else {
-                hTipOffsets[i] = hPartialsOffsets[i];
-                hTipOffsets[i+kTipCount] = hPartialsOffsets[internalBufferIndex];
+                hTipSlots[i] = hPartialsSlots[i];
+                hTipSlots[i+kTipCount] = hPartialsSlots[internalBufferIndex];
                 internalBufferIndex++;
             }
         }
 
-        dTipOffsets  = gpu->AllocateMemory(tipOffsetsSize);
-        gpu->MemcpyHostToDevice(dTipOffsets, hTipOffsets, tipOffsetsSize);
+        dTipSlots  = gpu->AllocateMemory(tipOffsetsSize);
+        gpu->MemcpyHostToDevice(dTipSlots, hTipSlots, tipOffsetsSize);
 
         dPatternWeightsSort = allocatePatternWeights();
 
@@ -2886,7 +2887,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::reorderPatternsByPartition() {
     gpu->MemcpyHostToDevice(dPatternsNewOrder, hPatternsNewOrder, newOrderSize);
 
     kernels->ReorderPatterns(dPartialsOrigin, dStatesOrigin, dStatesSortOrigin,
-                             dTipOffsets, dTipTypes, dPatternsNewOrder,
+                             dTipSlots, dTipTypes, dPatternsNewOrder,
                              dPatternWeights, dPatternWeightsSort,
                              kPatternCount, kPaddedPatternCount, kTipCount);
 
@@ -2896,24 +2897,24 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::reorderPatternsByPartition() {
             GPUPtr tmpState      = dStates[i];
 
             dStates[i]           = dStatesSort[i];
-            hStatesOffsets[i]    = hTipOffsets[i+kTipCount];
+            hStatesSlots[i]      = hTipSlots[i+kTipCount];
 
             dStatesSort[i]         = tmpState;
         } else {
             GPUPtr tmpPartial    = dPartials[i];
 
             dPartials[i]         = dPartials[ibIndex];
-            hPartialsOffsets[i]  = hTipOffsets[i+kTipCount];
+            hPartialsSlots[i]    = hTipSlots[i+kTipCount];
 
             dPartials[ibIndex]   = tmpPartial;
-            hPartialsOffsets[ibIndex] = hTipOffsets[i];
+            hPartialsSlots[ibIndex] = hTipSlots[i];
             ibIndex++;
         }
-        int tmpOffset            = hTipOffsets[i];
-        hTipOffsets[i]           = hTipOffsets[i+kTipCount];
-        hTipOffsets[i+kTipCount] = tmpOffset;
+        int tmpSlot            = hTipSlots[i];
+        hTipSlots[i]           = hTipSlots[i+kTipCount];
+        hTipSlots[i+kTipCount] = tmpSlot;
     }
-    gpu->MemcpyHostToDevice(dTipOffsets, hTipOffsets, tipOffsetsSize);
+    gpu->MemcpyHostToDevice(dTipSlots, hTipSlots, tipOffsetsSize);
 
     GPUPtr tmpPtr = dStatesOrigin;
     dStatesOrigin = dStatesSortOrigin;
@@ -4349,19 +4350,19 @@ void BeagleGPUImpl<BEAGLE_GPU_GENERIC>::uploadBastaOperationQueue(const int* ope
     const int S = kPaddedStateCount;
 
     for (int i = 0; i < count; ++i) {
-        hBastaOperationQueue[i * numOps] = hPartialsOffsets[operations[i * inStride]];
-        hBastaOperationQueue[i * numOps + 1] = hPartialsOffsets[operations[i * inStride + 1]];
+        hBastaOperationQueue[i * numOps] = (int) partialsOffset(operations[i * inStride]);
+        hBastaOperationQueue[i * numOps + 1] = (int) partialsOffset(operations[i * inStride + 1]);
         hBastaOperationQueue[i * numOps + 2] = operations[i * inStride + 2] * S * S;
         if (operations[i * inStride + 3] >= 0) {
-            hBastaOperationQueue[i * numOps + 3] = hPartialsOffsets[operations[i * inStride + 3]];
+            hBastaOperationQueue[i * numOps + 3] = (int) partialsOffset(operations[i * inStride + 3]);
             hBastaOperationQueue[i * numOps + 4] = operations[i * inStride + 4] * S * S;
         } else {
             hBastaOperationQueue[i * numOps + 3] = operations[i * inStride + 3];
             hBastaOperationQueue[i * numOps + 4] = operations[i * inStride + 4];
         }
-        hBastaOperationQueue[i * numOps + 5] = hPartialsOffsets[operations[i * inStride + 5]];
+        hBastaOperationQueue[i * numOps + 5] = (int) partialsOffset(operations[i * inStride + 5]);
         if (operations[i * inStride + 6] >= 0) {
-            hBastaOperationQueue[i * numOps + 6] = hPartialsOffsets[operations[i * inStride + 6]];
+            hBastaOperationQueue[i * numOps + 6] = (int) partialsOffset(operations[i * inStride + 6]);
         } else {
             hBastaOperationQueue[i * numOps + 6] = operations[i * inStride + 6];
         }
@@ -7051,9 +7052,9 @@ void BeagleGPUImpl<BEAGLE_GPU_GENERIC>::copyMtbdPartials(const std::vector<int>&
     if (rows.empty()) return;
     const int d = kStateCount;
     int lo = rows[0];
-    size_t from = hPartialsOffsets[lo], to = from;
+    size_t from = partialsOffset(lo), to = from;
     for (size_t k = 1; k < rows.size(); k++) {
-        const size_t at = hPartialsOffsets[rows[k]];
+        const size_t at = partialsOffset(rows[k]);
         if (at < from) {
             from = at;
             lo = rows[k];
@@ -7064,7 +7065,7 @@ void BeagleGPUImpl<BEAGLE_GPU_GENERIC>::copyMtbdPartials(const std::vector<int>&
     const Real* staged = static_cast<const Real*>(downloadMtbdStaged(dPartials[lo], sizeof(Real) * span));
     synchronizeMtbdStage();
     for (size_t k = 0; k < rows.size(); k++) {
-        const Real* row = staged + (hPartialsOffsets[rows[k]] - from);
+        const Real* row = staged + (partialsOffset(rows[k]) - from);
         double* value = values + k * d;
         for (int i = 0; i < d; i++) value[i] = (double) row[i];
     }
@@ -7329,7 +7330,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::prepareMtbdOperationPlan(
         in[2] = op.child[0];
         in[3] = op.child[1];
         in[4] = op.epoch;
-        in[5] = (int) hPartialsOffsets[op.node];
+        in[5] = (int) partialsOffset(op.node);
         const int tops[2] = {operations[k * numOps + 3], operations[k * numOps + 4]};
         const int children = op.kind == BEAGLE_MTBD_NODE_BIRTH ? 2
                              : (op.kind == BEAGLE_MTBD_NODE_SAMPLED_ANCESTOR ? 1 : 0);
@@ -7342,7 +7343,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::prepareMtbdOperationPlan(
         }
         for (int c = 0; c < children; c++) {
             if (op.child[c] < 0 || op.child[c] >= rows) return BEAGLE_ERROR_GENERAL;
-            in[6 + c] = tops[c] == BEAGLE_OP_NONE ? -1 : (int) hPartialsOffsets[tops[c]];
+            in[6 + c] = tops[c] == BEAGLE_OP_NONE ? -1 : (int) partialsOffset(tops[c]);
             const double lower = op.childAge[c];
             const double upper = op.age;
             int* branch = in + 8 + 4 * c;
@@ -7802,7 +7803,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::dispatchMtbdStems(const int* treeOperatio
         hMtbdStemRows.push_back(tree.rootNode * kStateCount);
         hMtbdStemPlan.push_back(addMtbdReverseBranch(tree.rootNode, tree.rootAge, tree.originAge, false));
         const int stem = treeOperations[t * BEAGLE_MTBD_TREE_OP_COUNT + 1];
-        hMtbdStemPlan.push_back(stem == BEAGLE_OP_NONE ? -1 : (int) hPartialsOffsets[stem]);
+        hMtbdStemPlan.push_back(stem == BEAGLE_OP_NONE ? -1 : (int) partialsOffset(stem));
     }
     const int stems = (int) hMtbdStemRows.size();
     if (stems == 0) return BEAGLE_SUCCESS;
@@ -8920,7 +8921,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::reverseMtbdPartials(const int* operations
                 const int target = partialAdjointBufferBase + row;
                 if (dPartials[target] == 0 || !hMtbdRevHasAdjoint[row]) continue;
                 hMtbdRevCopy.push_back(row);
-                hMtbdRevCopy.push_back((int) hPartialsOffsets[target]);
+                hMtbdRevCopy.push_back((int) partialsOffset(target));
             }
         }
     }
@@ -10841,9 +10842,9 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calculateAdjointCrossProducts(
             const bool isAllReal = hEigenDecompIsAllReal[ei];
             unsigned int* rec = hAdjointQueue + (size_t)(lowRank ? hAdjointQueuePos[i] : i) * kAdjointQueueFieldsPerBranch;
 
-            rec[0] = this->getPartialsOffsetElements(preIdx);
-            rec[1] = isStates ? this->getStatesOffsetElements(postIdx)
-                               : this->getPartialsOffsetElements(postIdx);
+            rec[0] = this->getPartialsSlot(preIdx);
+            rec[1] = isStates ? this->getStatesSlot(postIdx)
+                               : this->getPartialsSlot(postIdx);
             rec[2] = isStates ? 1u : 0u;
             rec[3] = (unsigned int)ei * matStrideElements;
             rec[4] = (unsigned int)ei * this->getEvecStrideElements();
@@ -11240,7 +11241,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::upPartials(bool byPartition,
             unsigned int c1Off, c2Off;
             unsigned int c1MOff   = child1TransMatIndex * kIndexOffsetMat;
             unsigned int c2MOff   = child2TransMatIndex * kIndexOffsetMat;
-            unsigned int paOff    = hPartialsOffsets[parIndex];
+            unsigned int paOff    = hPartialsSlots[parIndex];
             unsigned int scaleOff = 0;
             if (rescale == 0) {
                 scaleOff = readScalingIndex * kScaleBufferSize;
@@ -11248,20 +11249,20 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::upPartials(bool byPartition,
 
 
             if (abs(opType) == 1) {
-                c1Off  = hPartialsOffsets[child1Index];
-                c2Off  = hPartialsOffsets[child2Index];
+                c1Off  = hPartialsSlots[child1Index];
+                c2Off  = hPartialsSlots[child2Index];
             } else if (abs(opType) == 2) {
                 if (tipStates1 != 0) {
-                    c1Off  = hStatesOffsets[child1Index];
-                    c2Off  = hPartialsOffsets[child2Index];
+                    c1Off  = hStatesSlots[child1Index];
+                    c2Off  = hPartialsSlots[child2Index];
                 } else {
-                    c1Off  = hStatesOffsets[child2Index];
-                    c2Off  = hPartialsOffsets[child1Index];
+                    c1Off  = hStatesSlots[child2Index];
+                    c2Off  = hPartialsSlots[child1Index];
                     unsigned int tmpOff = c1MOff; c1MOff = c2MOff; c2MOff = tmpOff;
                 }
             } else {
-                c1Off  = hStatesOffsets[child1Index];
-                c2Off  = hStatesOffsets[child2Index];
+                c1Off  = hStatesSlots[child1Index];
+                c2Off  = hStatesSlots[child2Index];
             }
 
 
@@ -12501,7 +12502,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calculateRootLogLikelihoodsByPartition(
             cumulativeScalingIndex = cumulativeScaleIndices[p];
         }
 
-        unsigned int rNOff      = hPartialsOffsets[rootNodeIndex];
+        unsigned int rNOff      = hPartialsSlots[rootNodeIndex];
         unsigned int cWOff      = categoryWeightsIndex  * kWeightsOffset;
         unsigned int sFOff      = stateFrequenciesIndex * kFrequenciesOffset;
         unsigned int scaleOff   = cumulativeScalingIndex * kScaleBufferSize;
@@ -13037,12 +13038,12 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calculateEdgeLogLikelihoodsByPartition(
             statesChild = 0;
         }
 
-        unsigned int pBOff      = hPartialsOffsets[parIndex];
+        unsigned int pBOff      = hPartialsSlots[parIndex];
         unsigned int childOff;
         if (statesChild != 0)
-            childOff            = hStatesOffsets  [childIndex];
+            childOff            = hStatesSlots  [childIndex];
         else
-            childOff            = hPartialsOffsets[childIndex];
+            childOff            = hPartialsSlots[childIndex];
         unsigned int probOff    = probIndex              * kIndexOffsetMat;
 
         for (int i=startBlock; i < endBlock; i++) {
@@ -13334,8 +13335,8 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calcEdgeFirstDerivatives(const int *postB
 
             if (postBufferIndices[i] < kCompactBufferCount) {
                 position[i] = instructionOffset / 3;
-                hDerivativeQueue[instructionOffset++] = hStatesOffsets[postBufferIndices[i]];
-                hDerivativeQueue[instructionOffset++] = hPartialsOffsets[preBufferIndices[i]];
+                hDerivativeQueue[instructionOffset++] = hStatesSlots[postBufferIndices[i]];
+                hDerivativeQueue[instructionOffset++] = hPartialsSlots[preBufferIndices[i]];
                 hDerivativeQueue[instructionOffset++] = firstDerivativeIndices[i] * kIndexOffsetMat;
                 ++statesTipsCount;
             }
@@ -13345,8 +13346,8 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calcEdgeFirstDerivatives(const int *postB
     for (int i = 0; i < totalCount; i++) {
         if (postBufferIndices[i] >= kCompactBufferCount) {
             position[i] = instructionOffset / 3;
-            hDerivativeQueue[instructionOffset++] = hPartialsOffsets[postBufferIndices[i]];
-            hDerivativeQueue[instructionOffset++] = hPartialsOffsets[preBufferIndices[i]];
+            hDerivativeQueue[instructionOffset++] = hPartialsSlots[postBufferIndices[i]];
+            hDerivativeQueue[instructionOffset++] = hPartialsSlots[preBufferIndices[i]];
             hDerivativeQueue[instructionOffset++] = firstDerivativeIndices[i] * kIndexOffsetMat;
         }
     }
@@ -13471,8 +13472,8 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calcCrossProducts(const int *postBufferIn
         for (int i = 0; i < totalCount; ++i) {
             if (postBufferIndices[i] < kCompactBufferCount) {
                 hDistanceQueue[lengthCount++] = (Real) edgeLengths[i]; // in the queue's order, the state tips first
-                hDerivativeQueue[instructionOffset++] = hStatesOffsets[postBufferIndices[i]];
-                hDerivativeQueue[instructionOffset++] = hPartialsOffsets[preBufferIndices[i]];
+                hDerivativeQueue[instructionOffset++] = hStatesSlots[postBufferIndices[i]];
+                hDerivativeQueue[instructionOffset++] = hPartialsSlots[preBufferIndices[i]];
                 ++statesTipsCount;
             }
         }
@@ -13481,8 +13482,8 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calcCrossProducts(const int *postBufferIn
     for (int i = 0; i < totalCount; i++) {
         if (postBufferIndices[i] >= kCompactBufferCount) {
             hDistanceQueue[lengthCount++] = (Real) edgeLengths[i];
-            hDerivativeQueue[instructionOffset++] = hPartialsOffsets[postBufferIndices[i]];
-            hDerivativeQueue[instructionOffset++] = hPartialsOffsets[preBufferIndices[i]];
+            hDerivativeQueue[instructionOffset++] = hPartialsSlots[postBufferIndices[i]];
+            hDerivativeQueue[instructionOffset++] = hPartialsSlots[preBufferIndices[i]];
         }
     }
 

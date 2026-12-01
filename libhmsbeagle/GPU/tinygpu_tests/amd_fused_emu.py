@@ -97,6 +97,12 @@ def levels(ops, tips):
     starts = [0] + [i for i in range(1, len(order)) if height[order[i][0]] != height[order[i - 1][0]]] + [len(order)]
     return order, starts
 
+# The fused kernels and the edge derivatives get the partials' slots as of a pool in which the buffers start past 2^32 elements: a
+# multiple of the stride (size) is added to each, and the pool's origin is that much lower. A step that keeps 32 bits reaches the
+# wrong address.
+def first(size): return (1 << 32) // size + 1
+def far(origin, size, realBytes): return (origin - first(size) * size * realBytes) % (1 << 64)
+
 failures = 0
 def case(prog, prec, S, C, P, mode, log, seed, tips=7, group=None, perGroup=None):
     global failures
@@ -142,11 +148,12 @@ def case(prog, prec, S, C, P, mode, log, seed, tips=7, group=None, perGroup=None
                      (P // 4, 1, 1) if S == 4 else (P, 1, 1), (16, mbs, 1) if S == 4 else (S, mbs, 1))
     ref = mP.array(dt, nbuf * size).copy(), mS.array(dt, len(ops) * P).copy()
 
+    F = first(size)
     def record(k):
         p, a, b = ops[k]; sa, sb = kinds(a, b); m1, m2 = 2 * k, 2 * k + 1
         if sb and not sa: a, b, m1, m2, sa, sb = b, a, m2, m1, sb, sa
         kind = 3 if sa and sb else 2 if sa else 1
-        return [kind | (mode << 2), 0, a * P if sa else a * size, b * P if sb else b * size, p * size, m1 * C * S * S, m2 * C * S * S, k * P]
+        return [kind | (mode << 2), 0, a if sa else F + a, b if sb else F + b, F + p, m1 * C * S * S, m2 * C * S * S, k * P]
     def compare(label):
         global failures
         got = mP2.array(dt, nbuf * size), mS2.array(dt, len(ops) * P)
@@ -166,7 +173,7 @@ def case(prog, prec, S, C, P, mode, log, seed, tips=7, group=None, perGroup=None
     else:
         gy = 1 if mode == 2 else C
         grid, block, layout = ((P + pbs - 1) // pbs, gy, 1), (S, pbs, 1), gy
-    prog.run("kernelUpPartialsFused", [mP2.va, mStates.va, mMat.va, mS2.va, table.va], [len(ops), P, C, layout, 0, flags], grid, block)
+    prog.run("kernelUpPartialsFused", [far(mP2.va, size, e), mStates.va, mMat.va, mS2.va, table.va], [len(ops), P, C, layout, 0, flags, size, P], grid, block)
     compare("fused")
 
     order, starts = levels(ops, tips)
@@ -180,8 +187,8 @@ def case(prog, prec, S, C, P, mode, log, seed, tips=7, group=None, perGroup=None
     for g, pg in ([(group, perGroup)] if group else [(64 if S == 4 else max(1, 64 // tiles) * tiles, 3), (32 if S == 4 else tiles, 1)]):
         mP2, mS2 = fresh()
         fl = flags | (4 if mode == 2 else 0) | (8 if opt.reciprocal else 0)
-        prog.run("kernelUpPartialsFusedLevels", [mP2.va, mStates.va, mMat.va, mS2.va, table2.va],
-                 [head, len(starts) - 1, P, C, pg, g, fl], ((P + pg - 1) // pg, 1, 1), (g, 1, 1))
+        prog.run("kernelUpPartialsFusedLevels", [far(mP2.va, size, e), mStates.va, mMat.va, mS2.va, table2.va],
+                 [head, len(starts) - 1, P, C, pg, g, fl, size, P], ((P + pg - 1) // pg, 1, 1), (g, 1, 1))
         compare(f"levels (group {g}, {pg} patterns per group, {len(starts) - 1} levels)")
 
 def pre_case(prog, prec, S, C, P, seed, reads, tips=7):   # reads: most operations read scale factors (their parents')
@@ -236,14 +243,15 @@ def pre_case(prog, prec, S, C, P, seed, reads, tips=7):   # reads: most operatio
     head = (len(starts) + 7) // 8
     words = np.zeros((head + len(ops)) * 8, np.uint32)
     words[:len(starts)] = starts
+    F = first(size)
     for i, (v, p, sib) in enumerate(order):
-        words[(head + i) * 8:(head + i + 1) * 8] = [(2 if sib in nstates else 1) | fixed[v] << 2, 0, (nodes + p) * size, sib * P if sib in nstates else sib * size,
-                                                    (nodes + v) * size, own(v) * C * S * S, sib * C * S * S, p * P if fixed[v] else 0]
+        words[(head + i) * 8:(head + i + 1) * 8] = [(2 if sib in nstates else 1) | fixed[v] << 2, 0, F + nodes + p, sib if sib in nstates else F + sib,
+                                                    F + nodes + v, own(v) * C * S * S, sib * C * S * S, p * P if fixed[v] else 0]
     table = mem(words)
     tiles = 1 if S == 4 else S // 4
     for g, pg in [(64 if S == 4 else max(1, 64 // tiles) * tiles, 3), (32 if S == 4 else tiles, 1)]:
         m2 = mem(partials.reshape(-1))
-        prog.run("kernelPrePartialsFusedLevels", [m2.va, mStates.va, mMat.va, mScale.va, table.va], [head, len(starts) - 1, P, C, pg, g],
+        prog.run("kernelPrePartialsFusedLevels", [far(m2.va, size, e), mStates.va, mMat.va, mScale.va, table.va], [head, len(starts) - 1, P, C, pg, g, size, P],
                  ((P + pg - 1) // pg, 1, 1), (g, 1, 1))
         u = np.uint32 if prec == "SP" else np.uint64
         bad = int((ref.view(u) != m2.array(dt, 2 * nodes * size).view(u)).sum())
@@ -271,10 +279,11 @@ def edge_case(prog, prec, S, C, P, seed, edges=6):
     which = rng.integers(0, 2, edges)
     queue = np.zeros((edges, 3), np.uint32)
     words = np.zeros((edges, 4), np.uint32)
+    F = first(size)
     for i in range(edges):
-        below = i * P if isStates[i] else i * size
-        queue[i] = [below, (edges + i) * size, which[i] * C * S * S]
-        words[i] = [2 if isStates[i] else 1, below, (edges + i) * size, which[i] * C * S * S]
+        below = i if isStates[i] else F + i
+        queue[i] = [below, F + edges + i, which[i] * C * S * S]
+        words[i] = [2 if isStates[i] else 1, below, F + edges + i, which[i] * C * S * S]
     mP, mS, mM = mem(partials.reshape(-1)), mem(states.reshape(-1)), mem(matrices.reshape(-1))
     mW, mPW = mem((rng.random(C) + 0.1).astype(dt)), mem(rng.integers(1, 9, P).astype(dt))
     mQ, mT, mSites = mem(queue.reshape(-1)), mem(words.reshape(-1)), Mem(edges * P * e)
@@ -282,15 +291,15 @@ def edge_case(prog, prec, S, C, P, seed, edges=6):
     pbs = {4: 16, 128: 4, 192: 2, 256: 2}.get(S, 8)
     blocks, block = ((P + pbs * 4 - 1) // (pbs * 4), (16, pbs, 1)) if S == 4 else ((P + pbs - 1) // pbs, (S, pbs, 1))
     n = edges // 2
-    prog.run("kernelPartialsStatesEdgeFirstDerivatives", [mSites.va, mS.va, mP.va, mM.va, mQ.va, mW.va], [0, P, C], (blocks, n, 1), block)
-    prog.run("kernelPartialsPartialsEdgeFirstDerivatives", [mSites.va, mP.va, mM.va, mQ.va, mW.va], [n, P, C], (blocks, edges - n, 1), block)
+    prog.run("kernelPartialsStatesEdgeFirstDerivatives", [mSites.va, mS.va, far(mP.va, size, e), mM.va, mQ.va, mW.va], [0, P, C, size, P], (blocks, n, 1), block)
+    prog.run("kernelPartialsPartialsEdgeFirstDerivatives", [mSites.va, far(mP.va, size, e), mM.va, mQ.va, mW.va], [n, P, C, size], (blocks, edges - n, 1), block)
     prog.run("kernelMultipleNodeSiteReduction", [mRef.va, mSites.va, mPW.va], [0, P], (edges, 1, 1), (128, 1, 1))
     prog.run("kernelMultipleNodeSiteSquaredReduction", [mRef.va, mSites.va, mPW.va], [edges, P], (edges, 1, 1), (128, 1, 1))
     tiles = S // 4
     per = 128 if S == 4 else min(256 // tiles, P)                                    # BeagleGPUFusedImpl's patterns and branches per group
     together = 1 if S == 4 or per < P else 256 // tiles // per
     g = 128 if S == 4 else together * per * tiles
-    prog.run("kernelEdgeDerivativesFused", [mP.va, mS.va, mM.va, mT.va, mW.va, mPW.va, mOut.va], [P, C, g, per, edges, edges, 3],
+    prog.run("kernelEdgeDerivativesFused", [far(mP.va, size, e), mS.va, mM.va, mT.va, mW.va, mPW.va, mOut.va], [P, C, g, per, edges, edges, 3, size, P],
              ((edges + together - 1) // together, 1, 1), (g, 1, 1))
     u = np.uint32 if prec == "SP" else np.uint64
     ref, out = mRef.array(dt, 2 * edges).copy(), mOut.array(dt, 2 * edges).copy()

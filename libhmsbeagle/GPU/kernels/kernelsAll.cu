@@ -97,13 +97,15 @@
 KW_GLOBAL_KERNEL void kernelReorderPatterns(      KW_GLOBAL_VAR REAL*             dPartials,
                                                   KW_GLOBAL_VAR int*              dStates,
                                                   KW_GLOBAL_VAR int*              dStatesSort,
-                                            const KW_GLOBAL_VAR int*  KW_RESTRICT dTipOffsets,
+                                            const KW_GLOBAL_VAR int*  KW_RESTRICT dTipSlots,
                                             const KW_GLOBAL_VAR int*  KW_RESTRICT dTipTypes,
                                             const KW_GLOBAL_VAR int*  KW_RESTRICT dPatternsNewOrder,
                                             const KW_GLOBAL_VAR REAL* KW_RESTRICT dPatternWeights,
                                                   KW_GLOBAL_VAR REAL* KW_RESTRICT dPatternWeightsSort,
                                                                 int               patternCount,
-                                                                int               paddedPatternCount) {
+                                                                int               paddedPatternCount,
+                 int partialsStride,
+                 int statesStride) {
 #ifdef FW_OPENCL_CPU
     int state      = 0;
     int pattern    = KW_LOCAL_ID_0 + KW_GROUP_ID_0 * KW_LOCAL_SIZE_0;
@@ -125,8 +127,8 @@ KW_GLOBAL_KERNEL void kernelReorderPatterns(      KW_GLOBAL_VAR REAL*           
             int sortIndex   = categoryOffset + patternSorted * stateCount;
             int originIndex = categoryOffset + pattern       * stateCount;
 
-            const KW_GLOBAL_VAR REAL* KW_RESTRICT partialOriginal = dPartials + dTipOffsets[tip];
-                  KW_GLOBAL_VAR REAL* KW_RESTRICT partialSorted   = dPartials + dTipOffsets[tip+tipCount];
+            const KW_GLOBAL_VAR REAL* KW_RESTRICT partialOriginal = dPartials + POOL_SLOT(dTipSlots[tip], partialsStride);
+                  KW_GLOBAL_VAR REAL* KW_RESTRICT partialSorted   = dPartials + POOL_SLOT(dTipSlots[tip+tipCount], partialsStride);
 
 #ifdef FW_OPENCL_CPU
             for (int i=0; i < stateCount; i++) {
@@ -138,8 +140,8 @@ KW_GLOBAL_KERNEL void kernelReorderPatterns(      KW_GLOBAL_VAR REAL*           
             partialSorted[sortIndex] = partialOriginal[originIndex];
 #endif
         } else if (state == 0) {
-            const KW_GLOBAL_VAR int* KW_RESTRICT stateOriginal = dStates     + dTipOffsets[tip];
-                  KW_GLOBAL_VAR int* KW_RESTRICT stateSorted   = dStatesSort + dTipOffsets[tip+tipCount];
+            const KW_GLOBAL_VAR int* KW_RESTRICT stateOriginal = dStates     + POOL_SLOT(dTipSlots[tip], statesStride);
+                  KW_GLOBAL_VAR int* KW_RESTRICT stateSorted   = dStatesSort + POOL_SLOT(dTipSlots[tip+tipCount], statesStride);
 
             stateSorted[patternSorted] = stateOriginal[pattern];
         }

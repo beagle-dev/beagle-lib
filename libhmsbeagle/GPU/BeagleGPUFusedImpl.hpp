@@ -250,26 +250,26 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::launchFused(const int* operations,
 
         const bool states1 = (this->dStates[child1Index] != 0);
         const bool states2 = (this->dStates[child2Index] != 0);
-        unsigned int kind, c1Off, c2Off;
+        unsigned int kind, c1Slot, c2Slot;
         unsigned int c1MOff = child1TransMatIndex * matrixStride;
         unsigned int c2MOff = child2TransMatIndex * matrixStride;
         if (states1 && states2) {
             kind  = 3;
-            c1Off = this->getStatesOffsetElements(child1Index);
-            c2Off = this->getStatesOffsetElements(child2Index);
+            c1Slot = this->getStatesSlot(child1Index);
+            c2Slot = this->getStatesSlot(child2Index);
         } else if (states1) {
             kind  = 2;
-            c1Off = this->getStatesOffsetElements(child1Index);
-            c2Off = this->getPartialsOffsetElements(child2Index);
+            c1Slot = this->getStatesSlot(child1Index);
+            c2Slot = this->getPartialsSlot(child2Index);
         } else if (states2) {   // the states child goes first, with its matrix (as upPartials)
             kind  = 2;
-            c1Off = this->getStatesOffsetElements(child2Index);
-            c2Off = this->getPartialsOffsetElements(child1Index);
+            c1Slot = this->getStatesSlot(child2Index);
+            c2Slot = this->getPartialsSlot(child1Index);
             unsigned int tmpOff = c1MOff; c1MOff = c2MOff; c2MOff = tmpOff;
         } else {
             kind  = 1;
-            c1Off = this->getPartialsOffsetElements(child1Index);
-            c2Off = this->getPartialsOffsetElements(child2Index);
+            c1Slot = this->getPartialsSlot(child1Index);
+            c2Slot = this->getPartialsSlot(child2Index);
         }
 
         unsigned int mode = 0, scaleOff = 0;   // write wins over read (as upPartials)
@@ -284,9 +284,9 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::launchFused(const int* operations,
 
         r[0] = kind | (mode << 2);
         r[1] = 0;
-        r[2] = c1Off;
-        r[3] = c2Off;
-        r[4] = this->getPartialsOffsetElements(parIndex);
+        r[2] = c1Slot;
+        r[3] = c2Slot;
+        r[4] = this->getPartialsSlot(parIndex);
         r[5] = c1MOff;
         r[6] = c2MOff;
         r[7] = scaleOff;
@@ -335,23 +335,25 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::launchFused(const int* operations,
         if (kReciprocal)
             fusedFlags |= 8;   // FUSED_RECIPROCAL
         gpuIf->LaunchKernel(fFusedLevels, Dim3Int(kLevelGroupSize),
-                            Dim3Int((this->kPaddedPatternCount + perGroup - 1) / perGroup), 5, 12,
+                            Dim3Int((this->kPaddedPatternCount + perGroup - 1) / perGroup), 5, 14,
                             partialsOrigin,
                             statesOrigin ? statesOrigin : partialsOrigin,
                             this->getMatricesOrigin(),
                             scaleOrigin ? scaleOrigin : partialsOrigin,
                             dFusedOps,
                             headRecords, levelCount, this->kPaddedPatternCount, this->kCategoryCount,
-                            perGroup, kLevelGroupSize, fusedFlags);
+                            perGroup, kLevelGroupSize, fusedFlags,
+                            this->getPartialsStrideElements(), this->getStatesStrideElements());
     } else {
-        gpuIf->LaunchKernel(fFused, block, grid, 5, 11,
+        gpuIf->LaunchKernel(fFused, block, grid, 5, 13,
                             partialsOrigin,
                             statesOrigin ? statesOrigin : partialsOrigin,
                             this->getMatricesOrigin(),
                             scaleOrigin ? scaleOrigin : partialsOrigin,
                             dFusedOps,
                             operationCount, this->kPaddedPatternCount, this->kCategoryCount,
-                            layoutParam, cumulativeOffset, fusedFlags);
+                            layoutParam, cumulativeOffset, fusedFlags,
+                            this->getPartialsStrideElements(), this->getStatesStrideElements());
     }
 
 #ifdef BEAGLE_DEBUG_SYNCH
@@ -438,9 +440,9 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::updatePrePartials(const int* operati
         const bool fixedScale = (this->kFlags & BEAGLE_FLAG_PREORDER_SCALE_READ) && o[2] >= 0;
         r[0] = (siblingStates ? 2 : 1) | (fixedScale ? 1 << 2 : 0);
         r[1] = 0;
-        r[2] = this->getPartialsOffsetElements(o[3]);
-        r[3] = siblingStates ? this->getStatesOffsetElements(o[5]) : this->getPartialsOffsetElements(o[5]);
-        r[4] = this->getPartialsOffsetElements(o[0]);
+        r[2] = this->getPartialsSlot(o[3]);
+        r[3] = siblingStates ? this->getStatesSlot(o[5]) : this->getPartialsSlot(o[5]);
+        r[4] = this->getPartialsSlot(o[0]);
         r[5] = o[4] * matrixStride;
         r[6] = o[6] * matrixStride;
         r[7] = fixedScale ? o[2] * this->getScaleBufferSizeElements() : 0;
@@ -453,14 +455,15 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::updatePrePartials(const int* operati
     GPUPtr statesOrigin   = this->getStatesOrigin();
     GPUPtr scaleOrigin    = this->getScalingFactorsOriginRaw();
     this->gpu->LaunchKernel(fPreLevels, Dim3Int(groupSize),
-                            Dim3Int((this->kPaddedPatternCount + perGroup - 1) / perGroup), 5, 11,
+                            Dim3Int((this->kPaddedPatternCount + perGroup - 1) / perGroup), 5, 13,
                             partialsOrigin,
                             statesOrigin ? statesOrigin : partialsOrigin,   // never read without state tips
                             this->getMatricesOrigin(),
                             scaleOrigin ? scaleOrigin : partialsOrigin,     // nor without scale factors
                             dFusedOps,
                             headRecords, levelCount, this->kPaddedPatternCount, this->kCategoryCount,
-                            perGroup, groupSize);
+                            perGroup, groupSize,
+                            this->getPartialsStrideElements(), this->getStatesStrideElements());
 
 #ifdef BEAGLE_DEBUG_SYNCH
     this->gpu->SynchronizeHost();
@@ -505,8 +508,8 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::calculateEdgeDerivatives(const int* 
         const int post = postBufferIndices[i];
         const bool states = (this->dStates[post] != 0);
         r[0] = states ? 2 : 1;
-        r[1] = states ? this->getStatesOffsetElements(post) : this->getPartialsOffsetElements(post);
-        r[2] = this->getPartialsOffsetElements(preBufferIndices[i]);
+        r[1] = states ? this->getStatesSlot(post) : this->getPartialsSlot(post);
+        r[2] = this->getPartialsSlot(preBufferIndices[i]);
         r[3] = derivativeMatrixIndices[i] * matrixStride;
     }
     uploadOpTable(table, records);
@@ -515,13 +518,14 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::calculateEdgeDerivatives(const int* 
     const int flags = (outSumDerivatives != NULL ? 1 : 0) | (outSumSquaredDerivatives != NULL ? 2 : 0);   // FUSED_EDGE_SUM, _SQUARED
     GPUPtr partialsOrigin = this->getPartialsOrigin();
     GPUPtr statesOrigin   = this->getStatesOrigin();
-    gpuIf->LaunchKernel(fEdges, Dim3Int(kEdgeGroupSize), Dim3Int((count + kEdgesPerGroup - 1) / kEdgesPerGroup), 7, 14,
+    gpuIf->LaunchKernel(fEdges, Dim3Int(kEdgeGroupSize), Dim3Int((count + kEdgesPerGroup - 1) / kEdgesPerGroup), 7, 16,
                         partialsOrigin,
                         statesOrigin ? statesOrigin : partialsOrigin,   // never read without state tips
                         this->getMatricesOrigin(), dFusedOps,
                         this->dWeightsOrigin,   // the first category weights, as the standard path
                         this->dPatternWeights, dEdgeSums,
-                        this->kPaddedPatternCount, this->kCategoryCount, kEdgeGroupSize, kEdgePatterns, count, squaredOffset, flags);
+                        this->kPaddedPatternCount, this->kCategoryCount, kEdgeGroupSize, kEdgePatterns, count, squaredOffset, flags,
+                        this->getPartialsStrideElements(), this->getStatesStrideElements());
 
     std::vector<Real> sums(2 * (size_t) count);
     gpuIf->MemcpyDeviceToHost(sums.data(), dEdgeSums, sizeof(Real) * (squaredOffset + (outSumSquaredDerivatives != NULL ? count : 0)));

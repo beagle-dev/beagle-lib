@@ -717,7 +717,7 @@ void KernelLauncher::LoadKernels() {
 void KernelLauncher::ReorderPatterns(GPUPtr dPartials,
                                      GPUPtr dStates,
                                      GPUPtr dStatesSort,
-                                     GPUPtr dTipOffsets,
+                                     GPUPtr dTipSlots,
                                      GPUPtr dTipTypes,
                                      GPUPtr dPatternsNewOrder,
                                      GPUPtr dPatternWeights,
@@ -732,13 +732,13 @@ void KernelLauncher::ReorderPatterns(GPUPtr dPartials,
     bgReorderPatternsGrid.z = tipCount;
 
     int parameterCountV = 8;
-    int totalParameterCount = 10;
+    int totalParameterCount = 12;
     gpu->LaunchKernel(fReorderPatterns,
                       bgReorderPatternsBlock, bgReorderPatternsGrid,
                       parameterCountV, totalParameterCount,
-                      dPartials, dStates, dStatesSort, dTipOffsets, dTipTypes,
+                      dPartials, dStates, dStatesSort, dTipSlots, dTipTypes,
                       dPatternsNewOrder, dPatternWeights, dPatternWeightsSort,
-                      patternCount, paddedPatternCount);
+                      patternCount, paddedPatternCount, kPartialsStride, kStatesStride);
 
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr, "\t\tLeaving  KernelLauncher::ReorderPatterns\n");
@@ -947,9 +947,9 @@ void KernelLauncher::PartialsStatesEdgeFirstDerivatives(GPUPtr out,
 #endif
     gpu->LaunchKernel(fPartialsStatesEdgeFirstDerivatives,
                       bgDerivativeBlock, bgDerivativeGrid,
-                      6, 9,
+                      6, 11,
                       out, states0, partials0, matrices0, instructions, weights,
-                      instructionOffset, patternCount, categoryCount);
+                      instructionOffset, patternCount, categoryCount, kPartialsStride, kStatesStride);
 #ifdef CUDA_TENSOR_CORES // TODO: Temporary fix. Ideally define new peeling block sizes for tensor cores
     if (kPaddedStateCount > 4 && !kCPUImplementation && ! kAppleCPUImplementation) {
         bgDerivativeBlock.y = tmpBgDerivativeBlocky;
@@ -996,9 +996,9 @@ void KernelLauncher::PartialsPartialsEdgeFirstDerivatives(GPUPtr out,
 
     gpu->LaunchKernel(fPartialsPartialsEdgeFirstDerivatives,
                       bgDerivativeBlock, bgDerivativeGrid,
-                      5, 8,
+                      5, 9,
                       out, partials0, matrices0, instructions, weights,
-                      instructionOffset, patternCount, categoryCount);
+                      instructionOffset, patternCount, categoryCount, kPartialsStride);
 
 #ifdef CUDA_TENSOR_CORES // TODO: Temporary fix. Ideally define new peeling block sizes for tensor cores
     if (kPaddedStateCount > 4 && !kCPUImplementation && ! kAppleCPUImplementation) {
@@ -1048,11 +1048,11 @@ void KernelLauncher::PartialsStatesCrossProducts(GPUPtr out,
 
     gpu->LaunchKernel(fPartialsStatesCrossProducts,
                       bgCrossProductBlock, grid,
-                      7, 14,
+                      7, 16,
                       out, states0, partials, lengths, instructions,
                       categoryWeights, patternWeights,
                       instructionOffset,
-                      patternCount, nodeCount, categoryCount, rateOffset, accumulate, missingState);
+                      patternCount, nodeCount, categoryCount, rateOffset, accumulate, missingState, kPartialsStride, kStatesStride);
 
     SYNCHRONIZE_FOR_ORDER();
 
@@ -1091,11 +1091,11 @@ void KernelLauncher::PartialsPartialsCrossProducts(GPUPtr out,
 
     gpu->LaunchKernel(fPartialsPartialsCrossProducts,
                       bgCrossProductBlock, grid,
-                      6, 12,
+                      6, 13,
                       out, partials, lengths, instructions,
                       categoryWeights, patternWeights,
                       instructionOffset,
-                      patternCount, nodeCount, categoryCount, rateOffset, accumulate);
+                      patternCount, nodeCount, categoryCount, rateOffset, accumulate, kPartialsStride);
 
     SYNCHRONIZE_FOR_ORDER();
 
@@ -1468,11 +1468,11 @@ void KernelLauncher::PruningLevelSpectral(GPUPtr partialsOrigin,
         Dim3Int grid(bgSpectralPeelingGrid.x, bgSpectralPeelingGrid.y, ops);
         gpu->LaunchKernel(fPruningLevel,
                           bgSpectralPeelingBlock, grid,
-                          8, 10,
+                          8, 12,
                           partialsOrigin, statesOrigin,
                           ievcOrigin, evecOrigin, evalOrigin, distOrigin,
                           scaleOrigin, levelQueue,
-                          queueStart + first, patternCount);
+                          queueStart + first, patternCount, kPartialsStride, kStatesStride);
     }
     SYNCHRONIZE_FOR_ORDER();
 }
@@ -1493,11 +1493,11 @@ void KernelLauncher::GrowingLevelSpectral(bool isTop, bool isRoot,
         Dim3Int grid(bgSpectralPeelingGrid.x, bgSpectralPeelingGrid.y, ops);
         gpu->LaunchKernel(!isTop ? fGrowingLevel : (isRoot ? fGrowingTopRootLevel : fGrowingTopLevel),
                           bgSpectralPeelingBlock, grid,
-                          10, 12,
+                          10, 14,
                           partialsOrigin, statesOrigin,
                           evecTOrigin, ievcTOrigin, ievcOrigin, evecOrigin, evalOrigin, distOrigin,
                           scaleOrigin, levelQueue,
-                          queueStart + first, patternCount);
+                          queueStart + first, patternCount, kPartialsStride, kStatesStride);
     }
     SYNCHRONIZE_FOR_ORDER();
 }
@@ -1519,11 +1519,12 @@ void KernelLauncher::AdjointCrossProductMergedSpectral4(GPUPtr partialsOrigin,
                                                          int branchCount) {
     Dim3Int block(128);
     Dim3Int grid(categoryCount, branchCount);
-    gpu->LaunchKernel(fAdjointMerged4, block, grid, 11, 13,
+    gpu->LaunchKernel(fAdjointMerged4, block, grid, 11, 15,
         partialsOrigin, statesOrigin, evecTOrigin, ievcOrigin, evalOrigin,
         distOrigin, patternWeights, categoryWeights, perSiteLikelihoods,
         gradientOrigin, adjointQueue,
-        (int)patternCount, (int)kUnpaddedPatternCount); // the row stride, and the patterns summed
+        (int)patternCount, (int)kUnpaddedPatternCount, // the row stride, and the patterns summed
+        kPartialsStride, kStatesStride);
     SYNCHRONIZE_FOR_ORDER();
 }
 
@@ -1543,11 +1544,12 @@ void KernelLauncher::AdjointCrossProductMergedSpectralN(GPUPtr partialsOrigin,
                                                          int branchCount) {
     Dim3Int block(kAdjointBlockSizeN);
     Dim3Int grid(kPaddedStateCount, categoryCount, branchCount);
-    gpu->LaunchKernel(fAdjointMergedN, block, grid, 11, 13,
+    gpu->LaunchKernel(fAdjointMergedN, block, grid, 11, 15,
         partialsOrigin, statesOrigin, evecTOrigin, ievcOrigin, evalOrigin,
         distOrigin, patternWeights, categoryWeights, perSiteLikelihoods,
         gradientOrigin, adjointQueue,
-        (int)patternCount, (int)kUnpaddedPatternCount); // the row stride, and the patterns summed
+        (int)patternCount, (int)kUnpaddedPatternCount, // the row stride, and the patterns summed
+        kPartialsStride, kStatesStride);
     SYNCHRONIZE_FOR_ORDER();
 }
 
@@ -1576,11 +1578,12 @@ void KernelLauncher::AdjointCrossProductLowRankSpectralN(GPUPtr partialsOrigin,
     const int units = stateCount * stateCount;   // at least the kernels' (nr + np)^2, from Prep's unit lists
     const int slabCount = (slotCount + slabSlots - 1) / slabSlots;
     Dim3Int block(B);
-    gpu->LaunchKernel(fAdjointLowRankPrepN, block, Dim3Int(slotCount), 11, 16,
+    gpu->LaunchKernel(fAdjointLowRankPrepN, block, Dim3Int(slotCount), 11, 18,
         partialsOrigin, statesOrigin, evecTOrigin, ievcOrigin, evalOrigin,
         distOrigin, patternWeights, categoryWeights, perSiteLikelihoods,
         scratch, adjointQueue,
-        (int)patternCount, (int)kUnpaddedPatternCount, (int)categoryCount, stateCount, firstSlot); // the row stride, the patterns summed
+        (int)patternCount, (int)kUnpaddedPatternCount, (int)categoryCount, stateCount, firstSlot, // the row stride, the patterns summed
+        kPartialsStride, kStatesStride);
     // Slab's four regions in tiles of B units: at most one tile more each than the units fill
     gpu->LaunchKernel(fAdjointLowRankSlabN, block, Dim3Int((units + B - 1) / B + 4, slabCount), 2, 7,
         scratch, evalOrigin,
@@ -1721,15 +1724,15 @@ void KernelLauncher::PartialsPartialsPruningMulti(GPUPtr partials,
     if (doRescaling != 0) {
         gpu->LaunchKernel(fPartialsPartialsByPatternBlockCoherentMulti,
                           bgPeelingBlock, bgPeelingGrid,
-                          3, 5,
+                          3, 6,
                           partials, matrices, ptrOffsets,
-                          gridStartOp, patternCount);
+                          gridStartOp, patternCount, kPartialsStride);
     } else {
         gpu->LaunchKernel(fPartialsPartialsByPatternBlockFixedScalingMulti,
                           bgPeelingBlock, bgPeelingGrid,
-                          4, 6,
+                          4, 7,
                           partials, matrices, scalingFactors, ptrOffsets,
-                          gridStartOp, patternCount);
+                          gridStartOp, patternCount, kPartialsStride);
     }
 
     bgPeelingGrid.x = tmpGridx;
@@ -1911,15 +1914,15 @@ void KernelLauncher::StatesPartialsPruningMulti(GPUPtr states,
     if (doRescaling != 0) {
         gpu->LaunchKernel(fStatesPartialsByPatternBlockCoherentMulti,
                           bgPeelingBlock, bgPeelingGrid,
-                          4, 6,
+                          4, 8,
                           states, partials, matrices, ptrOffsets,
-                          gridStartOp, patternCount);
+                          gridStartOp, patternCount, kPartialsStride, kStatesStride);
     } else {
         gpu->LaunchKernel(fStatesPartialsByPatternBlockFixedScalingMulti,
                           bgPeelingBlock, bgPeelingGrid,
-                          5, 7,
+                          5, 9,
                           states, partials, matrices, scalingFactors, ptrOffsets,
-                          gridStartOp, patternCount);
+                          gridStartOp, patternCount, kPartialsStride, kStatesStride);
     }
 
     bgPeelingGrid.x = tmpGridx;
@@ -2107,15 +2110,15 @@ void KernelLauncher::StatesStatesPruningMulti(GPUPtr states,
     if (doRescaling != 0) {
         gpu->LaunchKernel(fStatesStatesByPatternBlockCoherentMulti,
                           bgPeelingBlock, bgPeelingGrid,
-                          4, 6,
+                          4, 8,
                           states, partials, matrices, ptrOffsets,
-                          gridStartOp, patternCount);
+                          gridStartOp, patternCount, kPartialsStride, kStatesStride);
     } else {
         gpu->LaunchKernel(fStatesStatesByPatternBlockFixedScalingMulti,
                           bgPeelingBlock, bgPeelingGrid,
-                          5, 7,
+                          5, 9,
                           states, partials, matrices, scalingFactors, ptrOffsets,
-                          gridStartOp, patternCount);
+                          gridStartOp, patternCount, kPartialsStride, kStatesStride);
     }
 
     bgPeelingGrid.x = tmpGridx;
@@ -2508,9 +2511,9 @@ void KernelLauncher::IntegrateLikelihoodsDynamicScalingPartition(GPUPtr dResult,
 
     gpu->LaunchKernel(fIntegrateLikelihoodsDynamicScalingPartition,
                       bgLikelihoodBlock, bgLikelihoodPartitionGrid,
-                      6, 8,
+                      6, 9,
                       dResult, dRootPartials, dWeights, dFrequencies, dRootScalingFactors, dPtrOffsets,
-                      categoryCount, patternCount);
+                      categoryCount, patternCount, kPartialsStride);
 
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr, "\t\tLeaving  KernelLauncher::IntegrateLikelihoodsDynamicScalingPartition\n");
@@ -2582,9 +2585,9 @@ void KernelLauncher::PartialsPartialsEdgeLikelihoodsByPartition(GPUPtr dPartials
 
     gpu->LaunchKernel(fPartialsPartialsEdgeLikelihoodsByPartition,
                       bgPeelingBlock, bgPeelingGrid,
-                      4, 5,
+                      4, 6,
                       dPartialsTmp, dPartialsOrigin, dMatricesOrigin, dPtrOffsets,
-                      patternCount);
+                      patternCount, kPartialsStride);
 
     bgPeelingGrid.x = tmpGridx;
 
@@ -2681,9 +2684,9 @@ void KernelLauncher::StatesPartialsEdgeLikelihoodsByPartition(GPUPtr dPartialsTm
 
     gpu->LaunchKernel(fStatesPartialsEdgeLikelihoodsByPartition,
                       bgPeelingBlock, bgPeelingGrid,
-                      5, 6,
+                      5, 8,
                       dPartialsTmp, dPartialsOrigin, dStatesOrigin, dMatricesOrigin, dPtrOffsets,
-                      patternCount);
+                      patternCount, kPartialsStride, kStatesStride);
 
     bgPeelingGrid.x = tmpGridx;
 
@@ -3113,12 +3116,12 @@ void KernelLauncher::IntegrateLikelihoodsPartition(GPUPtr dResult,
     Dim3Int bgLikelihoodPartitionGrid = Dim3Int(gridSize);
 
     int parameterCountV = 5;
-    int totalParameterCount = 7;
+    int totalParameterCount = 8;
     gpu->LaunchKernel(fIntegrateLikelihoodsPartition,
                       bgLikelihoodBlock, bgLikelihoodPartitionGrid,
                       parameterCountV, totalParameterCount,
                       dResult, dRootPartials, dWeights, dFrequencies, dPtrOffsets,
-                      categoryCount, patternCount);
+                      categoryCount, patternCount, kPartialsStride);
 
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr, "\t\tLeaving  KernelLauncher::IntegrateLikelihoodsPartition\n");

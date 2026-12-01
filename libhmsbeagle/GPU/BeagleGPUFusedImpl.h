@@ -35,7 +35,7 @@ namespace gpu {
 #endif
 
 /* updatePartials encodes the operations into an op table (8 unsigned ints per operation: kind | mode << 2, 0, child 1,
- * child 2, parent, child-1 matrix, child-2 matrix and scale offsets) and makes one launch of kernelUpPartialsFused
+ * child 2 and parent slots, child-1 matrix, child-2 matrix and scale offsets) and makes one launch of kernelUpPartialsFused
  * (kernels/kernelsFused.cu), which loops over the operations. No scaling and BEAGLE_FLAG_SCALING_MANUAL only. */
 BEAGLE_GPU_TEMPLATE
 class BeagleGPUFusedImpl : public BeagleGPUImpl<Real> {
