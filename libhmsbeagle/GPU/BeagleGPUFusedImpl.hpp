@@ -143,7 +143,7 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::createInstance(
 
     fFused = this->gpu->GetFunction("kernelUpPartialsFused");
     const char* levels = getenv("BEAGLE_FUSED_LEVELS");
-    kLevelsMode = (levels != NULL ? atoi(levels) : -1);
+    kLevelsMode = (levels != NULL ? atoi(levels) : 1);
     if (kLevelsMode != 0) {
         const char* reciprocal = getenv("BEAGLE_FUSED_RECIPROCAL");
         kReciprocal = (reciprocal == NULL || atoi(reciprocal) != 0);

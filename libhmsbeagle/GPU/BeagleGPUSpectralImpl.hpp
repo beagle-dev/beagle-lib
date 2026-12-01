@@ -135,7 +135,7 @@ int BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::createInstance(
     gpuDevice = (this->kFlags & BEAGLE_FLAG_PROCESSOR_GPU) != 0;
 #endif
     if (((preferenceFlags | requirementFlags) & BEAGLE_FLAG_PARALLELOPS_FUSED) && this->kPaddedStateCount != 4 &&
-        gpuDevice && (fused == NULL || atoi(fused) != 0)) {
+        gpuDevice && fused != NULL && atoi(fused) != 0) {
         fProductLevels = gpuIf->GetFunction("kernelSpectralProductLevels");
         fBottomLevels  = gpuIf->GetFunction("kernelSpectralBottomLevels");
     }

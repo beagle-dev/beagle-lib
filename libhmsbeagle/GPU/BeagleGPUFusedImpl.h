@@ -43,9 +43,9 @@ private:
     static const int kOpTableWords = 8;   // unsigned ints per operation
 
     GPUFunction    fFused;
-    /* kernelUpPartialsFusedLevels, which runs the operations of a call by level of their forest in one launch;
-     * a call takes it when the list is wide or the patterns many (takesLevels), and otherwise the fused kernel above.
-     * BEAGLE_FUSED_LEVELS = 0 never, 1 whenever the call allows it, unset (auto) by takesLevels. */
+    /* kernelUpPartialsFusedLevels, which runs the operations of a call by level of their forest in one launch; a call takes
+     * it whenever it can, and otherwise the fused kernel above.
+     * BEAGLE_FUSED_LEVELS = 0 never, -1 when the list is wide or the patterns many (takesLevels), otherwise 1 (the default). */
     GPUFunction    fFusedLevels;
     GPUFunction    fPreLevels;          // kernelPrePartialsFusedLevels: updatePrePartials, one launch (BEAGLE_FUSED_LEVELS = 0: off)
     /* kernelEdgeDerivativesFused: calculateEdgeDerivatives' sums over the patterns, one launch for all branches
