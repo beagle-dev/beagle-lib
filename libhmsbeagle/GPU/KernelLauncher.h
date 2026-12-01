@@ -234,11 +234,13 @@ private:
     long long kFlags;
     bool kCPUImplementation;
     bool kAdjoint;   // the adjoint kernels are in the module
+    bool kHessian;   // beagleCalculateEdgeHessian may run on this device (the double-precision modules decide the rest)
     bool kAppleCPUImplementation;
 
 
 public:
     bool supportsAdjoint() const { return kAdjoint; }
+    bool supportsHessian() const { return kHessian; }
 
     KernelLauncher(GPUInterface* inGpu);
 

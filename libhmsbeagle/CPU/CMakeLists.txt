@@ -115,6 +115,8 @@ add_library(hmsbeagle-cpu SHARED
         BeagleCPU4StateImpl.hpp
         BeagleCPUImpl.h
         BeagleCPUImpl.hpp
+        ../HessianTopology.cpp
+        ../HessianTopology.h
         BeagleCPUPlugin.cpp
         BeagleCPUPlugin.h
         EigenDecomposition.h
@@ -153,6 +155,8 @@ add_library(hmsbeagle-cpu-sse SHARED
         BeagleCPUSSEImpl.hpp
         BeagleCPUImpl.h
         BeagleCPUImpl.hpp
+        ../HessianTopology.cpp
+        ../HessianTopology.h
         BeagleCPUSSEPlugin.cpp
         BeagleCPUSSEPlugin.h
         EigenDecomposition.h
@@ -192,6 +196,8 @@ if(BUILD_SPECTRAL)
 add_library(hmsbeagle-cpu-spectral SHARED
         BeagleCPUSpectralImpl.h
         BeagleCPUSpectralImpl.hpp
+        ../HessianTopology.cpp
+        ../HessianTopology.h
         BeagleCPUSpectralPlugin.cpp
         BeagleCPUSpectralPlugin.h
         BeagleCPUSpectralSSEImpl.h

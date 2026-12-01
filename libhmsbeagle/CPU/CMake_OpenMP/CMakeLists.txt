@@ -32,6 +32,8 @@ if(BUILD_OPENMP)
         ../BeagleCPUSSEImpl.hpp
         ../BeagleCPUImpl.h
         ../BeagleCPUImpl.hpp
+        ../../HessianTopology.cpp
+        ../../HessianTopology.h
         ../BeagleCPUOpenMPPlugin.cpp
         ../BeagleCPUOpenMPPlugin.h
         ../EigenDecomposition.h

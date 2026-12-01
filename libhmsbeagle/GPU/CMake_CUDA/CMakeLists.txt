@@ -36,6 +36,8 @@ add_custom_target(CudaKernels DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../kernels/Bea
 add_library(hmsbeagle-cuda SHARED
         ../BeagleGPUImpl.h
         ../BeagleGPUImpl.hpp
+        ../../HessianTopology.cpp
+        ../../HessianTopology.h
         ../GPUImplDefs.h
         ../GPUImplHelper.cpp
         ../GPUImplHelper.h

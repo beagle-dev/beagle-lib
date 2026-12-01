@@ -138,6 +138,11 @@ if(BUILD_SSE)
 endif(BUILD_SSE)
 add_test(hessiantest hessiantest)
 set_tests_properties(hessiantest PROPERTIES SKIP_RETURN_CODE 77)
+if(BUILD_OPENCL OR BUILD_CUDA)
+	# the GPU entry point's contract on resource 1 (GPU_HESSIAN_PROPOSAL P0); skipped without a double-precision GPU
+	add_test(hessiantest-gpu hessiantest --gpu 1)
+	set_tests_properties(hessiantest-gpu PROPERTIES SKIP_RETURN_CODE 77)
+endif(BUILD_OPENCL OR BUILD_CUDA)
 
 # the 9-integer BASTA _v5 functions and the population-size buffers against the 8-integer BASTA functions on the CPU
 # (and with --gpu, below, on a GPU); written in C, so that it also compiles BastaOperation_v5 as C
@@ -413,7 +418,7 @@ foreach(GPU_PLUGIN hmsbeagle-opencl hmsbeagle-opencl-spectral hmsbeagle-cuda hms
 endforeach()
 if(ALL_GPU_PLUGIN_DIRS)
 	string(REPLACE ";" ":" ALL_GPU_PLUGIN_DIRS "${ALL_GPU_PLUGIN_DIRS}")
-	foreach(GPU_TEST buffergrowthtest-gpu gpuspectraltest gpudensetest gpudensetest-fused gpuspectraldensetest shortbranchtest adjointtest4-gpu bastav5test-gpu)
+	foreach(GPU_TEST buffergrowthtest-gpu gpuspectraltest gpudensetest gpudensetest-fused gpuspectraldensetest shortbranchtest adjointtest4-gpu bastav5test-gpu hessiantest-gpu)
 		if(TEST ${GPU_TEST})
 			set_property(TEST ${GPU_TEST} APPEND PROPERTY ENVIRONMENT
 				"DYLD_LIBRARY_PATH=${ALL_GPU_PLUGIN_DIRS}" "LD_LIBRARY_PATH=${ALL_GPU_PLUGIN_DIRS}")

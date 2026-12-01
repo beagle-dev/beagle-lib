@@ -1586,9 +1586,20 @@ BEAGLE_DLLEXPORT int beagleCalculateAdjointDerivative(
  * and the operations' scale fields are not read: each node's rescaling is recovered from the stored partials. TOP
  * operation lists are rejected. Degree-2 nodes (child2Partials = BEAGLE_OP_NONE) are allowed. If a degree-2 node's
  * two segments share A, or the model is reversible with stationary root frequencies, H is singular. Synchronous;
- * must not run concurrently with another call on the same instance. Dense CPU implementations only. With CPU
+ * must not run concurrently with another call on the same instance. Dense CPU implementations compute it. With CPU
  * threads (BEAGLE_FLAG_THREADING_CPP and beagleSetCPUThreadCount, at any pattern count) the patterns, and the
  * descendant branches of each node when there are threads left, are split over that many threads.
+ *
+ * GPU (in development): dense double-precision GPU instances check their arguments with the codes below and then
+ * return BEAGLE_ERROR_NO_IMPLEMENTATION; nothing is computed yet. They refuse first, before any argument check, with
+ * BEAGLE_ERROR_NO_IMPLEMENTATION when the environment variable BEAGLE_HESSIAN_GPU is unset or "0", in single
+ * precision, under BEAGLE_FLAG_SCALING_AUTO with more than one rate category, on OpenCL CPU devices, and on spectral
+ * instances; degree-2 nodes (the root included) give BEAGLE_ERROR_NO_IMPLEMENTATION after the topology checks, and
+ * more than 46,340 branches give BEAGLE_ERROR_OUT_OF_MEMORY. Differences from the CPU: internal buffers and matrices
+ * always count as set; categoryWeightsIndices[0] must have been written by beagleSetCategoryWeights. Under
+ * BEAGLE_FLAG_PREORDER_TRANSPOSE_MANUAL (the GPU default) with more than 4 padded states, each pre-order operation
+ * names the transposed copy of its own branch's matrix (as for beagleUpdatePrePartials), so the branch's
+ * untransposed P is taken from its sibling's child2TransitionMatrix and only the sibling's post buffer is checked.
  *
  * @param instance                 Instance number (input)
  * @param postBufferIndices        Post-order partials or compact tip-state buffer of each branch's child node (input)
@@ -1606,7 +1617,7 @@ BEAGLE_DLLEXPORT int beagleCalculateAdjointDerivative(
  *                                            from the named matrices)
  *         BEAGLE_ERROR_OUT_OF_RANGE          count, operationCount, an index, a buffer that is not set, or operations
  *                                            that do not form one rooted tree
- *         BEAGLE_ERROR_NO_IMPLEMENTATION     GPU and spectral instances
+ *         BEAGLE_ERROR_NO_IMPLEMENTATION     spectral instances; GPU instances (see above)
  *         BEAGLE_ERROR_OUT_OF_MEMORY
  *         BEAGLE_ERROR_FLOATING_POINT        a local likelihood underflowed or an output is not finite (outputs written)
  *         Outputs are written only on BEAGLE_SUCCESS or BEAGLE_ERROR_FLOATING_POINT.

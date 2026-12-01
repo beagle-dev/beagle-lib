@@ -13,6 +13,8 @@ add_dependencies(OpenCLSpectralKernels _BeagleOpenCLSpectralKernelsFile)
 add_library(hmsbeagle-opencl-spectral SHARED
         ../BeagleGPUImpl.h
         ../BeagleGPUImpl.hpp
+        ../../HessianTopology.cpp
+        ../../HessianTopology.h
         ../BeagleGPUSpectralImpl.h
         ../BeagleGPUSpectralImpl.hpp
         ../GPUImplDefs.h

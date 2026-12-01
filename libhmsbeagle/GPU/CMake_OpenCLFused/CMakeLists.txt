@@ -12,6 +12,8 @@ add_dependencies(OpenCLFusedKernels _BeagleOpenCLFusedKernelsFile)
 add_library(hmsbeagle-opencl-fused SHARED
         ../BeagleGPUImpl.h
         ../BeagleGPUImpl.hpp
+        ../../HessianTopology.cpp
+        ../../HessianTopology.h
         ../BeagleGPUFusedImpl.h
         ../BeagleGPUFusedImpl.hpp
         ../GPUImplDefs.h

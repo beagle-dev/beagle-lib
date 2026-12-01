@@ -594,8 +594,9 @@ public interface Beagle extends Serializable {
      * pre-order partials of every non-root node computed with preOrderOperations (updatePrePartials; pre-order
      * rescaling allowed), the root prior in the parent buffer of the root's children, category weights and pattern
      * weights. preOrderOperations is the complete BOTTOM list, one operation per non-root node in any order, packed
-     * as in updatePrePartials (7 ints per operation); scale buffers are not read. Dense CPU implementations only;
-     * uses the CPU threads set by setCPUThreadCount (THREADING_CPP), at any pattern count.
+     * as in updatePrePartials (7 ints per operation); scale buffers are not read. Dense CPU implementations compute
+     * it, with the CPU threads set by setCPUThreadCount (THREADING_CPP), at any pattern count. GPU instances are in
+     * development: they check the arguments as beagle.h describes and then report NO_IMPLEMENTATION_ERROR.
      *
      * @param postBufferIndices        post-order partials (or compact tip states) of each branch's child node
      * @param preBufferIndices         BOTTOM pre-order partials of each branch's child node
@@ -606,7 +607,8 @@ public interface Beagle extends Serializable {
      * @param operationCount           number of valid operations; must equal count
      * @param outSumDerivatives        gradient, count values in branch order (output; may be null)
      * @param outHessian               count * count values, row-major and symmetric, in branch order (output)
-     * @throws BeagleException with NO_IMPLEMENTATION_ERROR for GPU or spectral instances and for a native library
+     * @throws BeagleException with NO_IMPLEMENTATION_ERROR for GPU or spectral instances (see beagle.h for the GPU's
+     *         argument checks) and for a native library
      *         older than this jar; with FLOATING_POINT_ERROR when a local likelihood underflowed or an output is not
      *         finite (the outputs are still written)
      */

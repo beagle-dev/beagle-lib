@@ -925,6 +925,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::createInstance(int tipCount,
     kStateCount = stateCount;
     kPatternCount = patternCount;
     kEigenDecompCount = eigenDecompositionCount;
+    hWeightsSet.assign(kEigenDecompCount, 0);
     kMatrixCount = matrixCount;
     kCategoryCount = categoryCount;
     kScaleBufferCount = scaleBufferCount;
@@ -2435,6 +2436,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::setCategoryWeights(int categoryWeightsInd
 
     gpu->MemcpyHostToDevice(dWeights[categoryWeightsIndex], tmpWeights,
                             sizeof(Real) * kCategoryCount);
+    hWeightsSet[categoryWeightsIndex] = 1;
 
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr, "\tLeaving  BeagleGPUImpl::setCategoryWeights\n");
@@ -6060,6 +6062,55 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calculateEdgeDerivative(const int *postBu
     return returnCode;
 }
 
+
+BEAGLE_GPU_TEMPLATE
+int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calculateEdgeHessian(const int* postBufferIndices,
+                                                             const int* preBufferIndices,
+                                                             const int* derivativeMatrixIndices,
+                                                             const int* categoryWeightsIndices,
+                                                             int count,
+                                                             const BeagleOperation* preOrderOperations,
+                                                             int operationCount,
+                                                             double* outSumDerivatives,
+                                                             double* outHessian) {
+    BEAGLE_GPU_RETURN_IF_LOST(); // a lost instance's code comes first
+
+    // instance-level refusals, before any argument check (as the CPU's spectral check)
+    const char* enabled = getenv("BEAGLE_HESSIAN_GPU"); // read on every call; unset or "0" refuses
+    if (denseMatricesOnDemand() || !kernels->supportsHessian() || sizeof(Real) != sizeof(double) ||
+        ((kFlags & BEAGLE_FLAG_SCALING_AUTO) && kCategoryCount > 1) ||
+        enabled == NULL || enabled[0] == '\0' || strcmp(enabled, "0") == 0)
+        return BEAGLE_ERROR_NO_IMPLEMENTATION;
+
+    if (postBufferIndices == NULL || preBufferIndices == NULL || derivativeMatrixIndices == NULL ||
+        categoryWeightsIndices == NULL || preOrderOperations == NULL || outHessian == NULL)
+        return BEAGLE_ERROR_GENERAL;
+    if (count < 1 || operationCount != count)
+        return BEAGLE_ERROR_OUT_OF_RANGE;
+    const int weightsIndex = categoryWeightsIndices[0];
+    if (weightsIndex < 0 || weightsIndex >= kEigenDecompCount || !hWeightsSet[weightsIndex])
+        return BEAGLE_ERROR_OUT_OF_RANGE;
+
+    HessianTopology t;
+    const HessianInstanceView policy(this);
+    const int rc = buildHessianTopology(policy, postBufferIndices, preBufferIndices, derivativeMatrixIndices, count,
+                                        preOrderOperations, t);
+    if (rc != BEAGLE_SUCCESS)
+        return rc;
+
+    // degree-2 nodes (the root included), which GPU post- and pre-order refuse too
+    if (t.rootChildren.size() != 2)
+        return BEAGLE_ERROR_NO_IMPLEMENTATION;
+    for (int x = 0; x < t.m; x++) {
+        if (t.child1[x] != -1 && t.child2[x] == -1)
+            return BEAGLE_ERROR_NO_IMPLEMENTATION;
+    }
+
+    if (t.m > kHessianMaxBranches)
+        return BEAGLE_ERROR_OUT_OF_MEMORY;
+
+    return BEAGLE_ERROR_NO_IMPLEMENTATION; // the kernels come next (GPU_HESSIAN_PROPOSAL P1)
+}
 
 BEAGLE_GPU_TEMPLATE
 int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calculateEdgeDerivatives(const int *postBufferIndices,

@@ -390,6 +390,9 @@ void KernelLauncher::LoadKernels() {
     }
 
     kAdjoint = !kCPUImplementation || (kFlags & BEAGLE_FLAG_SPECTRAL_REPRESENTATION) != 0;
+    // the edge Hessian: GPUs only, never OpenCL CPU devices (its kernels are not yet in any module, so
+    // calculateEdgeHessian validates its arguments and then returns BEAGLE_ERROR_NO_IMPLEMENTATION)
+    kHessian = !kCPUImplementation;
     if (kAdjoint) {
         if (kPaddedStateCount == 4) {
             fAdjointMerged4 = gpu->GetFunction("kernelAdjointMerged4");
