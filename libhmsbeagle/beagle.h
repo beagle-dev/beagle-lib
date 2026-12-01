@@ -268,6 +268,8 @@ enum BeagleOpCodes {
     BEAGLE_PARTITION_OP_COUNT    = 9, /**< Total number of integers per beagleUpdatePartialsByPartition operation */
     BEAGLE_BASTA_OP_COUNT        = 8,
     BEAGLE_BASTA_OP_COUNT_V5     = 9, /**< Total number of integers per BASTA _v5 operation (BastaOperation_v5) */
+    BEAGLE_MTBD_OP_COUNT         = 11,
+    BEAGLE_MTBD_TREE_OP_COUNT    = 9,
     BEAGLE_OP_NONE               = -1 /**< Specify no use for indexed buffer */
 };
 
@@ -1990,6 +1992,164 @@ BEAGLE_DLLEXPORT int beagleAccumulateBastaPartialsGrad_v5(const int instance,
                                                           double* out);
 
 // END OF BASTA
+
+enum BeagleMtbdOpCodes {
+    BEAGLE_MTBD_OP_AGE_COUNT          = 3,
+    BEAGLE_MTBD_TREE_AGE_COUNT        = 2,
+    BEAGLE_MTBD_TABLE_PLAN_COUNT      = 7,
+    BEAGLE_MTBD_RATE_BUFFERS_COUNT    = 5,
+    BEAGLE_MTBD_EXTINCTION_GRID_COUNT = 5
+};
+
+enum BeagleMtbdNodeKind {
+    BEAGLE_MTBD_NODE_TIP              = 0,
+    BEAGLE_MTBD_NODE_SAMPLED_ANCESTOR = 1,
+    BEAGLE_MTBD_NODE_BIRTH            = 2,
+    BEAGLE_MTBD_NODE_TIP_PRESENT      = 3
+};
+
+enum BeagleMtbdTopTerm {
+    BEAGLE_MTBD_TOP_AUTO          = 0,
+    BEAGLE_MTBD_TOP_UNCONDITIONED = 3
+};
+
+enum BeagleMtbdBufferIndex {
+    BEAGLE_MTBD_BUFFER_EXTINCTION_POINT_SOURCES     = 2,
+    BEAGLE_MTBD_BUFFER_EXTINCTION_SLOPE_SOURCES     = 3,
+    BEAGLE_MTBD_BUFFER_TABLE_COUNTS                 = 5,
+    BEAGLE_MTBD_BUFFER_ARITHMETIC                   = 12,
+    BEAGLE_MTBD_BUFFER_PASS_PARALLEL_MIN_OPERATIONS = 13
+};
+
+enum BeagleMtbdArithmetic {
+    BEAGLE_MTBD_ARITHMETIC_REFERENCE = 0,
+    BEAGLE_MTBD_ARITHMETIC_FAST      = 1
+};
+
+typedef struct {
+    int destinationPartials;
+    int child1Partials;
+    int child2Partials;
+    int accumulation1Partials;
+    int accumulation2Partials;
+    int nodeKind;
+    int tipType;
+    int tipRowPartials;
+    int destinationScaleWrite;
+    int epoch;
+    int nodeNumber;
+} MtbdOperation;
+
+typedef struct {
+    int rootPartials;
+    int stemAccumulationPartials;
+    int topTerm;
+    int rootFrequenciesIndex;
+    int leafCount;
+    int sampledAncestorCount;
+    int firstOperation;
+    int operationCount;
+    int nodeCount;
+} MtbdTreeOperation;
+
+typedef struct {
+    int levelCount;
+    int diagonalSlope;
+    int eigenIndexBase;
+    int propagatorMatrixBase;
+    int forwardProductMatrixBase;
+    int inverseProductMatrixBase;
+    int generatorMatrixBase;
+} MtbdTableIndexPlan;
+
+typedef struct {
+    int epochCount;
+    int cladogenetic;
+    int rateFrequencyBase;
+    int migrationMatrixBase;
+    int crossBirthMatrixBase;
+} MtbdRateBuffers;
+
+typedef struct {
+    int pointCount;
+    int pieceCount;
+    int rowCount;
+    int slopeRowCount;
+    int readOrder;
+} MtbdExtinctionGrid;
+
+BEAGLE_DLLEXPORT int beagleAllocateMtbdBuffers(const int instance,
+                                               const int extinctionPointCapacity,
+                                               const int tableNodeCapacity,
+                                               const int operationCapacity,
+                                               const double cellRateTime,
+                                               const double blockRateTime,
+                                               const int tableReadOrder,
+                                               const int magnusOrder,
+                                               const MtbdTableIndexPlan* plan);
+
+BEAGLE_DLLEXPORT int beagleUpdateMtbdTable(const int instance,
+                                           const MtbdExtinctionGrid* grid,
+                                           const double* pieceAges,
+                                           const int* pieceSteps,
+                                           const int* pieceEpochs,
+                                           const double* changeTimes,
+                                           const MtbdRateBuffers* rates);
+
+BEAGLE_DLLEXPORT int beagleUpdateMtbdPartials(const int instance,
+                                              const MtbdOperation* operations,
+                                              int operationCount,
+                                              const double* opAges,
+                                              const MtbdRateBuffers* rates);
+
+BEAGLE_DLLEXPORT int beagleUpdateMtbdPartialsIncremental(const int instance,
+                                                         const MtbdOperation* operations,
+                                                         int operationCount,
+                                                         const double* opAges,
+                                                         const MtbdTreeOperation* trees,
+                                                         int treeCount,
+                                                         const double* treeAges,
+                                                         const int* nodeRows,
+                                                         const MtbdRateBuffers* rates,
+                                                         double* outTreeLogLikelihoods);
+
+BEAGLE_DLLEXPORT int beagleAccumulateMtbdPartials(const int instance,
+                                                  const MtbdOperation* operations,
+                                                  int operationCount,
+                                                  const MtbdTreeOperation* trees,
+                                                  int treeCount,
+                                                  const double* treeAges,
+                                                  const MtbdRateBuffers* rates,
+                                                  double* outTreeLogLikelihoods);
+
+BEAGLE_DLLEXPORT int beagleAccumulateMtbdPartialsGrad(const int instance,
+                                                      const MtbdOperation* operations,
+                                                      int operationCount,
+                                                      const MtbdTreeOperation* trees,
+                                                      int treeCount,
+                                                      const double* treeAges,
+                                                      const MtbdRateBuffers* rates,
+                                                      int partialAdjointBufferBase,
+                                                      int matrixAdjointBufferBase,
+                                                      double* treeRateGradients);
+
+BEAGLE_DLLEXPORT int beagleUpdateMtbdFlowCellsGrad(const int instance,
+                                                   const MtbdRateBuffers* rates,
+                                                   int matrixAdjointBufferBase,
+                                                   double* rateGradient);
+
+BEAGLE_DLLEXPORT int beagleUpdateMtbdExtinctionGrad(const int instance,
+                                                    const MtbdRateBuffers* rates,
+                                                    double* rateGradient);
+
+BEAGLE_DLLEXPORT int beagleGetMtbdBuffer(const int instance,
+                                         const int bufferIndex,
+                                         double* out);
+
+BEAGLE_DLLEXPORT int beagleSetMtbdBuffer(const int instance,
+                                         const int bufferIndex,
+                                         const double* in);
+
 
 /* using C calling conventions so that C programs can successfully link the beagle library
  * (closing brace)

@@ -25,6 +25,8 @@ if(BUILD_BIT)
 	add_library(hmsbeagle-jni-bit SHARED
 		beagle_basta_BastaJNIWrapper.cpp
 		beagle_basta_BastaJNIWrapper.h
+		beagle_mtbd_MtbdJNIWrapper.cpp
+		beagle_mtbd_MtbdJNIWrapper.h
 		)
 		
 	target_link_libraries(hmsbeagle-jni-bit hmsbeagle)

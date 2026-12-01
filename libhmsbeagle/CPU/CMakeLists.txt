@@ -22,6 +22,7 @@ add_library(hmsbeagle-cpu SHARED
         Precision.h
         SSEDefinitions.h
         BeagleCPUAdjointBatched.hpp
+        BeagleCPUMtbd.hpp
         )
 beagle_cpu_blas(hmsbeagle-cpu)
 
@@ -63,6 +64,7 @@ add_library(hmsbeagle-cpu-sse SHARED
         BeagleCPUAdjointSSE.h
         BeagleCPUAdjointSSE.hpp
         BeagleCPUAdjointBatched.hpp
+        BeagleCPUMtbd.hpp
         BeagleCPUAdjoint4StateSSE.h
         BeagleCPUAdjoint4StateSSE.hpp
         )
@@ -107,6 +109,7 @@ add_library(hmsbeagle-cpu-spectral SHARED
         AdjointMethods.h
         AdjointMethods.hpp
         BeagleCPUAdjointBatched.hpp
+        BeagleCPUMtbd.hpp
         Precision.h
         )
 

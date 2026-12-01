@@ -425,6 +425,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::createInstance(int tipCount,
     kAdjointReversePassDone = false;
     kUnclampedForwardDone = false;
     kBastaNumThreads = 1;
+    kMtbdAllocated = false;
 
     gStateFrequencies = (REALTYPE**) calloc(sizeof(REALTYPE*), kEigenDecompCount);
     if (gStateFrequencies == NULL)
@@ -3112,6 +3113,148 @@ void BeagleCPUImpl<BEAGLE_CPU_GENERIC>::adjointReversePass(
     }
 }
 
+BEAGLE_MTBD_FP_BEGIN
+
+BEAGLE_CPU_TEMPLATE
+int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::eigenBasisBlocks(const REALTYPE* evals, int hasComplexEigenvalues,
+                                                         int* blockStarts, int* blockDims) {
+    const int S = kStateCount;
+    int numBlocks = 0;
+    for (int i = 0; i < S; i++) {
+        blockStarts[numBlocks] = i;
+        if (hasComplexEigenvalues && std::abs(evals[S + i]) > 1e-12) {
+            blockDims[numBlocks] = 2; i++;
+        } else {
+            blockDims[numBlocks] = 1;
+        }
+        numBlocks++;
+    }
+    return numBlocks;
+}
+
+BEAGLE_CPU_TEMPLATE
+void BeagleCPUImpl<BEAGLE_CPU_GENERIC>::addEigenBasisTerms(const REALTYPE* evec, const REALTYPE* ievc,
+                                                            const REALTYPE* evals, const int* blockStarts,
+                                                            const int* blockDimsArr, int numBlocks,
+                                                            const REALTYPE* matAdj, int matrixIncr, REALTYPE t,
+                                                            REALTYPE* localTemp, REALTYPE* transformed,
+                                                            REALTYPE* eigenBasisGrad) {
+    const int S = kStateCount;
+    const int S2 = S * S;
+
+    memset(localTemp, 0, S2 * sizeof(REALTYPE));
+    for (int i = 0; i < S; ++i)
+        for (int j = 0; j < S; ++j) {
+            REALTYPE val = matAdj[i * matrixIncr + j];
+            if (val == REALTYPE(0)) continue;
+            for (int b = 0; b < S; ++b) localTemp[i * S + b] += val * ievc[b * S + j];
+        }
+
+    memset(transformed, 0, S2 * sizeof(REALTYPE));
+    for (int i = 0; i < S; ++i)
+        for (int a = 0; a < S; ++a) {
+            REALTYPE v = evec[i * S + a];
+            if (v == REALTYPE(0)) continue;
+            for (int b = 0; b < S; ++b) transformed[a * S + b] += v * localTemp[i * S + b];
+        }
+
+    for (int lb = 0; lb < numBlocks; lb++) {
+        int ls = blockStarts[lb], ld = blockDimsArr[lb];
+        for (int rb = 0; rb < numBlocks; rb++) {
+            int rs = blockStarts[rb], rd = blockDimsArr[rb];
+
+            if (ld == 1 && rd == 1) {
+                REALTYPE la = evals[ls], lbb = evals[rs];
+                REALTYPE tla = t*la, tlb = t*lbb;
+                REALTYPE coeff = (std::abs(tla-tlb) < 1e-12) ? t*std::exp(tla)
+                    : (std::exp(tla) - std::exp(tlb)) / (la - lbb);
+                eigenBasisGrad[ls*S+rs] += transformed[ls*S+rs] * coeff;
+
+            } else if (ld == 1 && rd == 2) {
+                REALTYPE la=evals[ls],rr=evals[rs],ri=evals[S+rs];
+                REALTYPE sr=rr-la,den=sr*sr+ri*ri,scale=std::exp(t*la),ic0,ic1;
+                if(den<1e-12){ic0=t;ic1=0;}else{REALTYPE ex=std::exp(t*sr),cs=std::cos(t*ri),sn=std::sin(t*ri);
+                    ic0=(ex*(sr*cs+ri*sn)-sr)/den;ic1=(ex*(sr*sn-ri*cs)+ri)/den;}
+                REALTYPE c0=scale*ic0,c1=scale*ic1;
+                REALTYPE in0=transformed[ls*S+rs],in1=transformed[ls*S+rs+1];
+                eigenBasisGrad[ls*S+rs]+=c0*in0+c1*in1; eigenBasisGrad[ls*S+rs+1]+=-c1*in0+c0*in1;
+
+            } else if (ld == 2 && rd == 1) {
+                REALTYPE lr=evals[ls],li=evals[S+ls],rb2=evals[rs];
+                REALTYPE sr=rb2-lr,den=sr*sr+li*li,ic0,ic1;
+                REALTYPE cI=std::cos(t*li),sI=std::sin(t*li);
+                if(den<1e-12){ic0=t;ic1=0;}else{REALTYPE ex=std::exp(t*sr);
+                    ic0=(ex*(sr*cI+li*sI)-sr)/den;ic1=(ex*(sr*sI-li*cI)+li)/den;}
+                REALTYPE eR=std::exp(t*lr);
+                REALTYPE l00=eR*cI,l01=-eR*sI,l10=eR*sI,l11=eR*cI;
+                REALTYPE p0=l00*ic0-l01*ic1,p1=l00*ic1+l01*ic0;
+                REALTYPE p2=l10*ic0-l11*ic1,p3=l10*ic1+l11*ic0;
+                REALTYPE in0=transformed[ls*S+rs],in1=transformed[(ls+1)*S+rs];
+                eigenBasisGrad[ls*S+rs]+=p0*in0+p1*in1; eigenBasisGrad[(ls+1)*S+rs]+=p2*in0+p3*in1;
+
+            } else {
+                REALTYPE lr=evals[ls],li=evals[S+ls],rr=evals[rs],ri=evals[S+rs];
+                REALTYPE sr=rr-lr,si1=li+ri,si2=ri-li;
+                REALTYPE e1=std::exp(t*lr),tli=t*li;
+                REALTYPE er=e1*std::cos(tli),ei=e1*std::sin(tli);
+                REALTYPE ex=std::exp(t*sr);
+                REALTYPE int1r,int1i,int2r,int2i;
+                REALTYPE d1=sr*sr+si1*si1;
+                if(d1<1e-12){int1r=t;int1i=0;}
+                else{
+                    REALTYPE cs1=std::cos(t*si1),sn1=std::sin(t*si1);
+                    int1r=(sr*(ex*cs1-1)+si1*ex*sn1)/d1;int1i=(sr*ex*sn1-si1*(ex*cs1-1))/d1;
+                }
+                REALTYPE d2=sr*sr+si2*si2;
+                if(d2<1e-12){int2r=t;int2i=0;}
+                else{
+                    REALTYPE cs2=std::cos(t*si2),sn2=std::sin(t*si2);
+                    int2r=(sr*(ex*cs2-1)+si2*ex*sn2)/d2;int2i=(sr*ex*sn2-si2*(ex*cs2-1))/d2;
+                }
+                REALTYPE pr=er*int1r+ei*int1i,pi_=er*int1i-ei*int1r;
+                REALTYPE mr_=er*int2r-ei*int2i,mi_=er*int2i+ei*int2r;
+                REALTYPE A=REALTYPE(0.5)*(mr_+pr),B=REALTYPE(0.5)*(mi_+pi_);
+                REALTYPE C=REALTYPE(0.5)*(pi_-mi_),D=REALTYPE(0.5)*(mr_-pr);
+                REALTYPE in00=transformed[ls*S+rs],in01=transformed[ls*S+rs+1];
+                REALTYPE in10=transformed[(ls+1)*S+rs],in11=transformed[(ls+1)*S+rs+1];
+                eigenBasisGrad[ls*S+rs] += A*in00+B*in01+C*in10+D*in11;
+                eigenBasisGrad[ls*S+rs+1] += -B*in00+A*in01-D*in10+C*in11;
+                eigenBasisGrad[(ls+1)*S+rs] += -C*in00-D*in01+A*in10+B*in11;
+                eigenBasisGrad[(ls+1)*S+rs+1] += D*in00-C*in01-B*in10+A*in11;
+            }
+        }
+    }
+}
+
+BEAGLE_CPU_TEMPLATE
+void BeagleCPUImpl<BEAGLE_CPU_GENERIC>::eigenBasisToRates(const REALTYPE* evec, const REALTYPE* ievc,
+                                                           const REALTYPE* eigenBasisGrad, REALTYPE* backTemp,
+                                                           double* outRateGradient) {
+    const int S = kStateCount;
+    const int S2 = S * S;
+    memset(backTemp, 0, S2 * sizeof(REALTYPE));
+    for (int i = 0; i < S; ++i)
+        for (int a = 0; a < S; ++a) {
+            REALTYPE w = ievc[a * S + i];
+            if (w == REALTYPE(0)) continue;
+            for (int b = 0; b < S; ++b) backTemp[i * S + b] += w * eigenBasisGrad[a * S + b];
+        }
+
+    memset(outRateGradient, 0, S2 * sizeof(double));
+    for (int i = 0; i < S; ++i)
+        for (int b = 0; b < S; ++b) {
+            REALTYPE val = backTemp[i * S + b];
+            if (val == REALTYPE(0)) continue;
+            for (int j = 0; j < S; ++j) outRateGradient[i * S + j] += val * evec[j * S + b];
+        }
+
+    for (int i = 0; i < S; ++i)
+        for (int j = i + 1; j < S; ++j)
+            std::swap(outRateGradient[i * S + j], outRateGradient[j * S + i]);
+}
+
+BEAGLE_MTBD_FP_END
+
 BEAGLE_CPU_TEMPLATE
 int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::accumulateEigenBasisGradient(
         int eigenIndex,
@@ -3140,20 +3283,8 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::accumulateEigenBasisGradient(
     	return BEAGLE_ERROR_OUT_OF_RANGE;
 	}
 
-
     std::vector<int> blockStartsVec(S), blockDimsVec(S);
-    int* blockStarts = blockStartsVec.data();
-    int* blockDimsArr = blockDimsVec.data();
-    int numBlocks = 0;
-    for (int i = 0; i < S; i++) {
-        blockStarts[numBlocks] = i;
-        if (hasComplexEigenvalues && std::abs(evals[S + i]) > 1e-12) {
-            blockDimsArr[numBlocks] = 2; i++;
-        } else {
-            blockDimsArr[numBlocks] = 1;
-        }
-        numBlocks++;
-    }
+    const int numBlocks = eigenBasisBlocks(evals, hasComplexEigenvalues, blockStartsVec.data(), blockDimsVec.data());
 
     REALTYPE* eigenBasisGradShared = gAdjointWorkTemp.data();
     memset(eigenBasisGradShared, 0, S2 * sizeof(REALTYPE));
@@ -3161,133 +3292,28 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::accumulateEigenBasisGradient(
     const bool bastaThreading = (kBastaNumThreads > 1);
     const int bastaNumThreads = bastaThreading ? kBastaNumThreads : 1;
 
-
 #pragma omp parallel num_threads(bastaNumThreads)
     {
         std::vector<REALTYPE> localTempVec(S2);
         std::vector<REALTYPE> transformedVecLocal(S2);
         std::vector<REALTYPE> eigenBasisGradVec(S2, REALTYPE(0));
-        REALTYPE* localTemp = localTempVec.data();
-        REALTYPE* transformed = transformedVecLocal.data();
-        REALTYPE* eigenBasisGrad = eigenBasisGradVec.data();
 
 #pragma omp for
     for (int m = 0; m < M; ++m) {
         const REALTYPE* matAdj = gTransitionMatrices[matrixAdjointBufferBase + m];
         if (matAdj == NULL) continue;
-
-        memset(localTemp, 0, S2 * sizeof(REALTYPE));
-        for (int i = 0; i < S; ++i)
-            for (int j = 0; j < S; ++j) {
-                REALTYPE val = matAdj[i * matrixIncr + j];
-                if (val == REALTYPE(0)) continue;
-                for (int b = 0; b < S; ++b) localTemp[i * S + b] += val * ievc[b * S + j];
-            }
-
-
-        memset(transformed, 0, S2 * sizeof(REALTYPE));
-        for (int i = 0; i < S; ++i)
-            for (int a = 0; a < S; ++a) {
-                REALTYPE v = evec[i * S + a];
-                if (v == REALTYPE(0)) continue;
-                for (int b = 0; b < S; ++b) transformed[a * S + b] += v * localTemp[i * S + b];
-            }
-
-        REALTYPE t = (REALTYPE)branchLengths[m];
-        for (int lb = 0; lb < numBlocks; lb++) {
-            int ls = blockStarts[lb], ld = blockDimsArr[lb];
-            for (int rb = 0; rb < numBlocks; rb++) {
-                int rs = blockStarts[rb], rd = blockDimsArr[rb];
-
-                if (ld == 1 && rd == 1) {
-                    REALTYPE la = evals[ls], lbb = evals[rs];
-                    REALTYPE tla = t*la, tlb = t*lbb;
-                    REALTYPE coeff = (std::abs(tla-tlb) < 1e-12) ? t*std::exp(tla)
-                        : (std::exp(tla) - std::exp(tlb)) / (la - lbb);
-                    eigenBasisGrad[ls*S+rs] += transformed[ls*S+rs] * coeff;
-
-                } else if (ld == 1 && rd == 2) {
-                    REALTYPE la=evals[ls],rr=evals[rs],ri=evals[S+rs];
-                    REALTYPE sr=rr-la,den=sr*sr+ri*ri,scale=std::exp(t*la),ic0,ic1;
-                    if(den<1e-12){ic0=t;ic1=0;}else{REALTYPE ex=std::exp(t*sr),cs=std::cos(t*ri),sn=std::sin(t*ri);
-                        ic0=(ex*(sr*cs+ri*sn)-sr)/den;ic1=(ex*(sr*sn-ri*cs)+ri)/den;}
-                    REALTYPE c0=scale*ic0,c1=scale*ic1;
-                    REALTYPE in0=transformed[ls*S+rs],in1=transformed[ls*S+rs+1];
-                    eigenBasisGrad[ls*S+rs]+=c0*in0+c1*in1; eigenBasisGrad[ls*S+rs+1]+=-c1*in0+c0*in1;
-
-                } else if (ld == 2 && rd == 1) {
-                    REALTYPE lr=evals[ls],li=evals[S+ls],rb2=evals[rs];
-                    REALTYPE sr=rb2-lr,den=sr*sr+li*li,ic0,ic1;
-                    REALTYPE cI=std::cos(t*li),sI=std::sin(t*li);
-                    if(den<1e-12){ic0=t;ic1=0;}else{REALTYPE ex=std::exp(t*sr);
-                        ic0=(ex*(sr*cI+li*sI)-sr)/den;ic1=(ex*(sr*sI-li*cI)+li)/den;}
-                    REALTYPE eR=std::exp(t*lr);
-                    REALTYPE l00=eR*cI,l01=-eR*sI,l10=eR*sI,l11=eR*cI;
-                    REALTYPE p0=l00*ic0-l01*ic1,p1=l00*ic1+l01*ic0;
-                    REALTYPE p2=l10*ic0-l11*ic1,p3=l10*ic1+l11*ic0;
-                    REALTYPE in0=transformed[ls*S+rs],in1=transformed[(ls+1)*S+rs];
-                    eigenBasisGrad[ls*S+rs]+=p0*in0+p1*in1; eigenBasisGrad[(ls+1)*S+rs]+=p2*in0+p3*in1;
-
-                } else {
-                    REALTYPE lr=evals[ls],li=evals[S+ls],rr=evals[rs],ri=evals[S+rs];
-                    REALTYPE sr=rr-lr,si1=li+ri,si2=ri-li;
-                    REALTYPE e1=std::exp(t*lr),tli=t*li;
-                    REALTYPE er=e1*std::cos(tli),ei=e1*std::sin(tli);
-                    REALTYPE ex=std::exp(t*sr);
-                    REALTYPE int1r,int1i,int2r,int2i;
-                    REALTYPE d1=sr*sr+si1*si1;
-                    if(d1<1e-12){int1r=t;int1i=0;}
-					else{
-                        REALTYPE cs1=std::cos(t*si1),sn1=std::sin(t*si1);
-                        int1r=(sr*(ex*cs1-1)+si1*ex*sn1)/d1;int1i=(sr*ex*sn1-si1*(ex*cs1-1))/d1;
-					}
-                    REALTYPE d2=sr*sr+si2*si2;
-                    if(d2<1e-12){int2r=t;int2i=0;}
-					else{
-                        REALTYPE cs2=std::cos(t*si2),sn2=std::sin(t*si2);
-                        int2r=(sr*(ex*cs2-1)+si2*ex*sn2)/d2;int2i=(sr*ex*sn2-si2*(ex*cs2-1))/d2;
-					}
-                    REALTYPE pr=er*int1r+ei*int1i,pi_=er*int1i-ei*int1r;
-                    REALTYPE mr_=er*int2r-ei*int2i,mi_=er*int2i+ei*int2r;
-                    REALTYPE A=REALTYPE(0.5)*(mr_+pr),B=REALTYPE(0.5)*(mi_+pi_);
-                    REALTYPE C=REALTYPE(0.5)*(pi_-mi_),D=REALTYPE(0.5)*(mr_-pr);
-                    REALTYPE in00=transformed[ls*S+rs],in01=transformed[ls*S+rs+1];
-                    REALTYPE in10=transformed[(ls+1)*S+rs],in11=transformed[(ls+1)*S+rs+1];
-                    eigenBasisGrad[ls*S+rs] += A*in00+B*in01+C*in10+D*in11;
-                    eigenBasisGrad[ls*S+rs+1] += -B*in00+A*in01-D*in10+C*in11;
-                    eigenBasisGrad[(ls+1)*S+rs] += -C*in00-D*in01+A*in10+B*in11;
-                    eigenBasisGrad[(ls+1)*S+rs+1] += D*in00-C*in01-B*in10+A*in11;
-                }
-            }
-        }
+        addEigenBasisTerms(evec, ievc, evals, blockStartsVec.data(), blockDimsVec.data(), numBlocks, matAdj,
+                           matrixIncr, (REALTYPE)branchLengths[m], localTempVec.data(),
+                           transformedVecLocal.data(), eigenBasisGradVec.data());
     }
 
 #pragma omp critical
         {
-            for (int k = 0; k < S2; ++k) eigenBasisGradShared[k] += eigenBasisGrad[k];
+            for (int k = 0; k < S2; ++k) eigenBasisGradShared[k] += eigenBasisGradVec[k];
         }
     }
 
-    REALTYPE* backTemp = gAdjointWorkIexp.data();
-    memset(backTemp, 0, S2 * sizeof(REALTYPE));
-    for (int i = 0; i < S; ++i)
-        for (int a = 0; a < S; ++a) {
-            REALTYPE w = ievc[a * S + i];
-            if (w == REALTYPE(0)) continue;
-            for (int b = 0; b < S; ++b) backTemp[i * S + b] += w * eigenBasisGradShared[a * S + b];
-        }
-
-    memset(outRateGradient, 0, S2 * sizeof(double));
-    for (int i = 0; i < S; ++i)
-        for (int b = 0; b < S; ++b) {
-            REALTYPE val = backTemp[i * S + b];
-            if (val == REALTYPE(0)) continue;
-            for (int j = 0; j < S; ++j) outRateGradient[i * S + j] += val * evec[j * S + b];
-        }
-
-    for (int i = 0; i < S; ++i)
-        for (int j = i + 1; j < S; ++j)
-            std::swap(outRateGradient[i * S + j], outRateGradient[j * S + i]);
+    eigenBasisToRates(evec, ievc, eigenBasisGradShared, gAdjointWorkIexp.data(), outRateGradient);
 
     return BEAGLE_SUCCESS;
 }
@@ -9092,6 +9118,7 @@ const long long BeagleCPUImplFactory<BEAGLE_CPU_FACTORY_GENERIC>::getFlags() {
 }   // namespace beagle
 
 #include "libhmsbeagle/CPU/BeagleCPUAdjointBatched.hpp"
+#include "libhmsbeagle/CPU/BeagleCPUMtbd.hpp"
 
 #endif // BEAGLE_CPU_IMPL_GENERAL_HPP
 

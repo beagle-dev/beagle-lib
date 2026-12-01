@@ -61,6 +61,28 @@ enum BeagleDeviceImplementationCodes {
 
 #define BEAGLE_CACHED_MATRICES_COUNT 3 // max number of matrices that can be cached for a single memcpy to device operation
 
+#ifdef CUDA
+#define MTBD_KERNEL_OFFSET_LIMIT ((size_t) 2147483647)
+#define BEAGLE_MTBD_STAGE_FIRST 64
+#define BEAGLE_MTBD_STAGE_KERNEL_LIMIT ((size_t) 4 << 20)
+#define MTBD_MAX_PADDED_STATE_COUNT 80
+#define MTBD_PASS_OP_INTS        20
+#define MTBD_PASS_OP_REALS       24
+#define MTBD_PASS_STEP_INTS      6
+#define MTBD_PASS_SHARED         1900
+#define MTBD_PASS_TIP            0
+#define MTBD_PASS_ANCESTOR       1
+#define MTBD_PASS_BIRTH          2
+#define MTBD_GRAD_BRANCH_INTS    8
+#define MTBD_GRAD_BRANCH_WEIGHTS 12
+#define MTBD_GRAD_TREE_INTS      4
+#define MTBD_SEGMENT_INTS        5
+#define MTBD_SINK_INTS           4
+#define MTBD_EPOCH_LENGTH(d)     (5 * (d) + 4 * (d) * (d))
+#define MTBD_CELL_WORK_SLOTS     18
+#define MTBD_CELL_POWERS(s)      (7 + 2 * (s))
+#endif
+
 /* Definition of REAL can be switched between 'double' and 'float' */
 #ifdef DOUBLE_PRECISION
     #define REAL    double

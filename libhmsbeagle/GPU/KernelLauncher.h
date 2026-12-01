@@ -163,6 +163,45 @@ private:
 	GPUFunction fTiledSingleGemmABt;
 	GPUFunction fAccumulateMatrixAdjoints;
 	GPUFunction fAccumulateMatrixAdjointsSlabEigen;
+#ifdef CUDA
+	GPUFunction fMtbdPartialsGradSeeds;
+	GPUFunction fMtbdForwardTips;
+	GPUFunction fMtbdReverseTips;
+	GPUFunction fMtbdAdjointRows;
+	GPUFunction fMtbdCopy;
+	GPUFunction fMtbdCopyList;
+	GPUFunction fMtbdRatesRead;
+	GPUFunction fMtbdRatesSame;
+	GPUFunction fMtbdForwardSteps;
+	GPUFunction fMtbdLogNorms;
+	GPUFunction fMtbdStems;
+	GPUFunction fMtbdReverseSteps;
+	GPUFunction fMtbdTreeGradients;
+	GPUFunction fMtbdTableUpload;
+	GPUFunction fMtbdTableReads;
+	GPUFunction fMtbdCellExponents;
+	GPUFunction fMtbdCellExponentials;
+	GPUFunction fMtbdTableChains;
+	GPUFunction fMtbdTableLevels;
+	GPUFunction fMtbdGatheredLevels;
+	GPUFunction fMtbdTableNodesGrad;
+	GPUFunction fMtbdTableChainGrad;
+	GPUFunction fMtbdTableCellsGrad;
+	GPUFunction fMtbdCellExponentialsGrad;
+	GPUFunction fMtbdMagnusGrad;
+	GPUFunction fMtbdSinkCalls;
+	GPUFunction fMtbdSinkDeposit;
+	GPUFunction fMtbdSinkSums;
+	GPUFunction fMtbdSinkTotals;
+	GPUFunction fMtbdStepStages;
+	GPUFunction fMtbdCostateFlush;
+	GPUFunction fMtbdCostateSegments;
+	GPUFunction fMtbdCostateMerge;
+	GPUFunction fMtbdCostateScan;
+	GPUFunction fMtbdCostateStages;
+	GPUFunction fMtbdCostateRates;
+	GPUFunction fMtbdCostateTotals;
+#endif
 
 
 	GPUFunction fProjectPartialsToEigenbasis;
@@ -216,6 +255,12 @@ private:
 	Dim3Int bgHazardEigenBlock;
 	Dim3Int bgSlabSegLocalBlock;
 	Dim3Int bgSlabSegApplyBlock;
+#ifdef CUDA
+	Dim3Int bgMtbdTileBlock;
+	Dim3Int bgMtbdNodesGradBlock;
+	unsigned int kMtbdTileEdge;
+	unsigned int kMtbdNodesGradTileEdge;
+#endif
 
 
     unsigned int kPaddedStateCount;
@@ -1012,6 +1057,145 @@ public:
         GPUPtr opInBufOff,
         GPUPtr intervalOpStart, GPUPtr intervalOpList,
         GPUPtr matrixAdj, unsigned int intervalCount);
+#ifdef CUDA
+    void SetupMtbdBlocks(int stateCount);
+
+    void MtbdPartialsGradSeeds(GPUPtr density, GPUPtr adjoint, GPUPtr forward, GPUPtr inverse,
+                               GPUPtr trees, GPUPtr priors, GPUPtr priorOffsets, GPUPtr branches, GPUPtr weights, GPUPtr entries,
+                               GPUPtr blockLast, GPUPtr scratchYBar, GPUPtr scratchX,
+                               unsigned int start, unsigned int count, unsigned int stateCount,
+                               unsigned int derivatives, unsigned int levelStride);
+
+    void MtbdAdjointRows(GPUPtr adjoint, GPUPtr partials, GPUPtr rows, unsigned int rowCount,
+                         unsigned int stateCount);
+
+    void MtbdCopy(GPUPtr dst, GPUPtr src, unsigned int count);
+
+    void MtbdCopyList(GPUPtr dst, GPUPtr src, GPUPtr srcOffsets, unsigned int rowCount, unsigned int rowLength);
+
+    void MtbdRatesRead(GPUPtr frequencies, GPUPtr migration, GPUPtr crossBirth, GPUPtr saved, GPUPtr mapped,
+                       unsigned int frequencyCount, unsigned int matrixCount, unsigned int crossCount);
+
+    void MtbdRatesSame(GPUPtr frequencies, GPUPtr migration, GPUPtr crossBirth, GPUPtr saved, GPUPtr flag,
+                       unsigned int frequencyCount, unsigned int matrixCount, unsigned int crossCount, unsigned int d,
+                       unsigned int matrixStride);
+
+    void MtbdForwardSteps(GPUPtr partials, GPUPtr density, GPUPtr top, GPUPtr scale, GPUPtr branchX, GPUPtr tableF,
+                          GPUPtr tableG, GPUPtr opInts, GPUPtr opReals, GPUPtr opCoef, GPUPtr epoch, GPUPtr blockLast,
+                          GPUPtr levelOps, GPUPtr chunks, GPUPtr steps, unsigned int firstChunk, unsigned int d,
+                          unsigned int levelStride, unsigned int derivatives, unsigned int cladogenetic,
+                          unsigned int storeX, unsigned int chunkCount, unsigned int width);
+
+    void MtbdLogNorms(GPUPtr scale, GPUPtr logNorm, GPUPtr scaleBuffers, GPUPtr opInts, GPUPtr levelOps,
+                      unsigned int count);
+
+    void MtbdStems(GPUPtr density, GPUPtr tableF, GPUPtr tableG, GPUPtr branches, GPUPtr weights, GPUPtr blockLast,
+                   GPUPtr top, GPUPtr partials, GPUPtr stemOffsets, unsigned int stemCount, unsigned int d,
+                   unsigned int derivatives, unsigned int levelStride);
+
+    void MtbdReverseSteps(GPUPtr density, GPUPtr scales, GPUPtr tops, GPUPtr adjoint, GPUPtr branchX, GPUPtr tableF,
+                          GPUPtr tableG, GPUPtr opInts, GPUPtr opReals, GPUPtr opValues, GPUPtr epoch,
+                          GPUPtr blockLast, GPUPtr levelOps, GPUPtr chunks, GPUPtr steps, GPUPtr opEntries,
+                          GPUPtr entries, GPUPtr terms, GPUPtr sources, GPUPtr scratchYBar, GPUPtr scratchX,
+                          unsigned int firstChunk, unsigned int d, unsigned int levelStride, unsigned int derivatives,
+                          unsigned int cladogenetic, unsigned int chunkCount, unsigned int width);
+
+    void MtbdTreeGradients(GPUPtr segments, GPUPtr segmentOps, GPUPtr terms, GPUPtr gradients,
+                           unsigned int segmentCount, unsigned int d, unsigned int cladogenetic);
+
+    void MtbdForwardTips(GPUPtr partials, GPUPtr density, GPUPtr scale, GPUPtr opInts, GPUPtr opCoef, GPUPtr levelOps,
+                         unsigned int count, unsigned int d);
+
+    void MtbdReverseTips(GPUPtr density, GPUPtr scales, GPUPtr adjoint, GPUPtr opInts, GPUPtr opValues, GPUPtr epoch,
+                         GPUPtr levelOps, GPUPtr terms, GPUPtr sources, unsigned int count, unsigned int d,
+                         unsigned int cladogenetic);
+
+    void MtbdTableUpload(GPUPtr src, GPUPtr rates, GPUPtr eGrid, GPUPtr pieces, GPUPtr ages, GPUPtr blockH,
+                         GPUPtr nodeInfo, GPUPtr blocks, GPUPtr cellBlock, GPUPtr blockLast, const unsigned int* ends);
+
+    void MtbdTableReads(GPUPtr eGrid, GPUPtr pieces, GPUPtr ages, GPUPtr readRows, GPUPtr readWeights, GPUPtr nodeE,
+                        GPUPtr gaussE, unsigned int nodeCount, unsigned int gaussCount, unsigned int gridSize,
+                        unsigned int pieceCount, unsigned int d);
+
+    void MtbdCellExponents(GPUPtr epoch, GPUPtr nodeInfo, GPUPtr cellBlock, GPUPtr blockH, GPUPtr nodeE,
+                           GPUPtr nodeSlope, GPUPtr gaussE, GPUPtr nodeA, GPUPtr nodeASlope, GPUPtr gaussA,
+                           GPUPtr omega, GPUPtr work, unsigned int nodeCount, unsigned int cellCount, unsigned int d,
+                           unsigned int points, unsigned int derivatives, unsigned int cladogenetic);
+
+    void MtbdCellExponentials(GPUPtr omega, GPUPtr powers, GPUPtr m, GPUPtr mInverse, GPUPtr work, GPUPtr cellBlock,
+                              unsigned int cellCount, unsigned int d, unsigned int squarings);
+
+    void MtbdTableChains(GPUPtr m, GPUPtr mInverse, GPUPtr f, GPUPtr g, GPUPtr blocks, unsigned int blockCount,
+                         unsigned int d);
+
+    void MtbdTableLevels(GPUPtr nodeA, GPUPtr nodeASlope, GPUPtr f, GPUPtr g, GPUPtr work, GPUPtr nodeInfo,
+                         GPUPtr blockH, unsigned int nodeCount, unsigned int d, unsigned int levelStride,
+                         unsigned int derivatives, unsigned int slopeDiagonal);
+
+    void MtbdGatheredLevels(GPUPtr gathered, GPUPtr slotList, GPUPtr forwardBar, GPUPtr inverseBar,
+                            unsigned int nodeCount, unsigned int levels, unsigned int d, unsigned int levelStride,
+                            unsigned int slotCount);
+
+    void MtbdTableNodesGrad(GPUPtr nodeA, GPUPtr nodeASlope, GPUPtr f, GPUPtr g, GPUPtr fBar, GPUPtr gBar,
+                            GPUPtr aBar, GPUPtr aSlopeBar, GPUPtr nodeInfo, GPUPtr blockH, GPUPtr work,
+                            unsigned int nodeCount, unsigned int d, unsigned int derivatives,
+                            unsigned int slopeDiagonal, unsigned int levelStride);
+
+    void MtbdTableChainGrad(GPUPtr m, GPUPtr mInverse, GPUPtr work, GPUPtr blocks, unsigned int d,
+                            unsigned int blockCount);
+
+    void MtbdTableCellsGrad(GPUPtr f, GPUPtr g, GPUPtr work, GPUPtr cellBlock, GPUPtr mBar, GPUPtr mInverseBar,
+                            unsigned int cellCount, unsigned int d);
+
+    void MtbdCellExponentialsGrad(GPUPtr omega, GPUPtr powers, GPUPtr mBar, GPUPtr mInverseBar, GPUPtr omegaBar,
+                                  GPUPtr work, GPUPtr cellBlock, unsigned int cellCount, unsigned int d,
+                                  unsigned int squarings);
+
+    void MtbdMagnusGrad(GPUPtr gaussA, GPUPtr omegaBar, GPUPtr gaussBar, GPUPtr blockH, GPUPtr cellBlock, GPUPtr work,
+                        unsigned int cellCount, unsigned int d, unsigned int points);
+
+    void MtbdSinkCalls(GPUPtr epoch, GPUPtr sinkInfo, GPUPtr aBar, GPUPtr aSlopeBar, GPUPtr gaussBar, GPUPtr nodeE,
+                       GPUPtr nodeSlope, GPUPtr gaussE, GPUPtr terms, GPUPtr cotangent, GPUPtr source,
+                       GPUPtr pointSources, GPUPtr slopeSources, unsigned int clear, unsigned int nodeCount,
+                       unsigned int d, unsigned int derivatives, unsigned int cladogenetic, unsigned int groupCount);
+
+    void MtbdSinkDeposit(GPUPtr source, GPUPtr readRows, GPUPtr readWeights, GPUPtr sinkChunks, GPUPtr pointSources,
+                         GPUPtr slopeSources, unsigned int color, unsigned int chunkCount, unsigned int nodeCount,
+                         unsigned int d, unsigned int slots);
+
+    void MtbdSinkSums(GPUPtr aBar, GPUPtr aSlopeBar, GPUPtr gaussBar, GPUPtr nodeE, GPUPtr nodeSlope, GPUPtr gaussE,
+                      GPUPtr terms, GPUPtr cotangent, GPUPtr sinkChunks, GPUPtr sums, unsigned int chunkCount,
+                      unsigned int threads, unsigned int entries, unsigned int nodeCount, unsigned int d,
+                      unsigned int derivatives, unsigned int cladogenetic);
+
+    void MtbdSinkTotals(GPUPtr sums, GPUPtr epochSums, GPUPtr epochChunks, unsigned int entries, unsigned int epochs);
+
+    void MtbdStepStages(GPUPtr eGrid, GPUPtr epoch, GPUPtr stepInfo, GPUPtr stepH, GPUPtr stepE, GPUPtr stepShift,
+                        unsigned int stepCount, unsigned int d, unsigned int cladogenetic);
+
+    void MtbdCostateFlush(GPUPtr stepInfo, GPUPtr epoch, GPUPtr eGrid, GPUPtr pointSources, GPUPtr slopeSources,
+                          unsigned int nodeCount, unsigned int pointActive, unsigned int d, unsigned int cladogenetic);
+
+    void MtbdCostateSegments(GPUPtr stepE, GPUPtr stepShift, GPUPtr stepH, GPUPtr epoch, GPUPtr pointSources,
+                             GPUPtr segments, GPUPtr q, unsigned int segmentCount, unsigned int d,
+                             unsigned int cladogenetic);
+
+    void MtbdCostateMerge(GPUPtr q, GPUPtr prefix, unsigned int groupSize, unsigned int groupCount,
+                          unsigned int segmentCount, unsigned int d);
+
+    void MtbdCostateScan(GPUPtr prefix, GPUPtr y, unsigned int groupSize, unsigned int groupCount, unsigned int d);
+
+    void MtbdCostateStages(GPUPtr stepE, GPUPtr stepShift, GPUPtr stepH, GPUPtr epoch, GPUPtr pointSources,
+                           GPUPtr slopeSources, GPUPtr segments, GPUPtr prefix, GPUPtr y, GPUPtr stepY, unsigned int groupSize,
+                           unsigned int slopeActive, unsigned int segmentCount, unsigned int d,
+                           unsigned int cladogenetic);
+
+    void MtbdCostateRates(GPUPtr stepE, GPUPtr stepY, GPUPtr segments, GPUPtr sums, unsigned int segmentCount,
+                          unsigned int entries, unsigned int d);
+
+    void MtbdCostateTotals(GPUPtr sums, GPUPtr segments, GPUPtr totals, unsigned int segmentCount,
+                           unsigned int entries, unsigned int epochs);
+#endif
 
     void TiledBatchGemmABt(GPUPtr A, GPUPtr B, GPUPtr C, unsigned int matrixCount);
 

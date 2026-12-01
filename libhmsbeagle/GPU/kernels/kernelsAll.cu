@@ -4959,6 +4959,2579 @@ KW_GLOBAL_KERNEL void kernelForwardCoalescentSlab(
 
 
 
+#if defined(CUDA) && defined(DOUBLE_PRECISION) && PADDED_STATE_COUNT <= MTBD_MAX_PADDED_STATE_COUNT
+
+#if PADDED_STATE_COUNT > 16
+#define MTBD_BOUNDS_TILE       __launch_bounds__(1024, 1)
+#define MTBD_BOUNDS_NODES_GRAD __launch_bounds__(784, 1)
+#else
+#define MTBD_BOUNDS_TILE
+#define MTBD_BOUNDS_NODES_GRAD
+#endif
+#define MTBD_BOUNDS_PASS       __launch_bounds__(640, 1)
+#if 8 * PADDED_STATE_COUNT > 256
+#define MTBD_BOUNDS_DEPOSIT    __launch_bounds__(8 * PADDED_STATE_COUNT, 1)
+#else
+#define MTBD_BOUNDS_DEPOSIT
+#endif
+
+KW_DEVICE_FUNC REAL mtbdGradRead(KW_GLOBAL_VAR REAL* KW_RESTRICT table,
+                                 KW_GLOBAL_VAR REAL* KW_RESTRICT w,
+                                 KW_LOCAL_VAR REAL* in,
+                                 int cell,
+                                 int transposed,
+                                 int state,
+                                 int stateCount,
+                                 int derivatives,
+                                 int levelStride) {
+    const int dd = stateCount * stateCount;
+    REAL out = (REAL) 0.0;
+    for (int s = 0; s < 2; s++) {
+        for (int k = 0; k <= derivatives; k++) {
+            const REAL weight = w[s * 3 + k];
+            if (weight == (REAL) 0.0) continue;
+            KW_GLOBAL_VAR REAL* mat = table + k * levelStride + (cell + s) * dd;
+            if (transposed) {
+                for (int i = 0; i < stateCount; i++) {
+                    const REAL ui = weight * in[i];
+                    if (ui != (REAL) 0.0) out += mat[i * stateCount + state] * ui;
+                }
+            } else {
+                REAL sum = (REAL) 0.0;
+                for (int l = 0; l < stateCount; l++) sum += mat[state * stateCount + l] * in[l];
+                out += weight * sum;
+            }
+        }
+    }
+    return out;
+}
+
+KW_DEVICE_FUNC void mtbdGradDeposit(KW_GLOBAL_VAR REAL* KW_RESTRICT scratch,
+                                    int entry,
+                                    REAL scale,
+                                    KW_LOCAL_VAR REAL* v,
+                                    int state,
+                                    int stateCount) {
+    scratch[entry * PADDED_STATE_COUNT + state] = (state < stateCount) ? scale * v[state] : (REAL) 0.0;
+}
+
+KW_DEVICE_FUNC void mtbdGradBranch(KW_GLOBAL_VAR REAL* KW_RESTRICT density,
+                                   KW_GLOBAL_VAR REAL* KW_RESTRICT adjoint,
+                                   KW_GLOBAL_VAR REAL* KW_RESTRICT forward,
+                                   KW_GLOBAL_VAR REAL* KW_RESTRICT inverse,
+                                   KW_GLOBAL_VAR int*  KW_RESTRICT branch,
+                                   KW_GLOBAL_VAR REAL* KW_RESTRICT weights,
+                                   KW_GLOBAL_VAR int*  KW_RESTRICT entries,
+                                   KW_GLOBAL_VAR int*  KW_RESTRICT blockLast,
+                                   KW_GLOBAL_VAR REAL* KW_RESTRICT scratchYBar,
+                                   KW_GLOBAL_VAR REAL* KW_RESTRICT scratchX,
+                                   KW_LOCAL_VAR REAL* sSeed,
+                                   KW_LOCAL_VAR REAL* sA,
+                                   KW_LOCAL_VAR REAL* sB,
+                                   int state,
+                                   int stateCount,
+                                   int derivatives,
+                                   int levelStride) {
+    const int row = branch[0];
+    const int valid = state < stateCount;
+    if (branch[1]) {
+        if (valid) adjoint[row * stateCount + state] = sSeed[state];
+        return;
+    }
+    const int lowerBlock = branch[2];
+    const int crossings = branch[3];
+    const int lowerCell = branch[4];
+    const int upperCell = branch[5];
+    KW_GLOBAL_VAR int* entry = entries + branch[6];
+    KW_GLOBAL_VAR REAL* lower = weights;
+    KW_GLOBAL_VAR REAL* upper = weights + 6;
+    const int dd = stateCount * stateCount;
+
+    int upperCount = 0;
+    for (int j = 0; j < 6; j++) {
+        if (upper[j] != (REAL) 0.0 && j % 3 <= derivatives) upperCount++;
+    }
+    const int lowerAt = upperCount + crossings;
+
+    sA[state] = valid ? density[row * stateCount + state] : (REAL) 0.0;
+    KW_LOCAL_FENCE;
+    int e = lowerAt;
+    for (int j = 0; j < 6; j++) {
+        if (lower[j] == (REAL) 0.0 || j % 3 > derivatives) continue;
+        mtbdGradDeposit(scratchX, entry[e++], (REAL) 1.0, sA, state, stateCount);
+    }
+    REAL x = valid ? mtbdGradRead(inverse, lower, sA, lowerCell, 0, state, stateCount, derivatives, levelStride)
+                   : (REAL) 0.0;
+    for (int c = 0; c < crossings; c++) {
+        KW_LOCAL_FENCE;
+        sB[state] = x;
+        KW_LOCAL_FENCE;
+        mtbdGradDeposit(scratchX, entry[upperCount + crossings - 1 - c], (REAL) 1.0, sB, state, stateCount);
+        KW_GLOBAL_VAR REAL* mat = forward + blockLast[lowerBlock + c] * dd;
+        x = (REAL) 0.0;
+        if (valid) {
+            for (int l = 0; l < stateCount; l++) x += mat[state * stateCount + l] * sB[l];
+        }
+    }
+    KW_LOCAL_FENCE;
+    sB[state] = x;
+    KW_LOCAL_FENCE;
+    e = 0;
+    for (int j = 0; j < 6; j++) {
+        if (upper[j] == (REAL) 0.0 || j % 3 > derivatives) continue;
+        mtbdGradDeposit(scratchX, entry[e], (REAL) 1.0, sB, state, stateCount);
+        mtbdGradDeposit(scratchYBar, entry[e], upper[j], sSeed, state, stateCount);
+        e++;
+    }
+
+    REAL y = valid ? mtbdGradRead(forward, upper, sSeed, upperCell, 1, state, stateCount, derivatives, levelStride)
+                   : (REAL) 0.0;
+    for (int c = crossings - 1; c >= 0; c--) {
+        KW_LOCAL_FENCE;
+        sA[state] = y;
+        KW_LOCAL_FENCE;
+        mtbdGradDeposit(scratchYBar, entry[upperCount + crossings - 1 - c], (REAL) 1.0, sA, state, stateCount);
+        KW_GLOBAL_VAR REAL* mat = forward + blockLast[lowerBlock + c] * dd;
+        y = (REAL) 0.0;
+        if (valid) {
+            for (int i = 0; i < stateCount; i++) {
+                const REAL ui = sA[i];
+                if (ui != (REAL) 0.0) y += mat[i * stateCount + state] * ui;
+            }
+        }
+    }
+    KW_LOCAL_FENCE;
+    sA[state] = y;
+    KW_LOCAL_FENCE;
+    e = lowerAt;
+    for (int j = 0; j < 6; j++) {
+        if (lower[j] == (REAL) 0.0 || j % 3 > derivatives) continue;
+        mtbdGradDeposit(scratchYBar, entry[e++], lower[j], sA, state, stateCount);
+    }
+    if (valid) {
+        adjoint[row * stateCount + state] =
+            mtbdGradRead(inverse, lower, sA, lowerCell, 1, state, stateCount, derivatives, levelStride);
+    }
+    KW_LOCAL_FENCE;
+}
+
+KW_DEVICE_FUNC void mtbdGradCarry(KW_GLOBAL_VAR REAL* KW_RESTRICT density,
+                                  KW_GLOBAL_VAR REAL* KW_RESTRICT forward,
+                                  KW_GLOBAL_VAR REAL* KW_RESTRICT inverse,
+                                  KW_GLOBAL_VAR int*  KW_RESTRICT branch,
+                                  KW_GLOBAL_VAR REAL* KW_RESTRICT weights,
+                                  KW_GLOBAL_VAR int*  KW_RESTRICT blockLast,
+                                  KW_LOCAL_VAR REAL* sTop,
+                                  KW_LOCAL_VAR REAL* sA,
+                                  KW_LOCAL_VAR REAL* sB,
+                                  int state,
+                                  int stateCount,
+                                  int derivatives,
+                                  int levelStride) {
+    const int valid = state < stateCount;
+    sA[state] = valid ? density[branch[0] * stateCount + state] : (REAL) 0.0;
+    KW_LOCAL_FENCE;
+    if (branch[1]) {
+        sTop[state] = sA[state];
+        KW_LOCAL_FENCE;
+        return;
+    }
+    const int dd = stateCount * stateCount;
+    REAL x = valid ? mtbdGradRead(inverse, weights, sA, branch[4], 0, state, stateCount, derivatives, levelStride)
+                   : (REAL) 0.0;
+    for (int c = 0; c < branch[3]; c++) {
+        KW_LOCAL_FENCE;
+        sB[state] = x;
+        KW_LOCAL_FENCE;
+        KW_GLOBAL_VAR REAL* mat = forward + blockLast[branch[2] + c] * dd;
+        x = (REAL) 0.0;
+        if (valid) {
+            for (int l = 0; l < stateCount; l++) x += mat[state * stateCount + l] * sB[l];
+        }
+    }
+    KW_LOCAL_FENCE;
+    sB[state] = x;
+    KW_LOCAL_FENCE;
+    sTop[state] = valid ? mtbdGradRead(forward, weights + 6, sB, branch[5], 0, state, stateCount, derivatives,
+                                       levelStride)
+                        : (REAL) 0.0;
+    KW_LOCAL_FENCE;
+}
+
+KW_GLOBAL_KERNEL void kernelMtbdPartialsGradSeeds(KW_GLOBAL_VAR REAL* KW_RESTRICT density,
+                                                  KW_GLOBAL_VAR REAL* KW_RESTRICT adjoint,
+                                                  KW_GLOBAL_VAR REAL* KW_RESTRICT forward,
+                                                  KW_GLOBAL_VAR REAL* KW_RESTRICT inverse,
+                                                  KW_GLOBAL_VAR int*  KW_RESTRICT trees,
+                                                  KW_GLOBAL_VAR REAL* KW_RESTRICT priors,
+                                                  KW_GLOBAL_VAR int*  KW_RESTRICT priorOffsets,
+                                                  KW_GLOBAL_VAR int*  KW_RESTRICT branches,
+                                                  KW_GLOBAL_VAR REAL* KW_RESTRICT weights,
+                                                  KW_GLOBAL_VAR int*  KW_RESTRICT entries,
+                                                  KW_GLOBAL_VAR int*  KW_RESTRICT blockLast,
+                                                  KW_GLOBAL_VAR REAL* KW_RESTRICT scratchYBar,
+                                                  KW_GLOBAL_VAR REAL* KW_RESTRICT scratchX,
+                                                  int start,
+                                                  int stateCount,
+                                                  int derivatives,
+                                                  int levelStride) {
+    const int state = KW_LOCAL_ID_0;
+    const int t = start + KW_GROUP_ID_0;
+    const int valid = state < stateCount;
+
+    KW_LOCAL_MEM REAL sSeed[PADDED_STATE_COUNT];
+    KW_LOCAL_MEM REAL sA[PADDED_STATE_COUNT];
+    KW_LOCAL_MEM REAL sB[PADDED_STATE_COUNT];
+
+    const int root = trees[t * MTBD_GRAD_TREE_INTS];
+    const int stem = trees[t * MTBD_GRAD_TREE_INTS + 1];
+    KW_GLOBAL_VAR REAL* prior = priors + priorOffsets[t];
+    if (stem >= 0) {
+        mtbdGradCarry(density, forward, inverse, branches + stem * MTBD_GRAD_BRANCH_INTS,
+                      weights + stem * MTBD_GRAD_BRANCH_WEIGHTS, blockLast, sSeed, sA, sB, state, stateCount,
+                      derivatives, levelStride);
+    } else {
+        sSeed[state] = valid ? density[root * stateCount + state] : (REAL) 0.0;
+        KW_LOCAL_FENCE;
+    }
+    REAL sum = (REAL) 0.0;
+    for (int i = 0; i < stateCount; i++) sum += prior[i] * sSeed[i];
+    KW_LOCAL_FENCE;
+    sSeed[state] = valid ? prior[state] / sum : (REAL) 0.0;
+    KW_LOCAL_FENCE;
+    if (stem < 0) {
+        if (valid) adjoint[root * stateCount + state] = sSeed[state];
+        return;
+    }
+    mtbdGradBranch(density, adjoint, forward, inverse, branches + stem * MTBD_GRAD_BRANCH_INTS,
+                   weights + stem * MTBD_GRAD_BRANCH_WEIGHTS, entries, blockLast, scratchYBar, scratchX,
+                   sSeed, sA, sB, state, stateCount, derivatives, levelStride);
+}
+
+KW_GLOBAL_KERNEL void kernelMtbdAdjointRows(KW_GLOBAL_VAR REAL* KW_RESTRICT adjoint,
+                                            KW_GLOBAL_VAR REAL* KW_RESTRICT partials,
+                                            KW_GLOBAL_VAR int*  KW_RESTRICT rows,
+                                            int stateCount) {
+    const int state = KW_LOCAL_ID_0;
+    const int r = KW_GROUP_ID_0;
+    if (state < stateCount) {
+        partials[rows[2 * r + 1] + state] = adjoint[rows[2 * r] * stateCount + state];
+    }
+}
+
+
+KW_GLOBAL_KERNEL void kernelMtbdCopy(KW_GLOBAL_VAR REAL* KW_RESTRICT dst,
+                                     KW_GLOBAL_VAR REAL* KW_RESTRICT src,
+                                     int count) {
+    const int at = KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0;
+    if (at < count) dst[at] = src[at];
+}
+
+KW_GLOBAL_KERNEL void kernelMtbdCopyList(KW_GLOBAL_VAR REAL* KW_RESTRICT dst,
+                                         KW_GLOBAL_VAR REAL* KW_RESTRICT src,
+                                         KW_GLOBAL_VAR int* KW_RESTRICT srcOffsets,
+                                         int rowLength) {
+    const int i = KW_LOCAL_ID_0;
+    const int r = KW_GROUP_ID_0;
+    if (i < rowLength) dst[r * rowLength + i] = src[srcOffsets[r] + i];
+}
+
+KW_GLOBAL_KERNEL void kernelMtbdRatesRead(KW_GLOBAL_VAR REAL* KW_RESTRICT frequencies,
+                                          KW_GLOBAL_VAR REAL* KW_RESTRICT migration,
+                                          KW_GLOBAL_VAR REAL* KW_RESTRICT crossBirth,
+                                          KW_GLOBAL_VAR REAL* KW_RESTRICT saved,
+                                          KW_GLOBAL_VAR REAL* KW_RESTRICT mapped,
+                                          int frequencyCount,
+                                          int matrixCount,
+                                          int crossCount) {
+    const int at = KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0;
+    const int matrixAt = at - frequencyCount;
+    const int crossAt = matrixAt - matrixCount;
+    if (crossAt >= crossCount) return;
+    const REAL value = at < frequencyCount ? frequencies[at]
+                       : (matrixAt < matrixCount ? migration[matrixAt] : crossBirth[crossAt]);
+    saved[at] = value;
+    mapped[at] = value;
+}
+
+KW_GLOBAL_KERNEL void kernelMtbdRatesSame(KW_GLOBAL_VAR REAL* KW_RESTRICT frequencies,
+                                          KW_GLOBAL_VAR REAL* KW_RESTRICT migration,
+                                          KW_GLOBAL_VAR REAL* KW_RESTRICT crossBirth,
+                                          KW_GLOBAL_VAR REAL* KW_RESTRICT saved,
+                                          KW_GLOBAL_VAR int* KW_RESTRICT flag,
+                                          int frequencyCount,
+                                          int matrixCount,
+                                          int crossCount,
+                                          int d,
+                                          int matrixStride) {
+    const int at = KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0;
+    const int matrixAt = at - frequencyCount;
+    const int crossAt = matrixAt - matrixCount;
+    if (crossAt >= crossCount) return;
+    KW_GLOBAL_VAR REAL* value;
+    int used;
+    if (at < frequencyCount) {
+        value = frequencies + at;
+        used = at % PADDED_STATE_COUNT < d;
+    } else {
+        const int inMatrix = (matrixAt < matrixCount ? matrixAt : crossAt) % matrixStride;
+        const int i = inMatrix / PADDED_STATE_COUNT;
+        const int j = inMatrix - i * PADDED_STATE_COUNT;
+        value = matrixAt < matrixCount ? migration + matrixAt : crossBirth + crossAt;
+        used = i < d && j < d && i != j;
+    }
+    KW_GLOBAL_VAR const long long* bits = (KW_GLOBAL_VAR const long long*) value;
+    KW_GLOBAL_VAR const long long* kept = (KW_GLOBAL_VAR const long long*) (saved + at);
+    if (used && *bits != *kept) flag[0] = 1;
+}
+
+#if PADDED_STATE_COUNT <= 16
+    #define MTBD_TILE_SHARED 384
+#else
+    #define MTBD_TILE_SHARED 1056
+#endif
+
+KW_DEVICE_FUNC void mtbdCellGemm(KW_GLOBAL_VAR REAL* C, KW_GLOBAL_VAR REAL* A, int ar, int ac,
+                                 KW_GLOBAL_VAR REAL* B, int br, int bc,
+                                 KW_LOCAL_VAR REAL* sA, KW_LOCAL_VAR REAL* sB,
+                                 int d, int T, int tx, int ty, int z, REAL alpha) {
+    const int pitch = (T & (T - 1)) != 0 ? T : T + 1;
+    const int first = z * T * pitch;
+    const int mine = first + ty * pitch + tx;
+    for (int r0 = 0; r0 < d; r0 += T) {
+        const int row = r0 + ty;
+        for (int c0 = 0; c0 < d; c0 += T) {
+            const int col = c0 + tx;
+            REAL acc = (REAL) 0.0;
+            for (int k0 = 0; k0 < d; k0 += T) {
+                sA[mine] = (row < d && k0 + tx < d) ? A[row * ar + (k0 + tx) * ac] : (REAL) 0.0;
+                sB[mine] = (col < d && k0 + ty < d) ? B[(k0 + ty) * br + col * bc] : (REAL) 0.0;
+                KW_LOCAL_FENCE;
+                for (int j = 0; j < T; j++) {
+                    FMA(sA[first + ty * pitch + j], sB[first + j * pitch + tx], acc);
+                }
+                KW_LOCAL_FENCE;
+            }
+            if (row < d && col < d) C[row * d + col] = alpha * acc;
+            KW_LOCAL_FENCE;
+        }
+    }
+}
+
+KW_DEVICE_FUNC REAL mtbdPassDot(KW_GLOBAL_VAR REAL* KW_RESTRICT m, int stride, KW_LOCAL_VAR REAL* in, int d) {
+    REAL acc = (REAL) 0.0;
+    for (int l = 0; l < d; l++) {
+        FMA(m[l * stride], in[l], acc);
+    }
+    return acc;
+}
+
+KW_DEVICE_FUNC REAL mtbdPassColumnDot(KW_GLOBAL_VAR REAL* KW_RESTRICT m, KW_LOCAL_VAR REAL* in, int d, int state) {
+    REAL acc = (REAL) 0.0;
+#if PADDED_STATE_COUNT <= 16
+    int l = state;
+    for (int i = 0; i < d; i++) {
+        FMA(m[l * d], in[l], acc);
+        l = l + 1 < d ? l + 1 : 0;
+    }
+#else
+    for (int l = 0; l < d; l++) {
+        FMA(m[l * d], in[l], acc);
+    }
+#endif
+    return acc;
+}
+
+KW_DEVICE_FUNC REAL mtbdPassSum(KW_LOCAL_VAR REAL* terms, int T, int d) {
+    REAL sum = terms[0];
+    for (int t = 1; t < T; t++) sum += terms[t * d];
+    return sum;
+}
+
+KW_DEVICE_FUNC void mtbdPassCopies(KW_LOCAL_VAR REAL* terms, REAL value, int T, int d) {
+#if PADDED_STATE_COUNT > 16
+    for (int t = 0; t < T; t++) terms[t * d] = value;
+#endif
+}
+
+KW_GLOBAL_KERNEL void MTBD_BOUNDS_PASS
+kernelMtbdForwardSteps(KW_GLOBAL_VAR REAL* KW_RESTRICT partials,
+                       KW_GLOBAL_VAR REAL* KW_RESTRICT density,
+                       KW_GLOBAL_VAR REAL* KW_RESTRICT top,
+                       KW_GLOBAL_VAR REAL* KW_RESTRICT scale,
+                       KW_GLOBAL_VAR REAL* KW_RESTRICT branchX,
+                       KW_GLOBAL_VAR REAL* KW_RESTRICT tableF,
+                       KW_GLOBAL_VAR REAL* KW_RESTRICT tableG,
+                       KW_GLOBAL_VAR int* KW_RESTRICT opInts,
+                       KW_GLOBAL_VAR REAL* KW_RESTRICT opReals,
+                       KW_GLOBAL_VAR REAL* KW_RESTRICT opCoef,
+                       KW_GLOBAL_VAR REAL* KW_RESTRICT epoch,
+                       KW_GLOBAL_VAR int* KW_RESTRICT blockLast,
+                       KW_GLOBAL_VAR int* KW_RESTRICT levelOps,
+                       KW_GLOBAL_VAR int* KW_RESTRICT chunks,
+                       KW_GLOBAL_VAR int* KW_RESTRICT steps,
+                       int firstChunk,
+                       int d,
+                       int levelStride,
+                       int derivatives,
+                       int cladogenetic,
+                       int storeX) {
+    KW_LOCAL_MEM REAL sM[MTBD_PASS_SHARED];
+    const int state = KW_LOCAL_ID_0;
+    const int term = KW_LOCAL_ID_1;
+    const int slot = KW_LOCAL_ID_2;
+    const int levels = derivatives + 1;
+    const int T = 2 * levels;
+    const int side = term >= levels ? 1 : 0;
+    const int level = term - side * levels;
+    const int dd = d * d;
+    const int rows = KW_LOCAL_SIZE_2 * d;
+    const int inAt = slot * d;
+    const int mine = inAt + state;
+    const int termsAt = rows + slot * T * d + state;
+    const int termAt = termsAt + term * d;
+    const int firstAt = rows * (1 + T) + slot * d;
+    const int normAt = rows * (1 + T) + (cladogenetic ? rows : 0) + slot;
+    const int combinedAt = cladogenetic ? rows * (2 + T) + KW_LOCAL_SIZE_2 + slot * d : inAt;
+    const int perEpoch = 5 * d + 4 * dd;
+    const int chunk = firstChunk + KW_GROUP_ID_0;
+    const int lastStep = chunks[chunk + 1];
+    for (int at = chunks[chunk]; at < lastStep; at++) {
+        KW_GLOBAL_VAR int* step = steps + at * MTBD_PASS_STEP_INTS;
+        const int live = slot < step[1];
+        const int k = live ? levelOps[step[0] + slot] : 0;
+        KW_GLOBAL_VAR int* plan = opInts + k * MTBD_PASS_OP_INTS;
+        const int kind = plan[0];
+        const int opChildren = !live ? 0 : (kind == MTBD_PASS_BIRTH ? 2 : (kind == MTBD_PASS_ANCESTOR ? 1 : 0));
+        KW_GLOBAL_VAR REAL* weights = opReals + plan[19] * MTBD_PASS_OP_REALS;
+        const int stepChildren = step[2];
+        REAL firstTop = (REAL) 0.0;
+        REAL value = (REAL) 0.0;
+        for (int c = 0; c < stepChildren; c++) {
+            const int on = c < opChildren;
+            const int child = plan[2 + c];
+            const int lowerCell = plan[8 + 4 * c];
+            const int upperCell = plan[9 + 4 * c];
+            const int lowerBlock = plan[10 + 4 * c];
+            const int crossings = plan[11 + 4 * c];
+            const int xAt = plan[17 + c];
+            const int stepCrossings = step[3 + c];
+            const int reads = on && lowerCell >= 0;
+            if (on && term == 0) sM[mine] = density[child * d + state];
+            KW_LOCAL_FENCE;
+            if (reads) {
+                KW_GLOBAL_VAR REAL* m = tableG + level * levelStride + (lowerCell + side) * dd + state * d;
+                sM[termAt] = weights[12 * c + 3 * side + level] * mtbdPassDot(m, 1, sM + inAt, d);
+            }
+            KW_LOCAL_FENCE;
+            if (reads && term == 0) {
+                value = mtbdPassSum(sM + termsAt, T, d);
+                sM[mine] = value;
+                if (storeX) branchX[xAt + state] = value;
+            }
+            KW_LOCAL_FENCE;
+            for (int b = 0; b < stepCrossings; b++) {
+                const int crossing = reads && term == 0 && b < crossings;
+                if (crossing) {
+                    value = mtbdPassDot(tableF + blockLast[lowerBlock + b] * dd + state * d, 1, sM + inAt, d);
+                }
+                KW_LOCAL_FENCE;
+                if (crossing) {
+                    sM[mine] = value;
+                    if (storeX) branchX[xAt + (b + 1) * d + state] = value;
+                }
+                KW_LOCAL_FENCE;
+            }
+            if (reads) {
+                KW_GLOBAL_VAR REAL* m = tableF + level * levelStride + (upperCell + side) * dd + state * d;
+                sM[termAt] = weights[12 * c + 6 + 3 * side + level] * mtbdPassDot(m, 1, sM + inAt, d);
+            }
+            KW_LOCAL_FENCE;
+            if (on && term == 0) {
+                value = reads ? mtbdPassSum(sM + termsAt, T, d) : sM[mine];
+                top[child * d + state] = value;
+                if (plan[6 + c] >= 0) partials[plan[6 + c] + state] = value;
+                if (c == 0) {
+                    firstTop = value;
+                    if (cladogenetic) sM[firstAt + state] = value;
+                } else if (cladogenetic) {
+                    sM[mine] = value;
+                }
+            }
+        }
+        KW_LOCAL_FENCE;
+        const int rates = plan[4] * perEpoch;
+        if (live && term == 0) {
+            REAL v;
+            if (opChildren == 2) {
+                v = epoch[rates + state] * firstTop * value;
+                if (cladogenetic) {
+                    KW_GLOBAL_VAR REAL* cross = epoch + rates + 5 * d + dd + state * d;
+                    REAL sum = (REAL) 0.0;
+                    for (int j = 0; j < d; j++) {
+                        if (j == state) continue;
+                        sum += cross[j] * (sM[firstAt + state] * sM[inAt + j] + sM[firstAt + j] * sM[inAt + state]);
+                    }
+                    v += 0.5 * sum;
+                }
+            } else {
+                v = opCoef[plan[18] * d + state];
+                if (opChildren == 1) v = v * firstTop;
+            }
+            sM[combinedAt + state] = v;
+        }
+        KW_LOCAL_FENCE;
+        if (live && term == 0 && state == 0) {
+            REAL sum = (REAL) 0.0;
+            for (int l = 0; l < d; l++) sum += fabs(sM[combinedAt + l]);
+            scale[plan[1]] = sum;
+            sM[normAt] = sum;
+        }
+        KW_LOCAL_FENCE;
+        if (live && term == 0) {
+            const REAL n = sM[normAt];
+            const REAL v = n > (REAL) 0.0 ? sM[combinedAt + state] / n : sM[combinedAt + state];
+            density[plan[1] * d + state] = v;
+            partials[plan[5] + state] = v;
+        }
+        KW_LOCAL_FENCE;
+    }
+}
+
+KW_GLOBAL_KERNEL void kernelMtbdLogNorms(KW_GLOBAL_VAR REAL* KW_RESTRICT scale,
+                                         KW_GLOBAL_VAR REAL* KW_RESTRICT logNorm,
+                                         KW_GLOBAL_VAR REAL* KW_RESTRICT scaleBuffers,
+                                         KW_GLOBAL_VAR int* KW_RESTRICT opInts,
+                                         KW_GLOBAL_VAR int* KW_RESTRICT levelOps,
+                                         int count) {
+    const int at = KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0;
+    if (at >= count) return;
+    KW_GLOBAL_VAR int* plan = opInts + levelOps[at] * MTBD_PASS_OP_INTS;
+    const REAL sum = scale[plan[1]];
+    const REAL value = sum > (REAL) 0.0 ? log(sum) : (REAL) 0.0;
+    logNorm[plan[1]] = value;
+    if (plan[16] >= 0) scaleBuffers[plan[16]] = value;
+}
+
+KW_GLOBAL_KERNEL void kernelMtbdStems(KW_GLOBAL_VAR REAL* KW_RESTRICT density,
+                                      KW_GLOBAL_VAR REAL* KW_RESTRICT tableF,
+                                      KW_GLOBAL_VAR REAL* KW_RESTRICT tableG,
+                                      KW_GLOBAL_VAR int* KW_RESTRICT branches,
+                                      KW_GLOBAL_VAR REAL* KW_RESTRICT weights,
+                                      KW_GLOBAL_VAR int* KW_RESTRICT blockLast,
+                                      KW_GLOBAL_VAR REAL* KW_RESTRICT top,
+                                      KW_GLOBAL_VAR REAL* KW_RESTRICT partials,
+                                      KW_GLOBAL_VAR int* KW_RESTRICT stemOffsets,
+                                      int stemCount,
+                                      int d,
+                                      int derivatives,
+                                      int levelStride) {
+    KW_LOCAL_MEM REAL sTop[PADDED_STATE_COUNT];
+    KW_LOCAL_MEM REAL sA[PADDED_STATE_COUNT];
+    KW_LOCAL_MEM REAL sB[PADDED_STATE_COUNT];
+    const int state = KW_LOCAL_ID_0;
+    const int stem = KW_GROUP_ID_0;
+    if (stem >= stemCount) return;
+    const int b = stemOffsets[2 * stem];
+    const int at = stemOffsets[2 * stem + 1];
+    KW_GLOBAL_VAR int* branch = branches + b * 8;
+    mtbdGradCarry(density, tableF, tableG, branch, weights + b * 12, blockLast, sTop, sA, sB, state, d, derivatives,
+                  levelStride);
+    if (state < d) {
+        top[branch[0] * d + state] = sTop[state];
+        if (at >= 0) partials[at + state] = sTop[state];
+    }
+}
+
+KW_GLOBAL_KERNEL void MTBD_BOUNDS_PASS
+kernelMtbdReverseSteps(KW_GLOBAL_VAR REAL* KW_RESTRICT density,
+                       KW_GLOBAL_VAR REAL* KW_RESTRICT scales,
+                       KW_GLOBAL_VAR REAL* KW_RESTRICT tops,
+                       KW_GLOBAL_VAR REAL* KW_RESTRICT adjoint,
+                       KW_GLOBAL_VAR REAL* KW_RESTRICT branchX,
+                       KW_GLOBAL_VAR REAL* KW_RESTRICT tableF,
+                       KW_GLOBAL_VAR REAL* KW_RESTRICT tableG,
+                       KW_GLOBAL_VAR int* KW_RESTRICT opInts,
+                       KW_GLOBAL_VAR REAL* KW_RESTRICT opReals,
+                       KW_GLOBAL_VAR REAL* KW_RESTRICT opValues,
+                       KW_GLOBAL_VAR REAL* KW_RESTRICT epoch,
+                       KW_GLOBAL_VAR int* KW_RESTRICT blockLast,
+                       KW_GLOBAL_VAR int* KW_RESTRICT levelOps,
+                       KW_GLOBAL_VAR int* KW_RESTRICT chunks,
+                       KW_GLOBAL_VAR int* KW_RESTRICT steps,
+                       KW_GLOBAL_VAR int* KW_RESTRICT opEntries,
+                       KW_GLOBAL_VAR int* KW_RESTRICT entries,
+                       KW_GLOBAL_VAR REAL* KW_RESTRICT terms,
+                       KW_GLOBAL_VAR REAL* KW_RESTRICT sources,
+                       KW_GLOBAL_VAR REAL* KW_RESTRICT scratchYBar,
+                       KW_GLOBAL_VAR REAL* KW_RESTRICT scratchX,
+                       int firstChunk,
+                       int d,
+                       int levelStride,
+                       int derivatives,
+                       int cladogenetic) {
+    KW_LOCAL_MEM REAL sM[MTBD_PASS_SHARED];
+    const int state = KW_LOCAL_ID_0 % d;
+    const int term = KW_LOCAL_ID_0 / d;
+    const int slot = KW_LOCAL_ID_2;
+    const int levels = derivatives + 1;
+    const int T = 2 * levels;
+    const int side = term >= levels ? 1 : 0;
+    const int level = term - side * levels;
+    const int rows = KW_LOCAL_SIZE_2 * d;
+    const int inAt = slot * d;
+    const int mine = inAt + state;
+    const int termsAt = rows + slot * T * d + state;
+    const int innerAt = rows * (1 + T) + slot;
+    const int seedAt = rows * (1 + T) + KW_LOCAL_SIZE_2 + slot * d;
+#if PADDED_STATE_COUNT > 16
+    const int ownAt = termsAt + term * d;
+#else
+    const int ownAt = mine;
+#endif
+    const int chunk = firstChunk + KW_GROUP_ID_0;
+    for (int at = chunks[chunk + 1] - 1; at >= chunks[chunk]; at--) {
+        KW_GLOBAL_VAR int* step = steps + at * MTBD_PASS_STEP_INTS;
+        const int live = term < T && slot < step[1];
+        const int k = live ? levelOps[step[0] + slot] : 0;
+        KW_GLOBAL_VAR int* plan = opInts + k * MTBD_PASS_OP_INTS;
+        const int on = live && plan[0] <= MTBD_PASS_BIRTH;
+        const int opChildren = !live ? 0 : (plan[0] == MTBD_PASS_BIRTH ? 2 : (plan[0] == MTBD_PASS_ANCESTOR ? 1 : 0));
+        if (on && term == 0 && state == 0) {
+            KW_GLOBAL_VAR REAL* a = adjoint + plan[1] * d;
+            KW_GLOBAL_VAR REAL* v = density + plan[1] * d;
+            REAL inner = (REAL) 0.0;
+            for (int l = 0; l < d; l++) {
+                FMA(a[l], v[l], inner);
+            }
+            sM[innerAt] = inner;
+        }
+        KW_LOCAL_FENCE;
+        if (on && term == 0) {
+            const REAL u = (adjoint[plan[1] * d + state] - sM[innerAt] + (REAL) 1.0) / scales[plan[1]];
+            KW_GLOBAL_VAR REAL* rates = epoch + plan[4] * MTBD_EPOCH_LENGTH(d);
+            KW_GLOBAL_VAR REAL* row = terms + k * (cladogenetic ? d * (d + 1) : d);
+            if (plan[0] == MTBD_PASS_BIRTH) {
+                const REAL first = tops[plan[2] * d + state];
+                const REAL second = tops[plan[3] * d + state];
+                const REAL lift = u * rates[state];
+                row[state] = u * first * second;
+                sM[mine] = lift * second;
+                sM[seedAt + state] = lift * first;
+                if (cladogenetic) {
+                    sM[seedAt + rows + state] = u;
+                    sM[seedAt + 2 * rows + state] = first;
+                    sM[seedAt + 3 * rows + state] = second;
+                }
+            } else {
+                KW_GLOBAL_VAR REAL* value = opValues + plan[18] * 2 * d + state;
+                const REAL r = rates[4 * d + state];
+                REAL rowTerm = (REAL) 0.0;
+                REAL lifted = (REAL) 0.0;
+                if (value[d] != (REAL) 0.0) {
+                    lifted = u * rates[3 * d + state] * ((REAL) 1.0 - r);
+                    if (plan[0] == MTBD_PASS_TIP) {
+                        rowTerm = u * (r + value[0] * ((REAL) 1.0 - r));
+                    } else {
+                        rowTerm = u * ((REAL) 1.0 - r) * tops[plan[2] * d + state];
+                    }
+                }
+                row[state] = rowTerm;
+                if (plan[0] == MTBD_PASS_TIP) {
+                    sources[plan[18] * d + state] = lifted;
+                } else {
+                    sM[mine] = lifted;
+                }
+            }
+        }
+        KW_LOCAL_FENCE;
+        if (cladogenetic && on && term == 0 && plan[0] == MTBD_PASS_BIRTH) {
+            KW_GLOBAL_VAR REAL* rates = epoch + plan[4] * MTBD_EPOCH_LENGTH(d) + 5 * d + d * d;
+            KW_GLOBAL_VAR REAL* row = terms + k * d * (d + 1) + d + state * d;
+            const REAL u = sM[seedAt + rows + state];
+            const REAL first = sM[seedAt + 2 * rows + state];
+            const REAL second = sM[seedAt + 3 * rows + state];
+            REAL sum0 = (REAL) 0.0;
+            REAL sum1 = (REAL) 0.0;
+            for (int j = 0; j < d; j++) {
+                if (j == state) {
+                    row[j] = (REAL) 0.0;
+                    continue;
+                }
+                const REAL firstJ = sM[seedAt + 2 * rows + j];
+                const REAL secondJ = sM[seedAt + 3 * rows + j];
+                row[j] = u * 0.5 * (first * secondJ + firstJ * second);
+                const REAL both = u * rates[state * d + j] + sM[seedAt + rows + j] * rates[j * d + state];
+                sum0 += both * secondJ;
+                sum1 += both * firstJ;
+            }
+            sM[mine] += 0.5 * sum0;
+            sM[seedAt + state] += 0.5 * sum1;
+        }
+        const int stepChildren = step[2];
+        for (int c = 0; c < stepChildren; c++) {
+            const int branchOn = on && c < opChildren;
+            const int reads = branchOn && plan[8 + 4 * c] >= 0;
+            const int crossings = plan[11 + 4 * c];
+            const int stepCrossings = step[3 + c];
+            if (branchOn && term == 0) {
+                const REAL seed = c == 0 ? sM[mine] : sM[seedAt + state];
+                if (reads) {
+                    sM[mine] = seed;
+                    mtbdPassCopies(sM + termsAt, seed, T, d);
+                } else {
+                    adjoint[plan[2 + c] * d + state] = seed;
+                }
+            }
+            KW_LOCAL_FENCE;
+            if (reads) {
+                const REAL weight = opReals[plan[19] * MTBD_PASS_OP_REALS + 12 * c + 6 + 3 * side + level];
+                const int e = entries[opEntries[2 * k + c] + term];
+                KW_GLOBAL_VAR REAL* m = tableF + level * levelStride + (plan[9 + 4 * c] + side) * d * d + state;
+                const REAL x = branchX[plan[17 + c] + crossings * d + state];
+                const REAL dot = weight * mtbdPassColumnDot(m, sM + inAt, d, state);
+                const REAL own = sM[ownAt];
+                sM[termsAt + term * d] = dot;
+                scratchYBar[e * PADDED_STATE_COUNT + state] = weight * own;
+                scratchX[e * PADDED_STATE_COUNT + state] = x;
+            }
+            KW_LOCAL_FENCE;
+            if (reads && term == 0) {
+                const REAL sum = mtbdPassSum(sM + termsAt, T, d);
+                sM[mine] = sum;
+                if (crossings == 0) mtbdPassCopies(sM + termsAt, sum, T, d);
+            }
+            KW_LOCAL_FENCE;
+            for (int b = stepCrossings - 1; b >= 0; b--) {
+                const int crossing = reads && term == 0 && b < crossings;
+                REAL y = (REAL) 0.0;
+                if (crossing) {
+                    const int e = entries[opEntries[2 * k + c] + T + crossings - 1 - b];
+                    const REAL x = branchX[plan[17 + c] + b * d + state];
+                    y = mtbdPassColumnDot(tableF + blockLast[plan[10 + 4 * c] + b] * d * d + state, sM + inAt, d, state);
+                    scratchYBar[e * PADDED_STATE_COUNT + state] = sM[mine];
+                    scratchX[e * PADDED_STATE_COUNT + state] = x;
+                }
+                KW_LOCAL_FENCE;
+                if (crossing) {
+                    sM[mine] = y;
+                    if (b == 0) mtbdPassCopies(sM + termsAt, y, T, d);
+                }
+                KW_LOCAL_FENCE;
+            }
+            if (reads) {
+                const REAL weight = opReals[plan[19] * MTBD_PASS_OP_REALS + 12 * c + 3 * side + level];
+                const int e = entries[opEntries[2 * k + c] + T + crossings + term];
+                KW_GLOBAL_VAR REAL* m = tableG + level * levelStride + (plan[8 + 4 * c] + side) * d * d + state;
+                const REAL x = density[plan[2 + c] * d + state];
+                const REAL dot = weight * mtbdPassColumnDot(m, sM + inAt, d, state);
+                const REAL own = sM[ownAt];
+                sM[termsAt + term * d] = dot;
+                scratchYBar[e * PADDED_STATE_COUNT + state] = weight * own;
+                scratchX[e * PADDED_STATE_COUNT + state] = x;
+            }
+            KW_LOCAL_FENCE;
+            if (reads && term == 0) adjoint[plan[2 + c] * d + state] = mtbdPassSum(sM + termsAt, T, d);
+        }
+        KW_LOCAL_FENCE;
+    }
+}
+
+KW_GLOBAL_KERNEL void kernelMtbdTreeGradients(KW_GLOBAL_VAR int* KW_RESTRICT segments,
+                                              KW_GLOBAL_VAR int* KW_RESTRICT segmentOps,
+                                              KW_GLOBAL_VAR REAL* KW_RESTRICT terms,
+                                              KW_GLOBAL_VAR REAL* KW_RESTRICT gradients,
+                                              int d,
+                                              int cladogenetic) {
+    KW_GLOBAL_VAR int* segment = segments + KW_GROUP_ID_0 * MTBD_SEGMENT_INTS;
+    const int termStride = cladogenetic ? d * (d + 1) : d;
+    const int e = KW_GROUP_ID_1 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0;
+    if (e >= (segment[1] ? termStride : d)) return;
+    KW_GLOBAL_VAR int* ops = segmentOps + segment[3];
+    REAL sum = (REAL) 0.0;
+    for (int n = 0; n < segment[4]; n++) sum += terms[ops[n] * termStride + e];
+    gradients[KW_GROUP_ID_0 * termStride + e] = sum;
+}
+
+KW_GLOBAL_KERNEL void kernelMtbdForwardTips(KW_GLOBAL_VAR REAL* KW_RESTRICT partials,
+                                            KW_GLOBAL_VAR REAL* KW_RESTRICT density,
+                                            KW_GLOBAL_VAR REAL* KW_RESTRICT scale,
+                                            KW_GLOBAL_VAR int* KW_RESTRICT opInts,
+                                            KW_GLOBAL_VAR REAL* KW_RESTRICT opCoef,
+                                            KW_GLOBAL_VAR int* KW_RESTRICT levelOps,
+                                            int count,
+                                            int d) {
+    const int at = KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0;
+    if (at >= count) return;
+    KW_GLOBAL_VAR int* plan = opInts + levelOps[at] * MTBD_PASS_OP_INTS;
+    KW_GLOBAL_VAR REAL* coef = opCoef + plan[18] * d;
+    KW_GLOBAL_VAR REAL* row = density + plan[1] * d;
+    KW_GLOBAL_VAR REAL* out = partials + plan[5];
+    REAL sum = (REAL) 0.0;
+    for (int l = 0; l < d; l++) sum += fabs(coef[l]);
+    scale[plan[1]] = sum;
+    for (int l = 0; l < d; l++) {
+        const REAL v = sum > (REAL) 0.0 ? coef[l] / sum : coef[l];
+        row[l] = v;
+        out[l] = v;
+    }
+}
+
+KW_GLOBAL_KERNEL void kernelMtbdReverseTips(KW_GLOBAL_VAR REAL* KW_RESTRICT density,
+                                            KW_GLOBAL_VAR REAL* KW_RESTRICT scales,
+                                            KW_GLOBAL_VAR REAL* KW_RESTRICT adjoint,
+                                            KW_GLOBAL_VAR int* KW_RESTRICT opInts,
+                                            KW_GLOBAL_VAR REAL* KW_RESTRICT opValues,
+                                            KW_GLOBAL_VAR REAL* KW_RESTRICT epoch,
+                                            KW_GLOBAL_VAR int* KW_RESTRICT levelOps,
+                                            KW_GLOBAL_VAR REAL* KW_RESTRICT terms,
+                                            KW_GLOBAL_VAR REAL* KW_RESTRICT sources,
+                                            int count,
+                                            int d,
+                                            int cladogenetic) {
+    const int at = KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0;
+    if (at >= count) return;
+    const int k = levelOps[at];
+    KW_GLOBAL_VAR int* plan = opInts + k * MTBD_PASS_OP_INTS;
+    if (plan[0] != MTBD_PASS_TIP) return;
+    KW_GLOBAL_VAR REAL* a = adjoint + plan[1] * d;
+    KW_GLOBAL_VAR REAL* v = density + plan[1] * d;
+    KW_GLOBAL_VAR REAL* value = opValues + plan[18] * 2 * d;
+    KW_GLOBAL_VAR REAL* rates = epoch + plan[4] * MTBD_EPOCH_LENGTH(d);
+    KW_GLOBAL_VAR REAL* row = terms + k * (cladogenetic ? d * (d + 1) : d);
+    KW_GLOBAL_VAR REAL* source = sources + plan[18] * d;
+    REAL inner = (REAL) 0.0;
+    for (int l = 0; l < d; l++) {
+        FMA(a[l], v[l], inner);
+    }
+    const REAL n = scales[plan[1]];
+    for (int i = 0; i < d; i++) {
+        REAL rowTerm = (REAL) 0.0;
+        REAL lifted = (REAL) 0.0;
+        if (value[d + i] != (REAL) 0.0) {
+            const REAL u = (a[i] - inner + (REAL) 1.0) / n;
+            const REAL r = rates[4 * d + i];
+            lifted = u * rates[3 * d + i] * ((REAL) 1.0 - r);
+            rowTerm = u * (r + value[i] * ((REAL) 1.0 - r));
+        }
+        row[i] = rowTerm;
+        source[i] = lifted;
+    }
+}
+
+#define MTBD_POLY_C0 1.0
+#define MTBD_POLY_C1 (1.0 / 2.0)
+#define MTBD_POLY_C2 (1.0 / 24.0)
+#define MTBD_POLY_C3 (1.0 / 720.0)
+#define MTBD_POLY_C4 (1.0 / 40320.0)
+#define MTBD_POLY_C5 (1.0 / 3628800.0)
+#define MTBD_POLY_C6 (1.0 / 479001600.0)
+#define MTBD_POLY_C7 (1.0 / 87178291200.0)
+#define MTBD_POLY_C8 (1.0 / 20922789888000.0)
+#define MTBD_POLY_C9 (1.0 / 6402373705728000.0)
+#define MTBD_POLY_C10 (1.0 / 2432902008176640000.0)
+#define MTBD_POLY_T0 1.0
+#define MTBD_POLY_T1 (1.0 / 6.0)
+#define MTBD_POLY_T2 (1.0 / 120.0)
+#define MTBD_POLY_T3 (1.0 / 5040.0)
+#define MTBD_POLY_T4 (1.0 / 362880.0)
+#define MTBD_POLY_T5 (1.0 / 39916800.0)
+#define MTBD_POLY_T6 (1.0 / 6227020800.0)
+#define MTBD_POLY_T7 (1.0 / 1307674368000.0)
+#define MTBD_POLY_T8 (1.0 / 355687428096000.0)
+#define MTBD_POLY_T9 (1.0 / 121645100408832000.0)
+#define MTBD_POLY_T10 (1.0 / 51090942171709440000.0)
+#define MTBD_ROOT_3 1.7320508075688772
+#define MTBD_ROOT_15 3.872983346207417
+
+KW_GLOBAL_KERNEL void kernelMtbdTableUpload(KW_GLOBAL_VAR REAL* KW_RESTRICT src,
+                                            KW_GLOBAL_VAR REAL* KW_RESTRICT rates,
+                                            KW_GLOBAL_VAR REAL* KW_RESTRICT eGrid,
+                                            KW_GLOBAL_VAR REAL* KW_RESTRICT pieces,
+                                            KW_GLOBAL_VAR REAL* KW_RESTRICT ages,
+                                            KW_GLOBAL_VAR REAL* KW_RESTRICT blockH,
+                                            KW_GLOBAL_VAR REAL* KW_RESTRICT nodeInfo,
+                                            KW_GLOBAL_VAR REAL* KW_RESTRICT blocks,
+                                            KW_GLOBAL_VAR REAL* KW_RESTRICT cellBlock,
+                                            KW_GLOBAL_VAR REAL* KW_RESTRICT blockLast,
+                                            int end0,
+                                            int end1,
+                                            int end2,
+                                            int end3,
+                                            int end4,
+                                            int end5,
+                                            int end6,
+                                            int end7,
+                                            int end8) {
+    const int at = KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0;
+    if (at >= end8) return;
+    const REAL value = src[at];
+    if (at < end0) rates[at] = value;
+    else if (at < end1) eGrid[at - end0] = value;
+    else if (at < end2) pieces[at - end1] = value;
+    else if (at < end3) ages[at - end2] = value;
+    else if (at < end4) blockH[at - end3] = value;
+    else if (at < end5) nodeInfo[at - end4] = value;
+    else if (at < end6) blocks[at - end5] = value;
+    else if (at < end7) cellBlock[at - end6] = value;
+    else blockLast[at - end7] = value;
+}
+
+KW_GLOBAL_KERNEL void kernelMtbdTableReads(KW_GLOBAL_VAR REAL* KW_RESTRICT eGrid,
+                                           KW_GLOBAL_VAR REAL* KW_RESTRICT pieces,
+                                           KW_GLOBAL_VAR REAL* KW_RESTRICT ages,
+                                           KW_GLOBAL_VAR int* KW_RESTRICT readRows,
+                                           KW_GLOBAL_VAR REAL* KW_RESTRICT readWeights,
+                                           KW_GLOBAL_VAR REAL* KW_RESTRICT nodeE,
+                                           KW_GLOBAL_VAR REAL* KW_RESTRICT gaussE,
+                                           int nodeCount,
+                                           int gaussCount,
+                                           int gridSize,
+                                           int pieceCount,
+                                           int d) {
+    const int at = KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0;
+    const int read = at / d;
+    if (read >= nodeCount + gaussCount) return;
+    const int state = at - read * d;
+    const REAL age = ages[read];
+    int k = 0;
+    int top = pieceCount - 1;
+    while (k < top) {
+        const int middle = (k + top + 1) >> 1;
+        if (pieces[middle * 4] <= age) k = middle; else top = middle - 1;
+    }
+    const REAL step = pieces[k * 4 + 1];
+    const REAL x = (age - pieces[k * 4]) / step;
+    const REAL cells = pieces[k * 4 + 3];
+    const int before = k == 0 && x <= (REAL) 0.0;
+    REAL value;
+    if (before || (k == pieceCount - 1 && x >= cells)) {
+        const int node = before ? 0 : gridSize;
+        value = eGrid[node * d + state];
+        if (state == 0) {
+            readRows[read * 4] = node;
+            readRows[read * 4 + 1] = -1;
+            readRows[read * 4 + 2] = -1;
+            readRows[read * 4 + 3] = -1;
+            readWeights[read * 4] = (REAL) 1.0;
+            readWeights[read * 4 + 1] = (REAL) 0.0;
+            readWeights[read * 4 + 2] = (REAL) 0.0;
+            readWeights[read * 4 + 3] = (REAL) 0.0;
+        }
+    } else {
+        const int last = (int) cells - 1;
+        int lower = (int) x;
+        if (lower > last) lower = last;
+        const int node = (int) pieces[k * 4 + 2] + lower;
+        const int upper = k < pieceCount - 1 && lower == last ? gridSize + 1 + k : node + 1;
+        const REAL theta = x - lower;
+        const REAL t2 = theta * theta;
+        const REAL t3 = t2 * theta;
+        const REAL w0 = 2.0 * t3 - 3.0 * t2 + (REAL) 1.0;
+        const REAL w1 = 3.0 * t2 - 2.0 * t3;
+        const REAL w2 = step * (t3 - 2.0 * t2 + theta);
+        const REAL w3 = step * (t3 - t2);
+        KW_GLOBAL_VAR REAL* slope = eGrid + (gridSize + 1) * d;
+        value = w0 * eGrid[node * d + state];
+        FMA(w1, eGrid[(node + 1) * d + state], value);
+        FMA(w2, slope[node * d + state], value);
+        FMA(w3, slope[upper * d + state], value);
+        if (state == 0) {
+            readRows[read * 4] = node;
+            readRows[read * 4 + 1] = node + 1;
+            readRows[read * 4 + 2] = w2 != (REAL) 0.0 ? node : -1;
+            readRows[read * 4 + 3] = w3 != (REAL) 0.0 ? upper : -1;
+            readWeights[read * 4] = w0;
+            readWeights[read * 4 + 1] = w1;
+            readWeights[read * 4 + 2] = w2;
+            readWeights[read * 4 + 3] = w3;
+        }
+    }
+    if (read < nodeCount) nodeE[read * d + state] = value;
+    else gaussE[(read - nodeCount) * d + state] = value;
+}
+
+KW_DEVICE_FUNC REAL mtbdTableDot(KW_GLOBAL_VAR REAL* row, KW_GLOBAL_VAR REAL* w, int d) {
+    REAL acc = (REAL) 0.0;
+    for (int k = 0; k < d; k++) FMA(row[k], w[k], acc);
+    return acc;
+}
+
+#define MTBD_TILE_ELEMENTS(at) \
+    for (int rowAt = ty * d; rowAt < dd; rowAt += T * d) \
+        for (int at = rowAt + tx; at < rowAt + d; at += T)
+#define MTBD_TABLE_SLOT(number) slot[(number) * dd + at]
+#define MTBD_TABLE_POWER(number) stored[(number) * dd + at]
+#define MTBD_TABLE_STEP(C, A, B) (((B) << 12) | ((A) << 6) | (C))
+
+KW_GLOBAL_KERNEL void MTBD_BOUNDS_TILE
+kernelMtbdCellExponents(KW_GLOBAL_VAR REAL* KW_RESTRICT epoch,
+                        KW_GLOBAL_VAR int* KW_RESTRICT nodeInfo,
+                        KW_GLOBAL_VAR int* KW_RESTRICT cellBlock,
+                        KW_GLOBAL_VAR REAL* KW_RESTRICT blockH,
+                        KW_GLOBAL_VAR REAL* KW_RESTRICT nodeE,
+                        KW_GLOBAL_VAR REAL* KW_RESTRICT nodeSlope,
+                        KW_GLOBAL_VAR REAL* KW_RESTRICT gaussE,
+                        KW_GLOBAL_VAR REAL* KW_RESTRICT nodeA,
+                        KW_GLOBAL_VAR REAL* KW_RESTRICT nodeASlope,
+                        KW_GLOBAL_VAR REAL* KW_RESTRICT gaussA,
+                        KW_GLOBAL_VAR REAL* KW_RESTRICT omega,
+                        KW_GLOBAL_VAR REAL* KW_RESTRICT work,
+                        int nodeCount,
+                        int cellCount,
+                        int d,
+                        int points,
+                        int derivatives,
+                        int cladogenetic,
+                        int T) {
+    KW_LOCAL_MEM REAL sA[MTBD_TILE_SHARED];
+    KW_LOCAL_MEM REAL sB[MTBD_TILE_SHARED];
+    const int tx = KW_LOCAL_ID_0;
+    const int ty = KW_LOCAL_ID_1;
+    const int z = KW_LOCAL_ID_2;
+    const int index = KW_GROUP_ID_0 * KW_LOCAL_SIZE_2 + z;
+    if (index >= nodeCount) return;
+    const int dd = d * d;
+    const int perEpoch = 5 * d + 4 * dd;
+    {
+        KW_GLOBAL_VAR REAL* rates = epoch + nodeInfo[index * 3 + 1] * perEpoch;
+        KW_GLOBAL_VAR REAL* a0 = rates + 5 * d + 2 * dd;
+        KW_GLOBAL_VAR REAL* r = a0 + dd;
+        KW_GLOBAL_VAR REAL* e = nodeE + index * d;
+        KW_GLOBAL_VAR REAL* slope = nodeSlope + index * d;
+        for (int row = ty; row < d; row += T) {
+            const REAL er = e[row];
+            for (int col = tx; col < d; col += T) {
+                const int at = row * d + col;
+                REAL value = a0[at];
+                if (row != col) {
+                    if (cladogenetic) FMA(er, r[at], value);
+                } else {
+                    const REAL rii = r[at];
+                    const REAL shift = cladogenetic ? mtbdTableDot(r + row * d, e, d) : er * rii;
+                    FMA(er, rii, value);
+                    value += shift;
+                    REAL f = (REAL) 0.0;
+                    if (derivatives == 2) {
+                        f = rates[d + row] + mtbdTableDot(a0 + row * d, e, d);
+                        FMA(er, shift, f);
+                    }
+                    slope[row] = f;
+                }
+                nodeA[index * dd + at] = value;
+            }
+        }
+        KW_LOCAL_FENCE;
+        if (derivatives == 2) {
+            for (int row = ty; row < d; row += T) {
+                for (int col = tx; col < d; col += T) {
+                    const int at = row * d + col;
+                    REAL value = (REAL) 0.0;
+                    if (row == col) {
+                        value = slope[row] * r[at];
+                        value += cladogenetic ? mtbdTableDot(r + row * d, slope, d) : value;
+                    } else if (cladogenetic) {
+                        value = slope[row] * r[at];
+                    }
+                    nodeASlope[index * dd + at] = value;
+                }
+            }
+        }
+    }
+    if (KW_GROUP_ID_0 * KW_LOCAL_SIZE_2 >= cellCount) return;
+    enum { AL1, AL2, AL3, AB, BA, MR, MP, MQ, A0, A1 };
+    static const int steps[] = {
+        MTBD_TABLE_STEP(AB, AL1, AL2), MTBD_TABLE_STEP(BA, AL2, AL1),
+        MTBD_TABLE_STEP(AB, AL1, MR), MTBD_TABLE_STEP(BA, MR, AL1),
+        MTBD_TABLE_STEP(AB, MP, MQ), MTBD_TABLE_STEP(BA, MQ, MP),
+        MTBD_TABLE_STEP(AB, A1, A0), MTBD_TABLE_STEP(BA, A0, A1)
+    };
+    const int block = index < cellCount ? cellBlock[index] : 0;
+    KW_GLOBAL_VAR REAL* gauss = gaussA + (index * points - A0) * dd;
+    KW_GLOBAL_VAR REAL* slot = work + index * MTBD_CELL_WORK_SLOTS * dd;
+    {
+        KW_GLOBAL_VAR REAL* a0c = epoch + nodeInfo[(index + block) * 3 + 1] * perEpoch + 5 * d + 2 * dd;
+        KW_GLOBAL_VAR REAL* rc = a0c + dd;
+        KW_GLOBAL_VAR REAL* eq = gaussE + index * points * d;
+        for (int q = 0; q < points; q++) {
+            KW_GLOBAL_VAR REAL* eAt = eq + q * d;
+            KW_GLOBAL_VAR REAL* aAt = gauss + (A0 + q) * dd;
+            for (int row = ty; row < d; row += T) {
+                const REAL er = eAt[row];
+                for (int col = tx; col < d; col += T) {
+                    const int at = row * d + col;
+                    const REAL rij = rc[at];
+                    REAL value = a0c[at];
+                    if (row == col) {
+                        FMA(er, rij, value);
+                        value += cladogenetic ? mtbdTableDot(rc + row * d, eAt, d) : er * rij;
+                    } else if (cladogenetic) {
+                        FMA(er, rij, value);
+                    }
+                    aAt[at] = value;
+                }
+            }
+        }
+    }
+    if (points == 3) {
+        const REAL h = blockH[block];
+        const REAL s2 = MTBD_ROOT_15 * h / 3.0;
+        const REAL s3 = 10.0 * h / 3.0;
+        MTBD_TILE_ELEMENTS(at) {
+            const REAL v0 = gauss[A0 * dd + at];
+            const REAL v1 = gauss[A1 * dd + at];
+            const REAL v2 = gauss[(A1 + 1) * dd + at];
+            MTBD_TABLE_SLOT(AL1) = h * v1;
+            MTBD_TABLE_SLOT(AL2) = s2 * (v2 - v0);
+            MTBD_TABLE_SLOT(AL3) = s3 * (v2 - 2.0 * v1 + v0);
+        }
+    }
+    KW_LOCAL_FENCE;
+    for (int run = points == 3 ? 0 : 3; run < (points == 3 ? 3 : 4); run++) {
+        for (int step = 2 * run; step < 2 * run + 2; step++) {
+            const int code = steps[step];
+            const int a = (code >> 6) & 63;
+            const int b = code >> 12;
+            mtbdCellGemm(slot + (code & 63) * dd, (a >= A0 ? gauss : slot) + a * dd, d, 1,
+                         (b >= A0 ? gauss : slot) + b * dd, d, 1, sA, sB, d, T, tx, ty, z, (REAL) 1.0);
+        }
+        if (run == 0) {
+            MTBD_TILE_ELEMENTS(at) {
+                const REAL commutator = MTBD_TABLE_SLOT(AB) - MTBD_TABLE_SLOT(BA);
+                const REAL three = MTBD_TABLE_SLOT(AL3);
+                MTBD_TABLE_SLOT(MR) = 2.0 * three + commutator;
+                MTBD_TABLE_SLOT(MP) = commutator - 20.0 * MTBD_TABLE_SLOT(AL1) - three;
+            }
+        } else if (run == 1) {
+            MTBD_TILE_ELEMENTS(at) {
+                MTBD_TABLE_SLOT(MQ) = MTBD_TABLE_SLOT(AL2) - (MTBD_TABLE_SLOT(AB) - MTBD_TABLE_SLOT(BA)) * (1.0 / 60.0);
+            }
+        } else if (run == 2) {
+            KW_GLOBAL_VAR REAL* out = omega + index * dd;
+            MTBD_TILE_ELEMENTS(at) {
+                out[at] = MTBD_TABLE_SLOT(AL1) + MTBD_TABLE_SLOT(AL3) * (1.0 / 12.0)
+                          + (MTBD_TABLE_SLOT(AB) - MTBD_TABLE_SLOT(BA)) * (1.0 / 240.0);
+            }
+        } else {
+            KW_GLOBAL_VAR REAL* out = omega + index * dd;
+            const REAL h = blockH[block];
+            const REAL half = 0.5 * h;
+            const REAL kappa = MTBD_ROOT_3 * h * h / 12.0;
+            MTBD_TILE_ELEMENTS(at) {
+                out[at] = half * (gauss[A0 * dd + at] + gauss[A1 * dd + at])
+                          + kappa * (MTBD_TABLE_SLOT(AB) - MTBD_TABLE_SLOT(BA));
+            }
+        }
+        KW_LOCAL_FENCE;
+    }
+}
+
+KW_GLOBAL_KERNEL void MTBD_BOUNDS_TILE
+kernelMtbdCellExponentials(KW_GLOBAL_VAR REAL* KW_RESTRICT omega,
+                           KW_GLOBAL_VAR REAL* KW_RESTRICT powers,
+                           KW_GLOBAL_VAR REAL* KW_RESTRICT m,
+                           KW_GLOBAL_VAR REAL* KW_RESTRICT mInverse,
+                           KW_GLOBAL_VAR REAL* KW_RESTRICT work,
+                           KW_GLOBAL_VAR int* KW_RESTRICT cellBlock,
+                           int cellCount,
+                           int d,
+                           int squarings,
+                           int T) {
+    KW_LOCAL_MEM REAL sA[MTBD_TILE_SHARED];
+    KW_LOCAL_MEM REAL sB[MTBD_TILE_SHARED];
+    const int tx = KW_LOCAL_ID_0;
+    const int ty = KW_LOCAL_ID_1;
+    const int z = KW_LOCAL_ID_2;
+    const int cell = KW_GROUP_ID_0 * KW_LOCAL_SIZE_2 + z;
+    if (cell >= cellCount) return;
+    const int dd = d * d;
+    enum { BC2, BT2, EVEN, S, XS, Y, Y2, Y3, Y4, P1C, P1T, ODD, X };
+    static const int steps[] = {
+        MTBD_TABLE_STEP(Y, X, X), MTBD_TABLE_STEP(Y2, Y, Y), MTBD_TABLE_STEP(Y3, Y2, Y), MTBD_TABLE_STEP(Y4, Y2, Y2),
+        MTBD_TABLE_STEP(P1C, BC2, Y4), MTBD_TABLE_STEP(P1T, BT2, Y4),
+        MTBD_TABLE_STEP(EVEN, P1C, Y4), MTBD_TABLE_STEP(ODD, P1T, Y4),
+        MTBD_TABLE_STEP(S, X, ODD)
+    };
+    KW_GLOBAL_VAR REAL* stored = powers + (cell * MTBD_CELL_POWERS(squarings) - Y) * dd;
+    KW_GLOBAL_VAR REAL* slot = work + cell * MTBD_CELL_WORK_SLOTS * dd;
+    KW_GLOBAL_VAR REAL* x = omega + cell * dd;
+    if (squarings > 0) {
+        KW_GLOBAL_VAR REAL* source = x;
+        const REAL scale = (REAL) 1.0 / (REAL) (1 << squarings);
+        x = slot + XS * dd;
+        MTBD_TILE_ELEMENTS(at) {
+            x[at] = scale * source[at];
+        }
+        KW_LOCAL_FENCE;
+    }
+    int step = 0;
+    for (int run = 0; run < 4; run++) {
+        const int end = run == 0 ? 4 : run == 1 ? 6 : run == 2 ? 8 : 9;
+        for (; step < end; step++) {
+            const int code = steps[step];
+            const int c = code & 63;
+            const int a = (code >> 6) & 63;
+            const int b = code >> 12;
+            mtbdCellGemm((c >= Y ? stored : slot) + c * dd, a == X ? x : (a >= Y ? stored : slot) + a * dd, d, 1,
+                         b == X ? x : (b >= Y ? stored : slot) + b * dd, d, 1, sA, sB, d, T, tx, ty, z, (REAL) 1.0);
+        }
+        if (run == 0) {
+            for (int row = ty; row < d; row += T) {
+                for (int col = tx; col < d; col += T) {
+                    const int at = row * d + col;
+                    const REAL v1 = MTBD_TABLE_POWER(Y);
+                    const REAL v2 = MTBD_TABLE_POWER(Y2);
+                    REAL c = MTBD_POLY_C9 * v1;
+                    REAL t = MTBD_POLY_T9 * v1;
+                    FMA(MTBD_POLY_C10, v2, c);
+                    FMA(MTBD_POLY_T10, v2, t);
+                    if (row == col) {
+                        c += MTBD_POLY_C8;
+                        t += MTBD_POLY_T8;
+                    }
+                    MTBD_TABLE_SLOT(BC2) = c;
+                    MTBD_TABLE_SLOT(BT2) = t;
+                }
+            }
+            KW_LOCAL_FENCE;
+        } else if (run == 1) {
+            for (int row = ty; row < d; row += T) {
+                for (int col = tx; col < d; col += T) {
+                    const int at = row * d + col;
+                    const REAL v1 = MTBD_TABLE_POWER(Y);
+                    const REAL v2 = MTBD_TABLE_POWER(Y2);
+                    const REAL v3 = MTBD_TABLE_POWER(Y3);
+                    REAL c = MTBD_TABLE_POWER(P1C);
+                    REAL t = MTBD_TABLE_POWER(P1T);
+                    FMA(MTBD_POLY_C5, v1, c);
+                    FMA(MTBD_POLY_C6, v2, c);
+                    FMA(MTBD_POLY_C7, v3, c);
+                    FMA(MTBD_POLY_T5, v1, t);
+                    FMA(MTBD_POLY_T6, v2, t);
+                    FMA(MTBD_POLY_T7, v3, t);
+                    if (row == col) {
+                        c += MTBD_POLY_C4;
+                        t += MTBD_POLY_T4;
+                    }
+                    MTBD_TABLE_POWER(P1C) = c;
+                    MTBD_TABLE_POWER(P1T) = t;
+                }
+            }
+            KW_LOCAL_FENCE;
+        } else if (run == 2) {
+            for (int row = ty; row < d; row += T) {
+                for (int col = tx; col < d; col += T) {
+                    const int at = row * d + col;
+                    const REAL v1 = MTBD_TABLE_POWER(Y);
+                    const REAL v2 = MTBD_TABLE_POWER(Y2);
+                    const REAL v3 = MTBD_TABLE_POWER(Y3);
+                    REAL c = MTBD_TABLE_SLOT(EVEN);
+                    REAL t = MTBD_TABLE_POWER(ODD);
+                    FMA(MTBD_POLY_C1, v1, c);
+                    FMA(MTBD_POLY_C2, v2, c);
+                    FMA(MTBD_POLY_C3, v3, c);
+                    FMA(MTBD_POLY_T1, v1, t);
+                    FMA(MTBD_POLY_T2, v2, t);
+                    FMA(MTBD_POLY_T3, v3, t);
+                    if (row == col) {
+                        c += MTBD_POLY_C0;
+                        t += MTBD_POLY_T0;
+                    }
+                    MTBD_TABLE_SLOT(EVEN) = c;
+                    MTBD_TABLE_POWER(ODD) = t;
+                }
+            }
+            KW_LOCAL_FENCE;
+        }
+    }
+    const int node = cell + cellBlock[cell];
+    KW_GLOBAL_VAR REAL* mOut = m + node * dd;
+    KW_GLOBAL_VAR REAL* iOut = mInverse + node * dd;
+    MTBD_TILE_ELEMENTS(at) {
+        const REAL c = MTBD_TABLE_SLOT(EVEN);
+        const REAL t = MTBD_TABLE_SLOT(S);
+        mOut[at] = c + t;
+        iOut[at] = c - t;
+    }
+    for (int i = 0; i < squarings; i++) {
+        KW_GLOBAL_VAR REAL* in = stored + (ODD + 1 + 2 * i) * dd;
+        MTBD_TILE_ELEMENTS(at) {
+            in[at] = mOut[at];
+            in[dd + at] = iOut[at];
+        }
+        KW_LOCAL_FENCE;
+        for (int side = 0; side < 2; side++) {
+            mtbdCellGemm(side == 0 ? mOut : iOut, in + side * dd, d, 1, in + side * dd, d, 1, sA, sB, d, T, tx, ty, z, (REAL) 1.0);
+        }
+    }
+}
+
+KW_GLOBAL_KERNEL void MTBD_BOUNDS_TILE
+kernelMtbdTableChains(KW_GLOBAL_VAR REAL* KW_RESTRICT m,
+                      KW_GLOBAL_VAR REAL* KW_RESTRICT mInverse,
+                      KW_GLOBAL_VAR REAL* KW_RESTRICT f,
+                      KW_GLOBAL_VAR REAL* KW_RESTRICT g,
+                      KW_GLOBAL_VAR int* KW_RESTRICT blocks,
+                      int d,
+                      int T) {
+    KW_LOCAL_MEM REAL sA[MTBD_TILE_SHARED];
+    KW_LOCAL_MEM REAL sB[MTBD_TILE_SHARED];
+    const int tx = KW_LOCAL_ID_0;
+    const int ty = KW_LOCAL_ID_1;
+    const int dd = d * d;
+    const int first = blocks[KW_GROUP_ID_0 * 3];
+    const int cells = blocks[KW_GROUP_ID_0 * 3 + 1];
+    KW_GLOBAL_VAR REAL* f0 = f + first * dd;
+    KW_GLOBAL_VAR REAL* g0 = g + first * dd;
+    for (int row = ty; row < d; row += T) {
+        for (int col = tx; col < d; col += T) {
+            const int at = row * d + col;
+            const REAL one = row == col ? (REAL) 1.0 : (REAL) 0.0;
+            f0[at] = one;
+            g0[at] = one;
+            f0[dd + at] = m[first * dd + at];
+            g0[dd + at] = mInverse[first * dd + at];
+        }
+    }
+    KW_LOCAL_FENCE;
+    for (int j = 1; j < cells; j++) {
+        const int n = first + j;
+        mtbdCellGemm(f + (n + 1) * dd, m + n * dd, d, 1, f + n * dd, d, 1, sA, sB, d, T, tx, ty, 0, (REAL) 1.0);
+        mtbdCellGemm(g + (n + 1) * dd, g + n * dd, d, 1, mInverse + n * dd, d, 1, sA, sB, d, T, tx, ty, 0, (REAL) 1.0);
+    }
+}
+
+KW_GLOBAL_KERNEL void MTBD_BOUNDS_TILE
+kernelMtbdTableLevels(KW_GLOBAL_VAR REAL* KW_RESTRICT nodeA,
+                      KW_GLOBAL_VAR REAL* KW_RESTRICT nodeASlope,
+                      KW_GLOBAL_VAR REAL* KW_RESTRICT f,
+                      KW_GLOBAL_VAR REAL* KW_RESTRICT g,
+                      KW_GLOBAL_VAR REAL* KW_RESTRICT work,
+                      KW_GLOBAL_VAR int* KW_RESTRICT nodeInfo,
+                      KW_GLOBAL_VAR REAL* KW_RESTRICT blockH,
+                      int nodeCount,
+                      int d,
+                      int levelStride,
+                      int derivatives,
+                      int slopeDiagonal,
+                      int T) {
+    KW_LOCAL_MEM REAL sA[MTBD_TILE_SHARED];
+    KW_LOCAL_MEM REAL sB[MTBD_TILE_SHARED];
+    const int tx = KW_LOCAL_ID_0;
+    const int ty = KW_LOCAL_ID_1;
+    const int z = KW_LOCAL_ID_2;
+    const int n = KW_GROUP_ID_0 * KW_LOCAL_SIZE_2 + z;
+    if (n >= nodeCount) return;
+    const int dd = d * d;
+    const REAL h = blockH[nodeInfo[n * 3]];
+    KW_GLOBAL_VAR REAL* a = nodeA + n * dd;
+    KW_GLOBAL_VAR REAL* slope = nodeASlope + n * dd;
+    KW_GLOBAL_VAR REAL* f0 = f + n * dd;
+    KW_GLOBAL_VAR REAL* g0 = g + n * dd;
+    KW_GLOBAL_VAR REAL* f1 = f0 + levelStride;
+    KW_GLOBAL_VAR REAL* g1 = g0 + levelStride;
+    mtbdCellGemm(f1, a, d, 1, f0, d, 1, sA, sB, d, T, tx, ty, z, h);
+    mtbdCellGemm(g1, g0, d, 1, a, d, 1, sA, sB, d, T, tx, ty, z, -h);
+    if (derivatives == 2) {
+        KW_GLOBAL_VAR REAL* f2 = f1 + levelStride;
+        KW_GLOBAL_VAR REAL* g2 = g1 + levelStride;
+        const REAL h2 = h * h;
+        mtbdCellGemm(f2, a, d, 1, f1, d, 1, sA, sB, d, T, tx, ty, z, h);
+        mtbdCellGemm(g2, g1, d, 1, a, d, 1, sA, sB, d, T, tx, ty, z, -h);
+        if (slopeDiagonal) {
+            for (int row = ty; row < d; row += T) {
+                const REAL left = h2 * slope[row * d + row];
+                for (int col = tx; col < d; col += T) {
+                    const int at = row * d + col;
+                    const REAL right = -h2 * slope[col * d + col];
+                    REAL fv = f2[at];
+                    REAL gv = g2[at];
+                    FMA(left, f0[at], fv);
+                    FMA(right, g0[at], gv);
+                    f2[at] = fv;
+                    g2[at] = gv;
+                }
+            }
+        } else {
+            KW_GLOBAL_VAR REAL* left = work + n * MTBD_CELL_WORK_SLOTS * dd;
+            KW_GLOBAL_VAR REAL* right = left + dd;
+            mtbdCellGemm(left, slope, d, 1, f0, d, 1, sA, sB, d, T, tx, ty, z, h2);
+            mtbdCellGemm(right, g0, d, 1, slope, d, 1, sA, sB, d, T, tx, ty, z, h2);
+            for (int row = ty; row < d; row += T) {
+                for (int col = tx; col < d; col += T) {
+                    const int at = row * d + col;
+                    f2[at] += left[at];
+                    g2[at] -= right[at];
+                }
+            }
+        }
+    }
+}
+
+#define MTBD_SWEEP_SLOTS 6
+
+KW_GLOBAL_KERNEL void kernelMtbdGatheredLevels(KW_GLOBAL_VAR REAL* KW_RESTRICT gathered,
+                                               KW_GLOBAL_VAR int* KW_RESTRICT slotList,
+                                               KW_GLOBAL_VAR REAL* KW_RESTRICT forwardBar,
+                                               KW_GLOBAL_VAR REAL* KW_RESTRICT inverseBar,
+                                               int nodeCount,
+                                               int levels,
+                                               int d,
+                                               int levelStride) {
+    const int i = KW_LOCAL_ID_0;
+    if (i >= d) return;
+    const int at = KW_GROUP_ID_0;
+    const int slot = slotList[at];
+    const int perTable = levels * nodeCount;
+    const int which = slot / perTable;
+    const int level = (slot - which * perTable) / nodeCount;
+    const int node = slot - which * perTable - level * nodeCount;
+    KW_GLOBAL_VAR REAL* in = gathered + (at * PADDED_STATE_COUNT + i) * PADDED_STATE_COUNT;
+    KW_GLOBAL_VAR REAL* out = (which == 0 ? forwardBar : inverseBar) + level * levelStride + (node * d + i) * d;
+    for (int j = 0; j < d; j++) out[j] += in[j];
+}
+
+KW_GLOBAL_KERNEL void MTBD_BOUNDS_NODES_GRAD
+kernelMtbdTableNodesGrad(KW_GLOBAL_VAR REAL* KW_RESTRICT nodeA,
+                         KW_GLOBAL_VAR REAL* KW_RESTRICT nodeASlope,
+                         KW_GLOBAL_VAR REAL* KW_RESTRICT f,
+                         KW_GLOBAL_VAR REAL* KW_RESTRICT g,
+                         KW_GLOBAL_VAR REAL* KW_RESTRICT fBar,
+                         KW_GLOBAL_VAR REAL* KW_RESTRICT gBar,
+                         KW_GLOBAL_VAR REAL* KW_RESTRICT aBar,
+                         KW_GLOBAL_VAR REAL* KW_RESTRICT aSlopeBar,
+                         KW_GLOBAL_VAR int* KW_RESTRICT nodeInfo,
+                         KW_GLOBAL_VAR REAL* KW_RESTRICT blockH,
+                         KW_GLOBAL_VAR REAL* KW_RESTRICT work,
+                         int nodeCount,
+                         int d,
+                         int derivatives,
+                         int slopeDiagonal,
+                         int levelStride,
+                         int T) {
+    KW_LOCAL_MEM REAL sA[MTBD_TILE_SHARED];
+    KW_LOCAL_MEM REAL sB[MTBD_TILE_SHARED];
+    const int tx = KW_LOCAL_ID_0;
+    const int ty = KW_LOCAL_ID_1;
+    const int z = KW_LOCAL_ID_2;
+    const int n = KW_GROUP_ID_0 * KW_LOCAL_SIZE_2 + z;
+    if (n >= nodeCount) return;
+    const int dd = d * d;
+    const REAL h = blockH[nodeInfo[3 * n]];
+    const REAL h2 = h * h;
+    KW_GLOBAL_VAR REAL* a = nodeA + n * dd;
+    KW_GLOBAL_VAR REAL* s = nodeASlope + n * dd;
+    KW_GLOBAL_VAR REAL* f0 = f + n * dd;
+    KW_GLOBAL_VAR REAL* g0 = g + n * dd;
+    KW_GLOBAL_VAR REAL* f1 = f0 + levelStride;
+    KW_GLOBAL_VAR REAL* g1 = g0 + levelStride;
+    KW_GLOBAL_VAR REAL* f0Bar = fBar + n * dd;
+    KW_GLOBAL_VAR REAL* g0Bar = gBar + n * dd;
+    KW_GLOBAL_VAR REAL* f1Bar = f0Bar + levelStride;
+    KW_GLOBAL_VAR REAL* g1Bar = g0Bar + levelStride;
+    KW_GLOBAL_VAR REAL* f2Bar = f1Bar + levelStride;
+    KW_GLOBAL_VAR REAL* g2Bar = g1Bar + levelStride;
+    KW_GLOBAL_VAR REAL* outBar = aBar + n * dd;
+    KW_GLOBAL_VAR REAL* outSlope = aSlopeBar + n * dd;
+    KW_GLOBAL_VAR REAL* wF = work + n * MTBD_SWEEP_SLOTS * dd;
+    KW_GLOBAL_VAR REAL* wG = wF + dd;
+    KW_GLOBAL_VAR REAL* w2 = wG + dd;
+    KW_GLOBAL_VAR REAL* w3 = w2 + dd;
+    KW_GLOBAL_VAR REAL* w4 = w3 + dd;
+    KW_GLOBAL_VAR REAL* w5 = w4 + dd;
+    if (derivatives < 2) {
+        mtbdCellGemm(wF, a, 1, d, f1Bar, d, 1, sA, sB, d, T, tx, ty, z, (REAL) 1.0);
+        mtbdCellGemm(wG, g1Bar, d, 1, a, 1, d, sA, sB, d, T, tx, ty, z, (REAL) 1.0);
+        mtbdCellGemm(w2, f1Bar, d, 1, f0, 1, d, sA, sB, d, T, tx, ty, z, (REAL) 1.0);
+        mtbdCellGemm(w3, g0, 1, d, g1Bar, d, 1, sA, sB, d, T, tx, ty, z, (REAL) 1.0);
+        for (int row = ty; row < d; row += T) {
+            for (int col = tx; col < d; col += T) {
+                const int at = row * d + col;
+                wF[at] = f0Bar[at] + h * wF[at];
+                wG[at] = g0Bar[at] - h * wG[at];
+                outBar[at] = h * (w2[at] - w3[at]);
+            }
+        }
+        return;
+    }
+
+    mtbdCellGemm(w2, a, 1, d, f2Bar, d, 1, sA, sB, d, T, tx, ty, z, (REAL) 1.0);
+    for (int row = ty; row < d; row += T) {
+        for (int col = tx; col < d; col += T) {
+            const int at = row * d + col;
+            w2[at] = h * f1Bar[at] + h2 * w2[at];
+        }
+    }
+    KW_LOCAL_FENCE;
+    mtbdCellGemm(wF, a, 1, d, w2, d, 1, sA, sB, d, T, tx, ty, z, (REAL) 1.0);
+    if (!slopeDiagonal) mtbdCellGemm(w3, s, 1, d, f2Bar, d, 1, sA, sB, d, T, tx, ty, z, (REAL) 1.0);
+    mtbdCellGemm(w4, w2, d, 1, f0, 1, d, sA, sB, d, T, tx, ty, z, (REAL) 1.0);
+    mtbdCellGemm(w5, f2Bar, d, 1, f1, 1, d, sA, sB, d, T, tx, ty, z, (REAL) 1.0);
+    for (int row = ty; row < d; row += T) {
+        for (int col = tx; col < d; col += T) {
+            const int at = row * d + col;
+            const REAL slopeTerm = slopeDiagonal ? s[row * d + row] * f2Bar[at] : w3[at];
+            wF[at] = f0Bar[at] + wF[at] + h2 * slopeTerm;
+            outBar[at] = w4[at] + h * w5[at];
+        }
+    }
+    KW_LOCAL_FENCE;
+    mtbdCellGemm(w2, g2Bar, d, 1, a, 1, d, sA, sB, d, T, tx, ty, z, (REAL) 1.0);
+    for (int row = ty; row < d; row += T) {
+        for (int col = tx; col < d; col += T) {
+            const int at = row * d + col;
+            w2[at] = h2 * w2[at] - h * g1Bar[at];
+        }
+    }
+    KW_LOCAL_FENCE;
+    mtbdCellGemm(wG, w2, d, 1, a, 1, d, sA, sB, d, T, tx, ty, z, (REAL) 1.0);
+    if (!slopeDiagonal) mtbdCellGemm(w3, g2Bar, d, 1, s, 1, d, sA, sB, d, T, tx, ty, z, (REAL) 1.0);
+    mtbdCellGemm(w4, g0, 1, d, w2, d, 1, sA, sB, d, T, tx, ty, z, (REAL) 1.0);
+    mtbdCellGemm(w5, g1, 1, d, g2Bar, d, 1, sA, sB, d, T, tx, ty, z, (REAL) 1.0);
+    for (int row = ty; row < d; row += T) {
+        for (int col = tx; col < d; col += T) {
+            const int at = row * d + col;
+            const REAL slopeTerm = slopeDiagonal ? g2Bar[at] * s[col * d + col] : w3[at];
+            wG[at] = g0Bar[at] + wG[at] - h2 * slopeTerm;
+            outBar[at] += w4[at] - h * w5[at];
+        }
+    }
+    KW_LOCAL_FENCE;
+    if (slopeDiagonal) {
+        for (int row = ty; row < d; row += T) {
+            for (int col = tx; col < d; col += T) {
+                REAL acc = (REAL) 0.0;
+                if (row == col) {
+                    for (int k = 0; k < d; k++) {
+                        acc += f2Bar[row * d + k] * f0[row * d + k];
+                        acc -= g0[k * d + row] * g2Bar[k * d + row];
+                    }
+                }
+                outSlope[row * d + col] = h2 * acc;
+            }
+        }
+        return;
+    }
+    mtbdCellGemm(w2, f2Bar, d, 1, f0, 1, d, sA, sB, d, T, tx, ty, z, (REAL) 1.0);
+    mtbdCellGemm(w3, g0, 1, d, g2Bar, d, 1, sA, sB, d, T, tx, ty, z, (REAL) 1.0);
+    for (int row = ty; row < d; row += T) {
+        for (int col = tx; col < d; col += T) {
+            const int at = row * d + col;
+            outSlope[at] = h2 * (w2[at] - w3[at]);
+        }
+    }
+}
+
+KW_GLOBAL_KERNEL void MTBD_BOUNDS_TILE
+kernelMtbdTableChainGrad(KW_GLOBAL_VAR REAL* KW_RESTRICT m,
+                         KW_GLOBAL_VAR REAL* KW_RESTRICT mInverse,
+                         KW_GLOBAL_VAR REAL* KW_RESTRICT work,
+                         KW_GLOBAL_VAR int* KW_RESTRICT blocks,
+                         int d,
+                         int T) {
+    KW_LOCAL_MEM REAL sA[MTBD_TILE_SHARED];
+    KW_LOCAL_MEM REAL sB[MTBD_TILE_SHARED];
+    const int tx = KW_LOCAL_ID_0;
+    const int ty = KW_LOCAL_ID_1;
+    const int dd = d * d;
+    const int stride = MTBD_SWEEP_SLOTS * dd;
+    const int first = blocks[3 * KW_GROUP_ID_0];
+    const int cells = blocks[3 * KW_GROUP_ID_0 + 1];
+#if PADDED_STATE_COUNT <= 32
+    KW_LOCAL_MEM REAL sF[MTBD_TILE_SHARED];
+    KW_LOCAL_MEM REAL sG[MTBD_TILE_SHARED];
+    const int pitch = (T & (T - 1)) != 0 ? T : T + 1;
+    const int self = ty * pitch + tx;
+    const int at = ty * d + tx;
+    const int transposed = tx * d + ty;
+    int n = first + cells;
+    sF[self] = work[n * stride + at];
+    sG[self] = work[n * stride + dd + at];
+    n--;
+    REAL rM = m[n * dd + transposed];
+    REAL rI = mInverse[n * dd + transposed];
+    REAL rF = work[n * stride + at];
+    REAL rG = work[n * stride + dd + at];
+    for (; n >= first; n--) {
+        sA[self] = rM;
+        sB[self] = rI;
+        KW_LOCAL_FENCE;
+        REAL accF = rF;
+        REAL accG = rG;
+        if (n > first) {
+            rM = m[(n - 1) * dd + transposed];
+            rI = mInverse[(n - 1) * dd + transposed];
+            rF = work[(n - 1) * stride + at];
+            rG = work[(n - 1) * stride + dd + at];
+        }
+        for (int k = 0; k < d; k++) {
+            FMA(sA[ty * pitch + k], sF[k * pitch + tx], accF);
+            FMA(sG[ty * pitch + k], sB[k * pitch + tx], accG);
+        }
+        KW_LOCAL_FENCE;
+        sF[self] = accF;
+        sG[self] = accG;
+        work[n * stride + at] = accF;
+        work[n * stride + dd + at] = accG;
+    }
+#else
+    for (int n = first + cells - 1; n >= first; n--) {
+        KW_GLOBAL_VAR REAL* wF = work + n * stride;
+        KW_GLOBAL_VAR REAL* wG = wF + dd;
+        KW_GLOBAL_VAR REAL* w2 = wG + dd;
+        KW_GLOBAL_VAR REAL* w3 = w2 + dd;
+        mtbdCellGemm(w2, m + n * dd, 1, d, wF + stride, d, 1, sA, sB, d, T, tx, ty, 0, (REAL) 1.0);
+        mtbdCellGemm(w3, wG + stride, d, 1, mInverse + n * dd, 1, d, sA, sB, d, T, tx, ty, 0, (REAL) 1.0);
+        for (int row = ty; row < d; row += T) {
+            for (int col = tx; col < d; col += T) {
+                const int e = row * d + col;
+                wF[e] += w2[e];
+                wG[e] += w3[e];
+            }
+        }
+        KW_LOCAL_FENCE;
+    }
+#endif
+}
+
+KW_GLOBAL_KERNEL void MTBD_BOUNDS_TILE
+kernelMtbdTableCellsGrad(KW_GLOBAL_VAR REAL* KW_RESTRICT f,
+                         KW_GLOBAL_VAR REAL* KW_RESTRICT g,
+                         KW_GLOBAL_VAR REAL* KW_RESTRICT work,
+                         KW_GLOBAL_VAR int* KW_RESTRICT cellBlock,
+                         KW_GLOBAL_VAR REAL* KW_RESTRICT mBar,
+                         KW_GLOBAL_VAR REAL* KW_RESTRICT mInverseBar,
+                         int cellCount,
+                         int d,
+                         int T) {
+    KW_LOCAL_MEM REAL sA[MTBD_TILE_SHARED];
+    KW_LOCAL_MEM REAL sB[MTBD_TILE_SHARED];
+    const int z = KW_LOCAL_ID_2;
+    const int c = KW_GROUP_ID_0 * KW_LOCAL_SIZE_2 + z;
+    if (c >= cellCount) return;
+    const int dd = d * d;
+    const int n = c + cellBlock[c];
+    KW_GLOBAL_VAR REAL* above = work + (n + 1) * MTBD_SWEEP_SLOTS * dd;
+    mtbdCellGemm(mBar + n * dd, above, d, 1, f + n * dd, 1, d, sA, sB, d, T, KW_LOCAL_ID_0, KW_LOCAL_ID_1, z,
+                 (REAL) 1.0);
+    mtbdCellGemm(mInverseBar + n * dd, g + n * dd, 1, d, above + dd, d, 1, sA, sB, d, T, KW_LOCAL_ID_0, KW_LOCAL_ID_1, z, (REAL) 1.0);
+}
+
+#define MTBD_CA_STEP(form, C, A, B) (((form) << 18) | ((B) << 12) | ((A) << 6) | (C))
+#define MTBD_CA_FORM_GEMM(form, C, A, B) \
+    mtbdCellGemm(C, A, (form) == 1 ? 1 : d, (form) == 1 ? d : 1, B, (form) == 2 ? 1 : d, (form) == 2 ? d : 1, sA, sB, d, T, tx, ty, z, (REAL) 1.0)
+
+KW_GLOBAL_KERNEL void MTBD_BOUNDS_TILE
+kernelMtbdCellExponentialsGrad(KW_GLOBAL_VAR REAL* KW_RESTRICT omega,
+                               KW_GLOBAL_VAR REAL* KW_RESTRICT powers,
+                               KW_GLOBAL_VAR REAL* KW_RESTRICT mBar,
+                               KW_GLOBAL_VAR REAL* KW_RESTRICT mInverseBar,
+                               KW_GLOBAL_VAR REAL* KW_RESTRICT omegaBar,
+                               KW_GLOBAL_VAR REAL* KW_RESTRICT work,
+                               KW_GLOBAL_VAR int* KW_RESTRICT cellBlock,
+                               int cellCount,
+                               int d,
+                               int squarings,
+                               int T) {
+    KW_LOCAL_MEM REAL sA[MTBD_TILE_SHARED];
+    KW_LOCAL_MEM REAL sB[MTBD_TILE_SHARED];
+    const int z = KW_LOCAL_ID_2;
+    const int cell = KW_GROUP_ID_0 * KW_LOCAL_SIZE_2 + z;
+    if (cell >= cellCount) return;
+    const int tx = KW_LOCAL_ID_0;
+    const int ty = KW_LOCAL_ID_1;
+    const int dd = d * d;
+    enum { CB, SB, XB, TB, P1CB, P1TB, Y4B, BC2B, BT2B, YB, Y2B, Y3B, U, V, Q, BC2, BT2, XS, Y, Y2, Y3, Y4, P1C, P1T, ODD, X };
+    static const int steps[] = {
+        MTBD_CA_STEP(2, XB, SB, ODD), MTBD_CA_STEP(1, TB, X, SB), MTBD_CA_STEP(2, P1CB, CB, Y4), MTBD_CA_STEP(1, Y4B, P1C, CB),
+        MTBD_CA_STEP(2, BC2B, P1CB, Y4), MTBD_CA_STEP(1, U, BC2, P1CB), MTBD_CA_STEP(2, P1TB, TB, Y4), MTBD_CA_STEP(1, V, P1T, TB),
+        MTBD_CA_STEP(2, BT2B, P1TB, Y4), MTBD_CA_STEP(1, Q, BT2, P1TB),
+        MTBD_CA_STEP(2, U, Y4B, Y2), MTBD_CA_STEP(1, V, Y2, Y4B), MTBD_CA_STEP(2, Q, Y3B, Y), MTBD_CA_STEP(1, SB, Y2, Y3B),
+        MTBD_CA_STEP(2, U, Y2B, Y), MTBD_CA_STEP(1, V, Y, Y2B),
+        MTBD_CA_STEP(2, U, YB, X), MTBD_CA_STEP(1, V, X, YB)
+    };
+    KW_GLOBAL_VAR REAL* stored = powers + (cell * MTBD_CELL_POWERS(squarings) - Y) * dd;
+    KW_GLOBAL_VAR REAL* slot = work + cell * MTBD_CELL_WORK_SLOTS * dd;
+    KW_GLOBAL_VAR REAL* x = omega + cell * dd;
+    REAL factor = (REAL) 1.0;
+    if (squarings > 0) {
+        KW_GLOBAL_VAR REAL* source = x;
+        x = slot + XS * dd;
+        for (int i = 0; i < squarings; i++) factor *= 0.5;
+        MTBD_TILE_ELEMENTS(at) {
+            x[at] = factor * source[at];
+        }
+        KW_LOCAL_FENCE;
+    }
+
+    const int node = cell + cellBlock[cell];
+    KW_GLOBAL_VAR REAL* forwardIn = mBar + node * dd;
+    KW_GLOBAL_VAR REAL* inverseIn = mInverseBar + node * dd;
+    for (int i = squarings - 1; i >= 0; i--) {
+        for (int side = 0; side < 2; side++) {
+            KW_GLOBAL_VAR REAL* in = i < squarings - 1 ? slot + side * dd : side == 0 ? forwardIn : inverseIn;
+            KW_GLOBAL_VAR REAL* before = stored + (Y + 7 + 2 * i + side) * dd;
+            MTBD_CA_FORM_GEMM(2, slot + U * dd, in, before);
+            MTBD_CA_FORM_GEMM(1, slot + V * dd, before, in);
+            MTBD_TILE_ELEMENTS(at) {
+                MTBD_TABLE_SLOT(side) = MTBD_TABLE_SLOT(U) + MTBD_TABLE_SLOT(V);
+            }
+            KW_LOCAL_FENCE;
+        }
+    }
+    if (squarings > 0) {
+        forwardIn = slot;
+        inverseIn = slot + dd;
+    }
+
+    for (int row = ty; row < d; row += T) {
+        for (int col = tx; col < d; col += T) {
+            const int at = row * d + col;
+            const REAL e = forwardIn[at];
+            const REAL f = inverseIn[at];
+            const REAL y = stored[Y * dd + at];
+            const REAL y2 = stored[Y2 * dd + at];
+            MTBD_TABLE_SLOT(CB) = e + f;
+            MTBD_TABLE_SLOT(SB) = e - f;
+            MTBD_TABLE_SLOT(BC2) = (row == col ? MTBD_POLY_C8 : (REAL) 0.0) + MTBD_POLY_C9 * y + MTBD_POLY_C10 * y2;
+            MTBD_TABLE_SLOT(BT2) = (row == col ? MTBD_POLY_T8 : (REAL) 0.0) + MTBD_POLY_T9 * y + MTBD_POLY_T10 * y2;
+        }
+    }
+    KW_LOCAL_FENCE;
+
+    int step = 0;
+    for (int run = 0; run < 4; run++) {
+        const int end = run == 0 ? 10 : run == 1 ? 14 : run == 2 ? 16 : 18;
+        for (; step < end; step++) {
+            const int code = steps[step];
+            const int a = (code >> 6) & 63;
+            const int b = (code >> 12) & 63;
+            MTBD_CA_FORM_GEMM(code >> 18, slot + (code & 63) * dd, a == X ? x : (a >= Y ? stored : slot) + a * dd,
+                              b == X ? x : (b >= Y ? stored : slot) + b * dd);
+        }
+        if (run == 0) {
+            MTBD_TILE_ELEMENTS(at) {
+                const REAL even = MTBD_TABLE_SLOT(CB);
+                const REAL evenBlock = MTBD_TABLE_SLOT(P1CB);
+                const REAL evenTop = MTBD_TABLE_SLOT(BC2B);
+                const REAL oddValue = MTBD_TABLE_SLOT(TB);
+                const REAL oddBlock = MTBD_TABLE_SLOT(P1TB);
+                const REAL oddTop = MTBD_TABLE_SLOT(BT2B);
+                MTBD_TABLE_SLOT(Y4B) += MTBD_TABLE_SLOT(U) + MTBD_TABLE_SLOT(V) + MTBD_TABLE_SLOT(Q);
+                MTBD_TABLE_SLOT(YB) = MTBD_POLY_C1 * even + MTBD_POLY_C5 * evenBlock + MTBD_POLY_C9 * evenTop
+                                      + MTBD_POLY_T1 * oddValue + MTBD_POLY_T5 * oddBlock + MTBD_POLY_T9 * oddTop;
+                MTBD_TABLE_SLOT(Y2B) = MTBD_POLY_C2 * even + MTBD_POLY_C6 * evenBlock + MTBD_POLY_C10 * evenTop
+                                       + MTBD_POLY_T2 * oddValue + MTBD_POLY_T6 * oddBlock + MTBD_POLY_T10 * oddTop;
+                MTBD_TABLE_SLOT(Y3B) = MTBD_POLY_C3 * even + MTBD_POLY_C7 * evenBlock
+                                       + MTBD_POLY_T3 * oddValue + MTBD_POLY_T7 * oddBlock;
+            }
+        } else if (run == 1) {
+            MTBD_TILE_ELEMENTS(at) {
+                MTBD_TABLE_SLOT(Y2B) += MTBD_TABLE_SLOT(U) + MTBD_TABLE_SLOT(V) + MTBD_TABLE_SLOT(Q);
+            }
+        } else if (run == 2) {
+            MTBD_TILE_ELEMENTS(at) {
+                MTBD_TABLE_SLOT(YB) += MTBD_TABLE_SLOT(SB) + MTBD_TABLE_SLOT(U) + MTBD_TABLE_SLOT(V);
+            }
+        } else {
+            KW_GLOBAL_VAR REAL* out = omegaBar + cell * dd;
+            MTBD_TILE_ELEMENTS(at) {
+                out[at] = factor * (MTBD_TABLE_SLOT(XB) + MTBD_TABLE_SLOT(U) + MTBD_TABLE_SLOT(V));
+            }
+        }
+        KW_LOCAL_FENCE;
+    }
+}
+
+KW_GLOBAL_KERNEL void MTBD_BOUNDS_TILE
+kernelMtbdMagnusGrad(KW_GLOBAL_VAR REAL* KW_RESTRICT gaussA,
+                     KW_GLOBAL_VAR REAL* KW_RESTRICT omegaBar,
+                     KW_GLOBAL_VAR REAL* KW_RESTRICT gaussBar,
+                     KW_GLOBAL_VAR REAL* KW_RESTRICT blockH,
+                     KW_GLOBAL_VAR int* KW_RESTRICT cellBlock,
+                     KW_GLOBAL_VAR REAL* KW_RESTRICT work,
+                     int cellCount,
+                     int d,
+                     int points,
+                     int T) {
+    KW_LOCAL_MEM REAL sA[MTBD_TILE_SHARED];
+    KW_LOCAL_MEM REAL sB[MTBD_TILE_SHARED];
+    const int z = KW_LOCAL_ID_2;
+    const int cell = KW_GROUP_ID_0 * KW_LOCAL_SIZE_2 + z;
+    if (cell >= cellCount) return;
+    const int tx = KW_LOCAL_ID_0;
+    const int ty = KW_LOCAL_ID_1;
+    const int dd = d * d;
+    const REAL over12 = 1.0 / 12.0;
+    const REAL over60 = 1.0 / 60.0;
+    const REAL over240 = 1.0 / 240.0;
+    enum { U, V, W, Z, AL1, AL2, AL3, R, P, Q, AL1B, AL2B, AL3B, CB, BAR, A0, A1 };
+    static const int steps[] = {
+        MTBD_CA_STEP(0, U, AL1, AL2), MTBD_CA_STEP(0, V, AL2, AL1),
+        MTBD_CA_STEP(0, U, AL1, R), MTBD_CA_STEP(0, V, R, AL1),
+        MTBD_CA_STEP(2, U, BAR, Q), MTBD_CA_STEP(1, V, Q, BAR), MTBD_CA_STEP(1, W, P, BAR), MTBD_CA_STEP(2, Z, BAR, P),
+        MTBD_CA_STEP(2, U, AL2B, R), MTBD_CA_STEP(1, V, R, AL2B), MTBD_CA_STEP(1, W, AL1, AL2B), MTBD_CA_STEP(2, Z, AL2B, AL1),
+        MTBD_CA_STEP(2, U, CB, AL2), MTBD_CA_STEP(1, V, AL2, CB), MTBD_CA_STEP(1, W, AL1, CB), MTBD_CA_STEP(2, Z, CB, AL1),
+        MTBD_CA_STEP(2, U, BAR, A0), MTBD_CA_STEP(1, V, A0, BAR), MTBD_CA_STEP(1, W, A1, BAR), MTBD_CA_STEP(2, Z, BAR, A1)
+    };
+    const REAL h = blockH[cellBlock[cell]];
+    const REAL s2 = MTBD_ROOT_15 * h / 3.0;
+    const REAL s3 = 10.0 * h / 3.0;
+    KW_GLOBAL_VAR REAL* bar = omegaBar + cell * dd;
+    KW_GLOBAL_VAR REAL* gauss = gaussA + (cell * points - A0) * dd;
+    KW_GLOBAL_VAR REAL* slot = work + cell * MTBD_CELL_WORK_SLOTS * dd;
+    for (int run = points == 2 ? 5 : 0; run < (points == 2 ? 6 : 5); run++) {
+        if (run == 0) {
+            MTBD_TILE_ELEMENTS(at) {
+                const REAL first = gauss[A0 * dd + at];
+                const REAL middle = gauss[(A0 + 1) * dd + at];
+                const REAL last = gauss[(A0 + 2) * dd + at];
+                MTBD_TABLE_SLOT(AL1) = h * middle;
+                MTBD_TABLE_SLOT(AL2) = s2 * (last - first);
+                MTBD_TABLE_SLOT(AL3) = s3 * (last - 2.0 * middle + first);
+            }
+            KW_LOCAL_FENCE;
+        } else if (run == 1) {
+            MTBD_TILE_ELEMENTS(at) {
+                const REAL commutator = MTBD_TABLE_SLOT(U) - MTBD_TABLE_SLOT(V);
+                const REAL third = MTBD_TABLE_SLOT(AL3);
+                MTBD_TABLE_SLOT(R) = 2.0 * third + commutator;
+                MTBD_TABLE_SLOT(P) = -20.0 * MTBD_TABLE_SLOT(AL1) - third + commutator;
+            }
+            KW_LOCAL_FENCE;
+        } else if (run == 2) {
+            MTBD_TILE_ELEMENTS(at) {
+                MTBD_TABLE_SLOT(Q) = MTBD_TABLE_SLOT(AL2) - over60 * (MTBD_TABLE_SLOT(U) - MTBD_TABLE_SLOT(V));
+            }
+            KW_LOCAL_FENCE;
+        } else if (run == 3) {
+            MTBD_TILE_ELEMENTS(at) {
+                const REAL value = bar[at];
+                const REAL pBar = over240 * (MTBD_TABLE_SLOT(U) - MTBD_TABLE_SLOT(V));
+                MTBD_TABLE_SLOT(AL1B) = value - 20.0 * pBar;
+                MTBD_TABLE_SLOT(AL3B) = over12 * value - pBar;
+                MTBD_TABLE_SLOT(CB) = pBar;
+                MTBD_TABLE_SLOT(AL2B) = over240 * (MTBD_TABLE_SLOT(W) - MTBD_TABLE_SLOT(Z));
+            }
+            KW_LOCAL_FENCE;
+        } else if (run == 4) {
+            MTBD_TILE_ELEMENTS(at) {
+                const REAL rBar = -over60 * (MTBD_TABLE_SLOT(W) - MTBD_TABLE_SLOT(Z));
+                MTBD_TABLE_SLOT(AL1B) -= over60 * (MTBD_TABLE_SLOT(U) - MTBD_TABLE_SLOT(V));
+                MTBD_TABLE_SLOT(AL3B) += 2.0 * rBar;
+                MTBD_TABLE_SLOT(CB) += rBar;
+            }
+            KW_LOCAL_FENCE;
+        }
+        const int end = run < 2 ? 2 * run + 2 : 4 * run;
+        for (int step = run < 2 ? 2 * run : 4 * run - 4; step < end; step++) {
+            const int code = steps[step];
+            const int a = (code >> 6) & 63;
+            const int b = (code >> 12) & 63;
+            MTBD_CA_FORM_GEMM(code >> 18, slot + (code & 63) * dd, a == BAR ? bar : (a >= A0 ? gauss : slot) + a * dd,
+                              b == BAR ? bar : (b >= A0 ? gauss : slot) + b * dd);
+        }
+    }
+    KW_GLOBAL_VAR REAL* out = gaussBar + cell * points * dd;
+    if (points == 2) {
+        const REAL half = 0.5 * h;
+        const REAL kappa = MTBD_ROOT_3 * h * h / 12.0;
+        MTBD_TILE_ELEMENTS(at) {
+            const REAL linear = half * bar[at];
+            out[at] = linear + kappa * (MTBD_TABLE_SLOT(W) - MTBD_TABLE_SLOT(Z));
+            out[dd + at] = linear + kappa * (MTBD_TABLE_SLOT(U) - MTBD_TABLE_SLOT(V));
+        }
+    } else {
+        MTBD_TILE_ELEMENTS(at) {
+            const REAL b1 = MTBD_TABLE_SLOT(AL1B) + MTBD_TABLE_SLOT(U) - MTBD_TABLE_SLOT(V);
+            const REAL b2 = MTBD_TABLE_SLOT(AL2B) + MTBD_TABLE_SLOT(W) - MTBD_TABLE_SLOT(Z);
+            const REAL b3 = s3 * MTBD_TABLE_SLOT(AL3B);
+            out[at] = b3 - s2 * b2;
+            out[dd + at] = h * b1 - 2.0 * b3;
+            out[2 * dd + at] = s2 * b2 + b3;
+        }
+    }
+}
+
+KW_GLOBAL_KERNEL void kernelMtbdSinkCalls(KW_GLOBAL_VAR REAL* KW_RESTRICT epoch,
+                                          KW_GLOBAL_VAR int* KW_RESTRICT sinkInfo,
+                                          KW_GLOBAL_VAR REAL* KW_RESTRICT aBar,
+                                          KW_GLOBAL_VAR REAL* KW_RESTRICT aSlopeBar,
+                                          KW_GLOBAL_VAR REAL* KW_RESTRICT gaussBar,
+                                          KW_GLOBAL_VAR REAL* KW_RESTRICT nodeE,
+                                          KW_GLOBAL_VAR REAL* KW_RESTRICT nodeSlope,
+                                          KW_GLOBAL_VAR REAL* KW_RESTRICT gaussE,
+                                          KW_GLOBAL_VAR REAL* KW_RESTRICT terms,
+                                          KW_GLOBAL_VAR REAL* KW_RESTRICT cotangent,
+                                          KW_GLOBAL_VAR REAL* KW_RESTRICT source,
+                                          KW_GLOBAL_VAR REAL* KW_RESTRICT pointSources,
+                                          KW_GLOBAL_VAR REAL* KW_RESTRICT slopeSources,
+                                          int clear,
+                                          int nodeCount,
+                                          int d,
+                                          int derivatives,
+                                          int cladogenetic) {
+    const int t = KW_LOCAL_ID_0;
+    KW_GLOBAL_VAR const int* record = sinkInfo + MTBD_SINK_INTS * KW_GROUP_ID_0;
+    const int slot = KW_LOCAL_ID_1;
+    if (slot >= record[1]) return;
+    const int at = record[0] + slot;
+    const int kind = record[3];
+    if (kind >= 2) {
+        if (clear & (kind - 1)) {
+            if (kind == 2) pointSources[at * d + t] = (REAL) 0.0;
+            else slopeSources[at * d + t] = (REAL) 0.0;
+        }
+        return;
+    }
+    const int dd = d * d;
+    KW_GLOBAL_VAR const REAL* rates = epoch + record[2] * (5 * d + 4 * dd);
+    KW_GLOBAL_VAR const REAL* a0 = rates + 5 * d + 2 * dd;
+    KW_GLOBAL_VAR const REAL* r = rates + 5 * d + 3 * dd;
+    const int isNode = kind == 0;
+    const int read = isNode ? at : nodeCount + at;
+    KW_GLOBAL_VAR const REAL* adjoint = (isNode ? aBar : gaussBar) + at * dd;
+    KW_GLOBAL_VAR const REAL* e = (isNode ? nodeE : gaussE) + at * d;
+    const int slopes = isNode && derivatives == 2;
+    KW_GLOBAL_VAR const REAL* x = aSlopeBar + at * dd;
+    KW_GLOBAL_VAR REAL* c = cotangent + at * d;
+    REAL w = (REAL) 0.0;
+    if (slopes) {
+        if (cladogenetic) {
+            for (int i = 0; i < d; i++) {
+                FMA(r[i * d + t], x[i * d + i], w);
+                FMA(x[t * d + i], r[t * d + i], w);
+            }
+        } else {
+            w = 2.0 * rates[t] * x[t * d + t];
+        }
+        c[t] = w;
+    }
+    KW_LOCAL_FENCE;
+    REAL sum = (REAL) 0.0;
+    if (cladogenetic) {
+        for (int i = 0; i < d; i++) {
+            FMA(r[i * d + t], adjoint[i * d + i], sum);
+            FMA(adjoint[t * d + i], r[t * d + i], sum);
+        }
+        if (slopes) {
+            REAL shift = (REAL) 0.0;
+            for (int j = 0; j < d; j++) {
+                const REAL ej = e[j];
+                FMA(ej, r[t * d + j], shift);
+                FMA((a0[j * d + t] + ej * r[j * d + t]), c[j], sum);
+            }
+            FMA(shift, w, sum);
+        }
+        source[read * d + t] = sum;
+        return;
+    }
+    const REAL birth = rates[t];
+    const REAL daa = adjoint[t * d + t];
+    const REAL ea = e[t];
+    REAL term = daa * (ea - (REAL) 1.0) + ea * daa;
+    sum = 2.0 * birth * daa;
+    if (slopes) {
+        const REAL xaa = x[t * d + t];
+        FMA((2.0 * birth * ea), w, sum);
+        for (int j = 0; j < d; j++) FMA(a0[j * d + t], c[j], sum);
+        term += 2.0 * nodeSlope[at * d + t] * xaa + w * (ea * ea - ea);
+    }
+    terms[read * d + t] = term;
+    source[read * d + t] = sum;
+}
+
+KW_GLOBAL_KERNEL void MTBD_BOUNDS_DEPOSIT
+kernelMtbdSinkDeposit(KW_GLOBAL_VAR REAL* KW_RESTRICT source,
+                      KW_GLOBAL_VAR int* KW_RESTRICT readRows,
+                      KW_GLOBAL_VAR REAL* KW_RESTRICT readWeights,
+                      KW_GLOBAL_VAR int* KW_RESTRICT sinkChunks,
+                      KW_GLOBAL_VAR REAL* KW_RESTRICT pointSources,
+                      KW_GLOBAL_VAR REAL* KW_RESTRICT slopeSources,
+                      int color,
+                      int chunkCount,
+                      int nodeCount,
+                      int d) {
+    const int t = KW_LOCAL_ID_0;
+    const int chunk = 2 * KW_GROUP_ID_0 + color;
+    if (chunk >= chunkCount) return;
+    KW_GLOBAL_VAR const int* range = sinkChunks + 4 * chunk;
+    const int nodes = range[1];
+    const int total = nodes + range[3];
+    const int gaussFrom = nodeCount + range[2] - nodes;
+    const int slots = KW_LOCAL_SIZE_1;
+    if (slots > 1) {
+        const int slot = KW_LOCAL_ID_1;
+        int r0 = -1, r1 = -1, r2 = -1, r3 = -1;
+        REAL a0 = (REAL) 0.0, a1 = (REAL) 0.0, a2 = (REAL) 0.0, a3 = (REAL) 0.0;
+        for (int i = slot; i < total; i += slots) {
+            const int read = i < nodes ? range[0] + i : gaussFrom + i;
+            KW_GLOBAL_VAR const int* rows = readRows + 4 * read;
+            KW_GLOBAL_VAR const REAL* weights = readWeights + 4 * read;
+            if (rows[0] > r0) r0 = rows[0];
+            if (rows[1] > r1) r1 = rows[1];
+            if (rows[2] > r2) r2 = rows[2];
+            if (rows[3] > r3) r3 = rows[3];
+            const REAL value = source[read * d + t];
+            FMA(weights[0], value, a0);
+            FMA(weights[1], value, a1);
+            FMA(weights[2], value, a2);
+            FMA(weights[3], value, a3);
+        }
+        for (int s = 0; s < slots; s++) {
+            if (s == slot) {
+                if (r0 >= 0) pointSources[r0 * d + t] += a0;
+                if (r1 >= 0) pointSources[r1 * d + t] += a1;
+                if (r2 >= 0) slopeSources[r2 * d + t] += a2;
+                if (r3 >= 0) slopeSources[r3 * d + t] += a3;
+            }
+            KW_LOCAL_FENCE;
+        }
+        return;
+    }
+    for (int i = 0; i < total; i++) {
+        const int read = i < nodes ? range[0] + i : gaussFrom + i;
+        KW_GLOBAL_VAR const int* rows = readRows + 4 * read;
+        KW_GLOBAL_VAR const REAL* weights = readWeights + 4 * read;
+        const REAL value = source[read * d + t];
+        const int at0 = rows[0] * d + t;
+        if (rows[1] < 0) {
+            FMA(weights[0], value, pointSources[at0]);
+            continue;
+        }
+        const int at1 = rows[1] * d + t;
+        const int at2 = (rows[2] >= 0 ? rows[2] : rows[0]) * d + t;
+        const int at3 = (rows[3] >= 0 ? rows[3] : rows[1]) * d + t;
+        REAL point0 = pointSources[at0];
+        REAL point1 = pointSources[at1];
+        REAL slope0 = slopeSources[at2];
+        REAL slope1 = slopeSources[at3];
+        FMA(weights[0], value, point0);
+        FMA(weights[1], value, point1);
+        FMA(weights[2], value, slope0);
+        FMA(weights[3], value, slope1);
+        pointSources[at0] = point0;
+        pointSources[at1] = point1;
+        slopeSources[at2] = slope0;
+        slopeSources[at3] = slope1;
+    }
+}
+
+KW_GLOBAL_KERNEL void kernelMtbdSinkSums(KW_GLOBAL_VAR REAL* KW_RESTRICT aBar,
+                                         KW_GLOBAL_VAR REAL* KW_RESTRICT aSlopeBar,
+                                         KW_GLOBAL_VAR REAL* KW_RESTRICT gaussBar,
+                                         KW_GLOBAL_VAR REAL* KW_RESTRICT nodeE,
+                                         KW_GLOBAL_VAR REAL* KW_RESTRICT nodeSlope,
+                                         KW_GLOBAL_VAR REAL* KW_RESTRICT gaussE,
+                                         KW_GLOBAL_VAR REAL* KW_RESTRICT terms,
+                                         KW_GLOBAL_VAR REAL* KW_RESTRICT cotangent,
+                                         KW_GLOBAL_VAR int* KW_RESTRICT sinkChunks,
+                                         KW_GLOBAL_VAR REAL* KW_RESTRICT sums,
+                                         int chunkCount,
+                                         int threads,
+                                         int entries,
+                                         int nodeCount,
+                                         int d,
+                                         int derivatives,
+                                         int cladogenetic) {
+    const int at = KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0;
+    const int chunk = at / threads;
+    if (chunk >= chunkCount) return;
+    const int k = at - chunk * threads;
+    KW_GLOBAL_VAR const int* range = sinkChunks + 4 * chunk;
+    const int firstNode = range[0];
+    const int nodes = range[1];
+    const int firstGauss = range[2];
+    const int gauss = range[3];
+    const int dd = d * d;
+    KW_GLOBAL_VAR REAL* out = sums + chunk * entries;
+    const int slopeK = k - dd - (cladogenetic ? 0 : d);
+    REAL acc = (REAL) 0.0;
+    if (slopeK >= dd) {
+        const int a = slopeK - dd;
+        for (int i = firstNode; i < firstNode + nodes; i++) {
+            FMA(cotangent[i * d + a], ((REAL) 1.0 - nodeE[i * d + a]), acc);
+        }
+        out[entries - d + a] = acc;
+        return;
+    }
+    if (slopeK >= 0) {
+        const int a = slopeK / d;
+        const int b = slopeK - a * d;
+        for (int i = firstNode; i < firstNode + nodes; i++) {
+            const REAL ea = nodeE[i * d + a];
+            const REAL eb = nodeE[i * d + b];
+            FMA(cotangent[i * d + a], (a == b ? ea : eb - ea), acc);
+        }
+        out[entries - d - dd + slopeK] = acc;
+        return;
+    }
+    if (k >= dd) {
+        const int a = k - dd;
+        for (int i = firstNode; i < firstNode + nodes; i++) acc += terms[i * d + a];
+        const int from = nodeCount + firstGauss;
+        for (int i = from; i < from + gauss; i++) acc += terms[i * d + a];
+        out[k] = acc;
+        return;
+    }
+    if (!cladogenetic) {
+        for (int i = firstNode; i < firstNode + nodes; i++) acc += aBar[i * dd + k];
+        for (int i = firstGauss; i < firstGauss + gauss; i++) acc += gaussBar[i * dd + k];
+        out[k] = acc;
+        return;
+    }
+    const int a = k / d;
+    const int b = k - a * d;
+    REAL combined = (REAL) 0.0;
+    for (int i = firstNode; i < firstNode + nodes; i++) {
+        const REAL entry = aBar[i * dd + k];
+        const REAL ea = nodeE[i * d + a];
+        const REAL ebm = nodeE[i * d + b] - (REAL) 1.0;
+        acc += entry;
+        FMA(aBar[i * dd + a * d + a], ebm, combined);
+        FMA(ea, entry, combined);
+        if (derivatives == 2) {
+            FMA(aSlopeBar[i * dd + a * d + a], nodeSlope[i * d + b], combined);
+            FMA(nodeSlope[i * d + a], aSlopeBar[i * dd + k], combined);
+            FMA((cotangent[i * d + a] * ea), ebm, combined);
+        }
+    }
+    for (int i = firstGauss; i < firstGauss + gauss; i++) {
+        const REAL entry = gaussBar[i * dd + k];
+        acc += entry;
+        FMA(gaussBar[i * dd + a * d + a], (gaussE[i * d + b] - (REAL) 1.0), combined);
+        FMA(gaussE[i * d + a], entry, combined);
+    }
+    out[k] = acc;
+    out[dd + k] = combined;
+}
+
+KW_GLOBAL_KERNEL void kernelMtbdSinkTotals(KW_GLOBAL_VAR REAL* KW_RESTRICT sums,
+                                           KW_GLOBAL_VAR REAL* KW_RESTRICT epochSums,
+                                           KW_GLOBAL_VAR int* KW_RESTRICT epochChunks,
+                                           int entries,
+                                           int epochs) {
+    const int at = KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0;
+    const int e = at / entries;
+    if (e >= epochs) return;
+    const int k = at - e * entries;
+    REAL acc = (REAL) 0.0;
+    for (int chunk = epochChunks[e]; chunk < epochChunks[e + 1]; chunk++) acc += sums[chunk * entries + k];
+    epochSums[at] = acc;
+}
+
+#define MTBD_COSTATE_SHARED 272
+
+KW_DEVICE_FUNC REAL mtbdCostateProduct(KW_GLOBAL_VAR REAL* a0, KW_GLOBAL_VAR REAL* r, KW_GLOBAL_VAR REAL* e,
+                                       KW_LOCAL_VAR REAL* u, REAL diagonal, int d, int i, int cladogenetic) {
+    REAL acc = (REAL) 0.0;
+    if (cladogenetic) {
+        for (int j = 0; j < d; j++) {
+            REAL c = a0[j * d + i];
+            FMA(e[j], r[j * d + i], c);
+            const REAL c1 = j == i ? diagonal : c;
+            FMA(c1, u[j], acc);
+        }
+    } else {
+        for (int j = 0; j < d; j++) {
+            const REAL c = j == i ? diagonal : a0[j * d + i];
+            FMA(c, u[j], acc);
+        }
+    }
+    return acc;
+}
+
+KW_GLOBAL_KERNEL void kernelMtbdStepStages(KW_GLOBAL_VAR REAL* KW_RESTRICT eGrid,
+                                           KW_GLOBAL_VAR REAL* KW_RESTRICT epoch,
+                                           KW_GLOBAL_VAR int* KW_RESTRICT stepInfo,
+                                           KW_GLOBAL_VAR REAL* KW_RESTRICT stepH,
+                                           KW_GLOBAL_VAR REAL* KW_RESTRICT stepE,
+                                           KW_GLOBAL_VAR REAL* KW_RESTRICT stepShift,
+                                           int stepCount,
+                                           int d,
+                                           int cladogenetic) {
+    const int i = KW_LOCAL_ID_0;
+    const int row = KW_GROUP_ID_0 * KW_LOCAL_SIZE_1 + KW_LOCAL_ID_1;
+    if (row >= 3 * stepCount) return;
+    const int step = row / 3;
+    const int stage = row - 3 * step;
+    const int lower = step * d + i;
+    REAL value;
+    if (stage == 1) {
+        const int slopes = (stepCount + 1) * d;
+        const int boundary = stepInfo[2 * step + 3];
+        const int upperRow = boundary >= 0 ? boundary : step + 1;
+        value = 0.5 * (eGrid[lower] + eGrid[lower + d])
+                + 0.125 * stepH[step] * (eGrid[slopes + lower] - eGrid[slopes + upperRow * d + i]);
+    } else {
+        value = eGrid[stage == 0 ? lower + d : lower];
+    }
+    stepE[row * d + i] = value;
+    KW_LOCAL_FENCE;
+    KW_GLOBAL_VAR REAL* rates = epoch + stepInfo[2 * step] * MTBD_EPOCH_LENGTH(d);
+    if (cladogenetic) {
+        KW_GLOBAL_VAR REAL* rRow = rates + 5 * d + 3 * d * d + i * d;
+        REAL shift = (REAL) 0.0;
+        for (int k = 0; k < d; k++) {
+            FMA(stepE[row * d + k], rRow[k], shift);
+        }
+        stepShift[row * d + i] = value * rRow[i] + shift - rates[2 * d + i];
+    } else {
+        stepShift[row * d + i] = 2.0 * rates[i] * value - rates[2 * d + i];
+    }
+}
+
+KW_GLOBAL_KERNEL void kernelMtbdCostateFlush(KW_GLOBAL_VAR int* KW_RESTRICT stepInfo,
+                                             KW_GLOBAL_VAR REAL* KW_RESTRICT epoch,
+                                             KW_GLOBAL_VAR REAL* KW_RESTRICT eGrid,
+                                             KW_GLOBAL_VAR REAL* KW_RESTRICT pointSources,
+                                             KW_GLOBAL_VAR REAL* KW_RESTRICT slopeSources,
+                                             int nodeCount,
+                                             int pointActive,
+                                             int d,
+                                             int cladogenetic) {
+    const int i = KW_LOCAL_ID_0;
+    const int node = KW_GROUP_ID_0 * KW_LOCAL_SIZE_1 + KW_LOCAL_ID_1;
+    if (node >= nodeCount) return;
+    KW_GLOBAL_VAR REAL* e = eGrid + node * d;
+    const int boundary = stepInfo[2 * node + 1];
+    REAL acc = pointActive ? pointSources[node * d + i] : (REAL) 0.0;
+    for (int pass = 0; pass < (boundary >= 0 ? 2 : 1); pass++) {
+        KW_GLOBAL_VAR REAL* rates = epoch + (pass == 0 ? stepInfo[2 * node] : stepInfo[2 * node - 2]) * MTBD_EPOCH_LENGTH(d);
+        KW_GLOBAL_VAR REAL* a0 = rates + 5 * d + 2 * d * d;
+        KW_GLOBAL_VAR REAL* r = a0 + d * d;
+        KW_GLOBAL_VAR REAL* row = slopeSources + (pass == 0 ? node : boundary) * d;
+        REAL diagonal;
+        if (cladogenetic) {
+            diagonal = (REAL) 0.0;
+            for (int k = 0; k < d; k++) {
+                REAL c = a0[k * d + i];
+                FMA(e[k], r[k * d + i], c);
+                FMA(c, row[k], acc);
+                FMA(e[k], r[i * d + k], diagonal);
+            }
+        } else {
+            diagonal = 2.0 * rates[i] * e[i];
+            for (int k = 0; k < d; k++) {
+                FMA(a0[k * d + i], row[k], acc);
+            }
+        }
+        FMA(diagonal, row[i], acc);
+    }
+    pointSources[node * d + i] = acc;
+}
+
+KW_GLOBAL_KERNEL void kernelMtbdCostateSegments(KW_GLOBAL_VAR REAL* KW_RESTRICT stepE,
+                                                KW_GLOBAL_VAR REAL* KW_RESTRICT stepShift,
+                                                KW_GLOBAL_VAR REAL* KW_RESTRICT stepH,
+                                                KW_GLOBAL_VAR REAL* KW_RESTRICT epoch,
+                                                KW_GLOBAL_VAR REAL* KW_RESTRICT pointSources,
+                                                KW_GLOBAL_VAR int* KW_RESTRICT segments,
+                                                KW_GLOBAL_VAR REAL* KW_RESTRICT q,
+                                                int d,
+                                                int cladogenetic) {
+    KW_LOCAL_MEM REAL sU[MTBD_COSTATE_SHARED];
+    const int i = KW_LOCAL_ID_0;
+    const int column = KW_GROUP_ID_1 * KW_LOCAL_SIZE_1 + KW_LOCAL_ID_1;
+    if (column > d) return;
+    const int segment = KW_GROUP_ID_0;
+    const int first = segments[4 * segment];
+    const int count = segments[4 * segment + 1];
+    KW_GLOBAL_VAR REAL* a0 = epoch + segments[4 * segment + 2] * MTBD_EPOCH_LENGTH(d) + 5 * d + 2 * d * d;
+    KW_GLOBAL_VAR REAL* r = a0 + d * d;
+    REAL* u = sU + KW_LOCAL_ID_1 * (d | 1);
+    const int copies = KW_LOCAL_SIZE_1 * (d | 1);
+    int at = 0;
+    REAL y = column == i ? (REAL) 1.0 : (REAL) 0.0;
+    for (int step = first + count - 1; step >= first; step--) {
+        if (column == d) y += pointSources[(step + 1) * d + i];
+        at = copies - at;
+        u[at + i] = y;
+        KW_LOCAL_FENCE;
+        const REAL h = stepH[step];
+        if (h > (REAL) 0.0) {
+            const REAL half = 0.5 * h;
+            KW_GLOBAL_VAR REAL* e = stepE + 3 * step * d;
+            KW_GLOBAL_VAR REAL* diagonal = stepShift + 3 * step * d + i;
+            REAL k = mtbdCostateProduct(a0, r, e, u + at, diagonal[0], d, i, cladogenetic);
+            REAL sum = k;
+            at = copies - at;
+            u[at + i] = y + half * k;
+            KW_LOCAL_FENCE;
+            k = mtbdCostateProduct(a0, r, e + d, u + at, diagonal[d], d, i, cladogenetic);
+            sum += 2.0 * k;
+            at = copies - at;
+            u[at + i] = y + half * k;
+            KW_LOCAL_FENCE;
+            k = mtbdCostateProduct(a0, r, e + d, u + at, diagonal[d], d, i, cladogenetic);
+            sum += 2.0 * k;
+            at = copies - at;
+            u[at + i] = y + h * k;
+            KW_LOCAL_FENCE;
+            k = mtbdCostateProduct(a0, r, e + 2 * d, u + at, diagonal[2 * d], d, i, cladogenetic);
+            sum += k;
+            y += (1.0 / 6.0) * h * sum;
+        }
+    }
+    q[(segment * d + i) * (d + 1) + column] = y;
+}
+
+KW_GLOBAL_KERNEL void kernelMtbdCostateMerge(KW_GLOBAL_VAR REAL* KW_RESTRICT q,
+                                             KW_GLOBAL_VAR REAL* KW_RESTRICT prefix,
+                                             int groupSize,
+                                             int segmentCount,
+                                             int d) {
+    KW_LOCAL_MEM REAL sP[MTBD_COSTATE_SHARED];
+    const int i = KW_LOCAL_ID_0;
+    const int column = KW_GROUP_ID_1 * KW_LOCAL_SIZE_1 + KW_LOCAL_ID_1;
+    if (column > d) return;
+    const int first = KW_GROUP_ID_0 * groupSize;
+    const int end = first + groupSize < segmentCount ? first + groupSize : segmentCount;
+    REAL* p = sP + KW_LOCAL_ID_1 * (d | 1);
+    const int copies = KW_LOCAL_SIZE_1 * (d | 1);
+    int at = 0;
+    p[i] = column == i ? (REAL) 1.0 : (REAL) 0.0;
+    KW_LOCAL_FENCE;
+    for (int s = first; s < end; s++) {
+        KW_GLOBAL_VAR REAL* row = q + (s * d + i) * (d + 1);
+        REAL acc = column == d ? row[d] : (REAL) 0.0;
+        for (int c = 0; c < d; c++) {
+            FMA(row[c], p[at + c], acc);
+        }
+        prefix[(s * d + i) * (d + 1) + column] = acc;
+        at = copies - at;
+        p[at + i] = acc;
+        KW_LOCAL_FENCE;
+    }
+}
+
+KW_GLOBAL_KERNEL void kernelMtbdCostateScan(KW_GLOBAL_VAR REAL* KW_RESTRICT prefix,
+                                            KW_GLOBAL_VAR REAL* KW_RESTRICT y,
+                                            int groupSize,
+                                            int groupCount,
+                                            int d) {
+    KW_LOCAL_MEM REAL sY[2 * PADDED_STATE_COUNT];
+    const int i = KW_LOCAL_ID_0;
+    sY[i] = (REAL) 0.0;
+    KW_LOCAL_FENCE;
+    for (int g = 0; g < groupCount - 1; g++) {
+        KW_GLOBAL_VAR REAL* row = prefix + (((g + 1) * groupSize - 1) * d + i) * (d + 1);
+        const int from = (g & 1) * PADDED_STATE_COUNT;
+        REAL acc = row[d];
+        for (int c = 0; c < d; c++) {
+            FMA(row[c], sY[from + c], acc);
+        }
+        sY[PADDED_STATE_COUNT - from + i] = acc;
+        y[(g + 1) * d + i] = acc;
+        KW_LOCAL_FENCE;
+    }
+}
+
+KW_GLOBAL_KERNEL void kernelMtbdCostateStages(KW_GLOBAL_VAR REAL* KW_RESTRICT stepE,
+                                              KW_GLOBAL_VAR REAL* KW_RESTRICT stepShift,
+                                              KW_GLOBAL_VAR REAL* KW_RESTRICT stepH,
+                                              KW_GLOBAL_VAR REAL* KW_RESTRICT epoch,
+                                              KW_GLOBAL_VAR REAL* KW_RESTRICT pointSources,
+                                              KW_GLOBAL_VAR REAL* KW_RESTRICT slopeSources,
+                                              KW_GLOBAL_VAR int* KW_RESTRICT segments,
+                                              KW_GLOBAL_VAR REAL* KW_RESTRICT prefix,
+                                              KW_GLOBAL_VAR REAL* KW_RESTRICT y,
+                                              KW_GLOBAL_VAR REAL* KW_RESTRICT stepY,
+                                              int groupSize,
+                                              int slopeActive,
+                                              int d,
+                                              int cladogenetic) {
+    KW_LOCAL_MEM REAL sU[2 * PADDED_STATE_COUNT];
+    const int i = KW_LOCAL_ID_0;
+    const int segment = KW_GROUP_ID_0;
+    const int first = segments[4 * segment];
+    const int top = first + segments[4 * segment + 1] - 1;
+    const int topRow = segments[4 * segment + 3];
+    KW_GLOBAL_VAR REAL* a0 = epoch + segments[4 * segment + 2] * MTBD_EPOCH_LENGTH(d) + 5 * d + 2 * d * d;
+    KW_GLOBAL_VAR REAL* r = a0 + d * d;
+    int at = 0;
+    const int group = segment / groupSize;
+    REAL state = (REAL) 0.0;
+    if (segment > group * groupSize) {
+        KW_GLOBAL_VAR REAL* row = prefix + ((segment - 1) * d + i) * (d + 1);
+        state = row[d];
+        if (group > 0) {
+            for (int c = 0; c < d; c++) {
+                FMA(row[c], y[group * d + c], state);
+            }
+        }
+    } else if (group > 0) {
+        state = y[group * d + i];
+    }
+    for (int step = top; step >= first; step--) {
+        state += pointSources[(step + 1) * d + i];
+        at = PADDED_STATE_COUNT - at;
+        sU[at + i] = state;
+        KW_LOCAL_FENCE;
+        REAL z0 = (REAL) 0.0;
+        REAL z1 = (REAL) 0.0;
+        REAL z2 = (REAL) 0.0;
+        if (slopeActive) {
+            z2 = slopeSources[step * d + i];
+            if (step == top && topRow >= 0) z0 = slopeSources[topRow * d + i];
+        }
+        slopeSources[step * d + i] = (REAL) 0.0;
+        if (step == top && topRow >= 0) slopeSources[topRow * d + i] = (REAL) 0.0;
+        const REAL h = stepH[step];
+        if (h > (REAL) 0.0) {
+            const REAL half = 0.5 * h;
+            const REAL sixth = (1.0 / 6.0) * h;
+            KW_GLOBAL_VAR REAL* e = stepE + 3 * step * d;
+            KW_GLOBAL_VAR REAL* diagonal = stepShift + 3 * step * d + i;
+            FMA(sixth, state, z0);
+            REAL k = mtbdCostateProduct(a0, r, e, sU + at, diagonal[0], d, i, cladogenetic);
+            REAL sum = k;
+            REAL stage = state + half * k;
+            z1 = stage;
+            at = PADDED_STATE_COUNT - at;
+            sU[at + i] = stage;
+            KW_LOCAL_FENCE;
+            k = mtbdCostateProduct(a0, r, e + d, sU + at, diagonal[d], d, i, cladogenetic);
+            sum += 2.0 * k;
+            stage = state + half * k;
+            z1 = 2.0 * sixth * (z1 + stage);
+            at = PADDED_STATE_COUNT - at;
+            sU[at + i] = stage;
+            KW_LOCAL_FENCE;
+            k = mtbdCostateProduct(a0, r, e + d, sU + at, diagonal[d], d, i, cladogenetic);
+            sum += 2.0 * k;
+            stage = state + h * k;
+            FMA(sixth, stage, z2);
+            at = PADDED_STATE_COUNT - at;
+            sU[at + i] = stage;
+            KW_LOCAL_FENCE;
+            k = mtbdCostateProduct(a0, r, e + 2 * d, sU + at, diagonal[2 * d], d, i, cladogenetic);
+            sum += k;
+            state += sixth * sum;
+        }
+        KW_GLOBAL_VAR REAL* z = stepY + 3 * step * d + i;
+        z[0] = z0;
+        z[d] = z1;
+        z[2 * d] = z2;
+    }
+}
+
+KW_GLOBAL_KERNEL void kernelMtbdCostateRates(KW_GLOBAL_VAR REAL* KW_RESTRICT stepE,
+                                             KW_GLOBAL_VAR REAL* KW_RESTRICT stepY,
+                                             KW_GLOBAL_VAR int* KW_RESTRICT segments,
+                                             KW_GLOBAL_VAR REAL* KW_RESTRICT sums,
+                                             int segmentCount,
+                                             int entries,
+                                             int d) {
+    const int t = KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0;
+    if (t >= segmentCount * entries) return;
+    const int offDiagonal = d * (d - 1);
+    int kind = t / (segmentCount * d);
+    if (kind > 3) kind = 3;
+    int inKind = t - kind * segmentCount * d;
+    if (kind == 3 && inKind >= segmentCount * offDiagonal) {
+        kind = 4;
+        inKind -= segmentCount * offDiagonal;
+    }
+    const int width = kind < 3 ? d : offDiagonal;
+    const int segment = inKind / width;
+    const int at = inKind - segment * width;
+    const int a = kind < 3 ? at : at / (d - 1);
+    const int other = kind < 3 ? 0 : at - a * (d - 1);
+    const int b = other < a ? other : other + 1;
+    const int first = 3 * segments[4 * segment] * d;
+    const int end = first + 3 * segments[4 * segment + 1] * d;
+    REAL acc = (REAL) 0.0;
+    if (kind == 0) {
+        for (int row = first; row < end; row += d) {
+            const REAL ea = stepE[row + a];
+            acc += stepY[row + a] * (ea * ea - ea);
+        }
+    } else if (kind == 1) {
+        for (int row = first; row < end; row += d) {
+            acc += stepY[row + a] * ((REAL) 1.0 - stepE[row + a]);
+        }
+    } else if (kind == 2) {
+        for (int row = first; row < end; row += d) {
+            acc -= stepY[row + a] * stepE[row + a];
+        }
+    } else if (kind == 3) {
+        for (int row = first; row < end; row += d) {
+            acc += stepY[row + a] * (stepE[row + b] - stepE[row + a]);
+        }
+    } else {
+        for (int row = first; row < end; row += d) {
+            acc += stepY[row + a] * stepE[row + a] * (stepE[row + b] - (REAL) 1.0);
+        }
+    }
+    const int entry = kind < 3 ? kind * d + a : (kind == 3 ? 3 * d : 3 * d + offDiagonal) + at;
+    sums[entry * segmentCount + segment] = acc;
+}
+
+KW_GLOBAL_KERNEL void kernelMtbdCostateTotals(KW_GLOBAL_VAR REAL* KW_RESTRICT sums,
+                                              KW_GLOBAL_VAR int* KW_RESTRICT segments,
+                                              KW_GLOBAL_VAR REAL* KW_RESTRICT totals,
+                                              int segmentCount,
+                                              int entries,
+                                              int epochs) {
+    KW_LOCAL_MEM REAL sSum[16];
+    const int t = KW_GROUP_ID_0;
+    const int e = t / entries;
+    const int k = KW_LOCAL_ID_0;
+    KW_GLOBAL_VAR REAL* column = sums + (t - e * entries) * segmentCount;
+    REAL acc = (REAL) 0.0;
+    for (int s = k; s < segmentCount; s += 16) {
+        if (epochs == 1 || segments[4 * s + 2] == e) acc += column[s];
+    }
+    sSum[k] = acc;
+    KW_LOCAL_FENCE;
+    if (k == 0) {
+        for (int j = 1; j < 16; j++) acc += sSum[j];
+        totals[t] = acc;
+    }
+}
+
+#undef MTBD_BOUNDS_TILE
+#undef MTBD_BOUNDS_NODES_GRAD
+#undef MTBD_BOUNDS_PASS
+#undef MTBD_BOUNDS_DEPOSIT
+#undef MTBD_TILE_SHARED
+#undef MTBD_POLY_C0
+#undef MTBD_POLY_C1
+#undef MTBD_POLY_C2
+#undef MTBD_POLY_C3
+#undef MTBD_POLY_C4
+#undef MTBD_POLY_C5
+#undef MTBD_POLY_C6
+#undef MTBD_POLY_C7
+#undef MTBD_POLY_C8
+#undef MTBD_POLY_C9
+#undef MTBD_POLY_C10
+#undef MTBD_POLY_T0
+#undef MTBD_POLY_T1
+#undef MTBD_POLY_T2
+#undef MTBD_POLY_T3
+#undef MTBD_POLY_T4
+#undef MTBD_POLY_T5
+#undef MTBD_POLY_T6
+#undef MTBD_POLY_T7
+#undef MTBD_POLY_T8
+#undef MTBD_POLY_T9
+#undef MTBD_POLY_T10
+#undef MTBD_ROOT_3
+#undef MTBD_ROOT_15
+#undef MTBD_TILE_ELEMENTS
+#undef MTBD_TABLE_SLOT
+#undef MTBD_TABLE_POWER
+#undef MTBD_TABLE_STEP
+#undef MTBD_SWEEP_SLOTS
+#undef MTBD_CA_STEP
+#undef MTBD_CA_FORM_GEMM
+#undef MTBD_COSTATE_SHARED
+
+#endif
+
+
 #ifdef CUDA
 } // extern "C"
 #endif //CUDA

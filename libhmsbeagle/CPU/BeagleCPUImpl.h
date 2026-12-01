@@ -26,6 +26,7 @@
 #include "libhmsbeagle/CPU/Precision.h"
 #include "libhmsbeagle/CPU/EigenDecomposition.h"
 #include "libhmsbeagle/CPU/AdjointMethods.h"
+#include "libhmsbeagle/MtbdDefinitions.h"
 
 #include <vector>
 #include <thread>
@@ -63,6 +64,38 @@ struct Partials {};
 struct None {};
 
 struct WithRotation {};
+
+struct MtbdKernelRates {
+    int d;
+    int ld;
+    int epochs;
+    bool cladogenetic;
+    const double *death, *total, *birth;
+    const double *mT, *cT;
+    const double *a0, *r, *v;
+};
+
+struct MtbdCostateArguments {
+    int d;
+    bool pointActive;
+    double* point;
+    double* state;
+    const unsigned char* rowNonzero;
+    const double* rowTransposed;
+    const int* boundaryRow;
+    const unsigned char* stepSkip;
+    const int* stepEpoch;
+    const double* stepH;
+    const double* stageE;
+    const double* stageShift;
+    double* stepY;
+};
+
+struct MtbdRankOneTerm {
+    const double* y;
+    const double* right;
+    double weight;
+};
 
 BEAGLE_CPU_TEMPLATE
 class BeagleCPUImpl : public BeagleImpl {
@@ -312,6 +345,324 @@ protected:
     int* gAutoPartitionIndices;
     double* gAutoPartitionOutSumLogLikelihoods;
     std::shared_future<void>* gFutures;
+
+    static const int kMtbdRouteNone = 0;
+    static const int kMtbdRouteEigen = 1;
+    static const int kMtbdRouteEigenComplex = 2;
+    static const int kMtbdRouteEigenSymmetric = 3;
+    static const int kMtbdRouteSimilar = 4;
+    static const int kMtbdRouteSimilarComplex = 5;
+    static const int kMtbdRoutePadeSolver = 6;
+    static const int kMtbdRoutePadeKappa = 7;
+    static const int kMtbdRoutePadeNonfinite = 8;
+    static const int kMtbdRoutePadeSimilarSymmetric = 9;
+    static const int kMtbdRoutePadeGap = 10;
+    static const int kMtbdColtConverged = 0;
+    static const int kMtbdColtNotConverged = 1;
+    static const int kMtbdColtOutOfBounds = 2;
+    static const int kMtbdMaxIterations = 1000000;
+    static constexpr double kMtbdMaxEigenvectorCondition = 1.0e8;
+    static constexpr double kMtbdSymmetryTolerance = 1.0e-9;
+    static constexpr double kMtbdMinEigenvalueGap = 1.0e-6;
+    static constexpr double kMtbdComplexTolerance = 1.0e-12;
+
+    struct MtbdOperationRecord {
+        int kind = BEAGLE_MTBD_NODE_TIP;
+        int node = -1;
+        int child[2] = {-1, -1};
+        int type = -1;
+        const double* allowed = NULL;
+        int epoch = 0;
+        double age = 0.0;
+        double childAge[2] = {0.0, 0.0};
+        int number = -1;
+    };
+
+    struct MtbdTreeRecord {
+        int rootNode = -1;
+        int nodeBase = 0;
+        int nodeCount = 0;
+        int leafCount = 0;
+        int sampledAncestorCount = 0;
+        int firstOperation = 0;
+        int operationCount = 0;
+        double rootAge = 0.0;
+        double originAge = 0.0;
+        const double* rootPrior = NULL;
+        int rowSpan = 0;
+        int survivalConditioned = 1;
+    };
+
+    struct MtbdDepositSegment {
+        int thread = 0;
+        size_t from = 0;
+        size_t to = 0;
+    };
+
+    struct MtbdRateRead {
+        int typeCount = 0;
+        int epochCount = 0;
+        bool cladogenetic = false;
+        std::vector<double> birth, death, sampling, removal;
+        std::vector<double> rho;
+        std::vector<double> migration, crossBirth;
+        std::vector<double> changeTimes;
+    };
+
+    struct MtbdExtinctionRead {
+        bool interior = false;
+        int node = 0;
+        double step = 0.0;
+        double theta = 0.0;
+        double weights[4] = {0.0, 0.0, 0.0, 0.0};
+        int slopeLow = 0;
+        int slopeHigh = 0;
+    };
+
+    struct MtbdExtinctionSweep {
+        bool sweepSlope = false;
+        std::vector<double> state, inner;
+        std::vector<unsigned char> rowNonzero, stepSkip;
+        std::vector<int> rowNode, rowEpoch, boundaryRow, stepEpoch, typeIndex;
+        std::vector<double> rowShift, rowTransposed, stepH, stageE, stageShift, stepY, typeSums;
+    };
+
+    struct MtbdTableLayout {
+        int typeCount = 0;
+        int derivatives = 0;
+        int magnusOrder = 0;
+        bool slopeDiagonal = false;
+        double maxAge = 0.0;
+        double sigmaMax = 0.0;
+        double cellLength = 0.0;
+        double blockLength = 0.0;
+        double nodeBound = 0.0;
+
+        int blockCount = 0;
+        std::vector<double> blockStart;
+        std::vector<double> blockEnd;
+        std::vector<double> blockStep;
+        std::vector<int> blockCells;
+        std::vector<int> blockFirstNode;
+        std::vector<int> blockEpoch;
+
+        int nodeCount = 0;
+        std::vector<double> nodeAge;
+
+        int cellCount = 0;
+        std::vector<int> cellNode;
+        std::vector<int> cellBlock;
+    };
+
+    struct MtbdBranchRecord {
+        bool identity = true;
+        int lowerBlock = 0;
+        int upperBlock = 0;
+        int crossings = 0;
+        int lowerCell = 0;
+        int upperCell = 0;
+        double lowerWeights[2][3] = {{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
+        double upperWeights[2][3] = {{0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}};
+        std::vector<double> x;
+        std::vector<double> y;
+        std::vector<double> crossingInputs;
+    };
+
+    struct MtbdSinkCall {
+        int slope;
+        int epoch;
+        double age;
+        const double* adjoint;
+        const double* slopeE;
+        const double* extinction;
+    };
+
+    struct MtbdJournalDeposit {
+        int slot;
+        int pair;
+        double weight;
+    };
+
+    struct MtbdJournalPair {
+        size_t y;
+        size_t right;
+    };
+
+    struct MtbdGradientTerm {
+        int index;
+        double value;
+    };
+
+    struct MtbdSourceTerm {
+        double age;
+        int type;
+        double value;
+    };
+
+    struct MtbdJournal {
+        std::vector<MtbdGradientTerm> gradients;
+        std::vector<MtbdSourceTerm> sources;
+        std::vector<MtbdJournalDeposit> deposits;
+        std::vector<MtbdJournalPair> pairs;
+        std::vector<double> pool;
+    };
+
+    struct MtbdJournalMark {
+        size_t gradient = 0;
+        size_t source = 0;
+        size_t deposit = 0;
+    };
+
+    struct MtbdReverseRecord {
+        int item;
+        int status;
+        MtbdJournalMark from;
+        MtbdJournalMark to;
+    };
+
+    struct MtbdThreadData {
+        std::vector<double> magnusAlpha1, magnusAlpha2, magnusAlpha3, magnusC1, magnusP, magnusQ, magnusR, magnusT1;
+        std::vector<double> magnusT2, magnusYx;
+        std::vector<double> adjointAlpha1, adjointAlpha2, adjointAlpha3, adjointC1, adjointP, adjointQ, adjointR;
+        std::vector<double> adjointT1, adjointT2, alpha1Bar, alpha2Bar, alpha3Bar, c1Bar, pBar, qBar, rBar;
+        std::vector<double> adjointYx, adjointU;
+        std::vector<double> cellSimilar, cellNegated, cellV, cellVInverse, cellValues, cellIexp, cellScaled, cellTerm;
+        std::vector<double> cellProduct;
+        int coltN = 0;
+        bool coltSymmetric = false;
+        std::vector<double> coltD, coltE, coltV, coltH, coltOrt;
+        double coltCdivr = 0.0;
+        double coltCdivi = 0.0;
+        int coltMaxIterations = 0;
+        int luN = 0;
+        int luPivotSign = 1;
+        bool luNonSingular = false;
+        std::vector<double> lu, luColumn, luRow, luPermuted;
+        std::vector<int> luPivots, luNonZeros;
+        std::vector<double> frechetBlock, frechetBlockResult, frechetScaled, frechetTerm, frechetProduct;
+        std::vector<double> frechetResult;
+        std::vector<double> tableT1, tableT2, tableT3, tableT4, tableSlope;
+        std::vector<double> passTarget, passE, passUnscaled, passLifted, passTipSource, passSeed, passX, passY;
+        std::vector<double> passLeaves, passSumWork;
+        std::vector<double> sinkPointDiagonal, sinkRowTimesR, sinkShift;
+        MtbdJournal journal;
+        std::vector<MtbdReverseRecord> records;
+        int firstFailure = -1;
+        int failureStatus = 0;
+        std::vector<double> matrix;
+        char gap[64];
+    };
+
+    bool kMtbdAllocated;
+    int kMtbdPointCapacity;
+    int kMtbdNodeCapacity;
+    int kMtbdOperationCapacity;
+    double kMtbdCellRateTime = 0.0;
+    double kMtbdBlockRateTime = 0.0;
+    int kMtbdReadOrder = 0;
+    int kMtbdMagnusOrder = 0;
+    int kMtbdDerivatives = 0;
+    int kMtbdGaussPoints = 0;
+    double kMtbdGaussNodes[3] = {0.0, 0.0, 0.0};
+    double kMtbdRoot3 = 0.0;
+    double kMtbdRoot15 = 0.0;
+    MtbdTableIndexPlan kMtbdPlan;
+    int kMtbdArithmetic = BEAGLE_MTBD_ARITHMETIC_REFERENCE;
+    int kMtbdParallelMinOperations = 0;
+    int kMtbdThreadCount = 1;
+    std::vector<MtbdThreadData> gMtbdThreadData;
+
+    bool kMtbdExtinctionValid = false;
+    int kMtbdEpochCount = 0;
+    bool kMtbdCladogenetic = false;
+    int kMtbdRatesPerEpoch = 0;
+    int kMtbdPaddedLength = 0;
+    std::vector<double> gMtbdBirth, gMtbdDeath, gMtbdSampling, gMtbdRemoval, gMtbdRho, gMtbdMigration, gMtbdCrossBirth;
+    std::vector<double> gMtbdChangeTimes, gMtbdTotalRate, gMtbdA0, gMtbdV, gMtbdR;
+    std::vector<double> gMtbdPaddedDeath, gMtbdPaddedTotal, gMtbdPaddedBirth, gMtbdPaddedMT, gMtbdPaddedCT;
+    std::vector<double> gMtbdPaddedA0, gMtbdPaddedR, gMtbdPaddedV;
+    MtbdKernelRates gMtbdKernelRates = {};
+    MtbdRateRead gMtbdRateScratch;
+    unsigned long long kMtbdGeneration = 0;
+    int kMtbdGridSize = 0;
+    int kMtbdPieceCount = 0;
+    double kMtbdMaxAge = 0.0;
+    int kMtbdEReadOrder = 3;
+    int kMtbdSlopeRowCount = 0;
+    std::vector<double> gMtbdPieceStart, gMtbdPieceStep, gMtbdNodeAge, gMtbdEGrid, gMtbdEGridSlopes;
+    std::vector<double> gMtbdK1, gMtbdK2, gMtbdK3, gMtbdK4, gMtbdKTmp;
+    std::vector<int> gMtbdPieceCells, gMtbdPieceFirstNode, gMtbdPieceEpoch;
+    unsigned long long kMtbdSourcesGeneration = 0;
+    int kMtbdSourcePointRows = 0;
+    int kMtbdSourceSlopeRows = 0;
+    bool kMtbdPointSourcesValid = false;
+    bool kMtbdSlopeSourcesValid = false;
+    std::vector<double> gMtbdPointSources;
+    std::vector<double> gMtbdSlopeSources;
+    std::vector<double> gMtbdAdjointWork;
+    MtbdExtinctionSweep gMtbdExtinctionSweep;
+
+    MtbdTableLayout gMtbdLayout;
+    bool kMtbdLayoutValid = false;
+    bool kMtbdLowerMonotone = false;
+    bool kMtbdUpperMonotone = false;
+    std::vector<double> gMtbdNodeE, gMtbdNodeSlope, gMtbdNodeA, gMtbdNodeASlope;
+    std::vector<double> gMtbdF[3], gMtbdG[3], gMtbdFT[3], gMtbdGT[3];
+    std::vector<double> gMtbdCellM, gMtbdCellMInverse, gMtbdCellOmega, gMtbdGaussAge, gMtbdGaussE, gMtbdGaussA;
+    std::vector<double> gMtbdEigenValues, gMtbdEigenVectors, gMtbdInverseEigenVectors;
+    std::vector<int> gMtbdCellRoute;
+    std::vector<unsigned char> gMtbdCellEigen;
+    bool kMtbdTableValid = false;
+    bool kMtbdProductsValid = false;
+    int kMtbdNeededNodes = -1;
+    int kMtbdNeededBlocks = 0;
+    std::vector<int> gMtbdNodeBlock;
+    std::vector<int> gMtbdCellStatus;
+
+    int kMtbdRowCount = 0;
+    int kMtbdReverseNodeCount = 0;
+    int kMtbdReverseLevelCount = 0;
+    std::vector<double> gMtbdDensity, gMtbdScale, gMtbdLogNorm, gMtbdTop, gMtbdBranchLower, gMtbdBranchUpper;
+    std::vector<double> gMtbdRowLogL, gMtbdAdjoint, gMtbdRowAge, gMtbdRowChildAge;
+    std::vector<unsigned char> gMtbdHasBranch, gMtbdHasAdjoint, gMtbdRowValid, gMtbdRowKind;
+    std::vector<MtbdBranchRecord> gMtbdBranches;
+    std::vector<MtbdDepositSegment> gMtbdSegments;
+    std::vector<int> gMtbdSlotStart;
+    std::vector<MtbdRankOneTerm> gMtbdSlotEntries;
+    std::vector<size_t> gMtbdSegmentFirst;
+    std::vector<MtbdOperationRecord> gMtbdOperations, gMtbdIncrementalOperations;
+    std::vector<double> gMtbdAllowed, gMtbdIncrementalAllowed;
+    std::vector<MtbdTreeRecord> gMtbdTrees, gMtbdIncrementalTrees;
+    std::vector<double> gMtbdRootPriors, gMtbdIncrementalPriors;
+    std::vector<int> gMtbdLastRows;
+    std::vector<double> gMtbdTreeLogL;
+    bool kMtbdForwardValid = false;
+    bool kMtbdLogLikelihoodValid = false;
+    bool kMtbdReverseValid = false;
+
+    bool kMtbdLevelsValid = false;
+    int kMtbdLevelCount = 0;
+    std::vector<int> gMtbdOpLevel, gMtbdMaker, gMtbdLevelStart, gMtbdPhaseOrder, gMtbdPhaseStart;
+    std::vector<int> gMtbdParentOp, gMtbdSubtreeSize, gMtbdTaskOf, gMtbdTaskRoots, gMtbdTaskStart, gMtbdTaskOps;
+    std::vector<int> gMtbdTopOps, gMtbdListedTasks, gMtbdListedTop, gMtbdTopTrees, gMtbdRootTree, gMtbdScratchLevels;
+    std::vector<int> gMtbdOpThread, gMtbdOpRecord, gMtbdSeedThread, gMtbdSeedRecord;
+    std::vector<unsigned char> gMtbdOpInCall, gMtbdUsed, gMtbdPhaseParallel, gMtbdRowMark;
+
+    std::vector<double> gMtbdFBar[3], gMtbdGBar[3];
+    std::vector<double> gMtbdTableABar, gMtbdTableASlopeBar, gMtbdTableMBar, gMtbdTableMInverseBar;
+    int kMtbdTableAdjointNodes = 0;
+    int kMtbdTableAdjointLevels = 0;
+    std::vector<int> gMtbdGatherCounts, gMtbdGatherTotals;
+    bool kMtbdRateSumsValid = false;
+    std::vector<double> gMtbdRateSumsOuter, gMtbdRateSumsCombined;
+    std::vector<double> gMtbdNodeABar, gMtbdNodeASlopeBar, gMtbdCellMBar, gMtbdCellMInvBar;
+    std::vector<double> gMtbdOmegaBar, gMtbdCellGaussBar;
+    std::vector<MtbdSinkCall> gMtbdSinkCalls;
+    std::vector<int> gMtbdSinkKind, gMtbdSinkRows;
+    std::vector<double> gMtbdSinkTerms, gMtbdSinkSource, gMtbdSinkCotangent;
+    std::vector<int> gMtbdTypeIndex, gMtbdBasisBlocks;
+    std::vector<double> gMtbdTypeSums, gMtbdBasisRates;
+    std::vector<REALTYPE> gMtbdBasisScratch;
 
 public:
     virtual ~BeagleCPUImpl();
@@ -741,6 +1092,68 @@ public:
                                        int matrixAdjointBufferBase,
                                        double* popSizeGradOut,
                                        double* out);
+
+    int allocateMtbdBuffers(int extinctionPointCapacity,
+                            int tableNodeCapacity,
+                            int operationCapacity,
+                            double cellRateTime,
+                            double blockRateTime,
+                            int tableReadOrder,
+                            int magnusOrder,
+                            const MtbdTableIndexPlan* plan);
+
+    int updateMtbdTable(const MtbdExtinctionGrid* grid,
+                        const double* pieceAges,
+                        const int* pieceSteps,
+                        const int* pieceEpochs,
+                        const double* changeTimes,
+                        const MtbdRateBuffers* rates);
+
+    int updateMtbdPartials(const int* operations,
+                           int operationCount,
+                           const double* opAges,
+                           const MtbdRateBuffers* rates);
+
+    int updateMtbdPartialsIncremental(const int* operations,
+                                      int operationCount,
+                                      const double* opAges,
+                                      const int* trees,
+                                      int treeCount,
+                                      const double* treeAges,
+                                      const int* nodeRows,
+                                      const MtbdRateBuffers* rates,
+                                      double* outTreeLogLikelihoods);
+
+    int accumulateMtbdPartials(const int* operations,
+                               int operationCount,
+                               const int* trees,
+                               int treeCount,
+                               const double* treeAges,
+                               const MtbdRateBuffers* rates,
+                               double* outTreeLogLikelihoods);
+
+    int accumulateMtbdPartialsGrad(const int* operations,
+                                   int operationCount,
+                                   const int* trees,
+                                   int treeCount,
+                                   const double* treeAges,
+                                   const MtbdRateBuffers* rates,
+                                   int partialAdjointBufferBase,
+                                   int matrixAdjointBufferBase,
+                                   double* treeRateGradients);
+
+    int updateMtbdFlowCellsGrad(const MtbdRateBuffers* rates,
+                                int matrixAdjointBufferBase,
+                                double* rateGradient);
+
+    int updateMtbdExtinctionGrad(const MtbdRateBuffers* rates,
+                                 double* rateGradient);
+
+    int getMtbdBuffer(int bufferIndex,
+                      double* out);
+
+    int setMtbdBuffer(int bufferIndex,
+                      const double* in);
 
     void reduceWithinInterval(REALTYPE* e, REALTYPE* f, // TODO move to protected
                               REALTYPE* g, REALTYPE* h,
@@ -1392,6 +1805,469 @@ protected:
                             int partialAdjointBufferBase,
                             int matrixAdjointBufferBase,
                             REALTYPE* popSizeGradOut);
+
+    int eigenBasisBlocks(const REALTYPE* evals, int hasComplexEigenvalues, int* blockStarts, int* blockDims);
+
+    void addEigenBasisTerms(const REALTYPE* evec, const REALTYPE* ievc, const REALTYPE* evals,
+                            const int* blockStarts, const int* blockDims, int numBlocks,
+                            const REALTYPE* matAdj, int matrixIncr, REALTYPE t,
+                            REALTYPE* localTemp, REALTYPE* transformed, REALTYPE* eigenBasisGrad);
+
+    void eigenBasisToRates(const REALTYPE* evec, const REALTYPE* ievc, const REALTYPE* eigenBasisGrad,
+                           REALTYPE* backTemp, double* outRateGradient);
+
+    int updateMtbdExtinction(const MtbdExtinctionGrid* grid,
+                             const double* pieceAges,
+                             const int* pieceSteps,
+                             const int* pieceEpochs,
+                             const double* changeTimes,
+                             const MtbdRateBuffers* rates);
+
+    void setMtbdRates(const MtbdRateRead& read);
+
+    BEAGLE_MTBD_INLINE const MtbdKernelRates& getMtbdKernelRates() const;
+
+    void calcMtbdExtinctionDerivative(const double* e, int epoch, double* out) const;
+
+    void calcMtbdGenerator(int epoch, double scale, const double* w, double* out) const;
+
+    double calcMtbdShiftAt(int epoch, const double* w, int m) const;
+
+    static double calcMtbdGeneratorDiagonal(double scaledA0, double wi, double rii, double shift);
+
+    BEAGLE_MTBD_INLINE void calcMtbdGeneratorShift(int epoch, const double* e, double* shift) const;
+
+    BEAGLE_MTBD_INLINE void multiplyMtbdGeneratorTransposed(int epoch, const double* e, const double* shift,
+                                                            const double* u, double* out) const;
+
+    void accumulateMtbdRateDerivatives(int epoch, const double* e, const double* adjointE, double weight,
+                                       double* gradient) const;
+
+    int getMtbdTypeEntryCount() const;
+
+    void getMtbdTypeEntries(int a, int epoch, int* index) const;
+
+    void readMtbdTypeSums(int a, const double* gradient, int* index, double* acc) const;
+
+    void writeMtbdTypeSums(int a, const double* acc, int* index, double* gradient) const;
+
+    int prepareMtbdExtinction(const MtbdExtinctionGrid* grid, const double* pieceAges, const int* pieceSteps,
+                              const int* pieceEpochs, const double* changeTimes, const MtbdRateRead& read);
+
+    void setMtbdExtinctionGeometry(const int* pieceSteps, int pieceCount, double maxAge, int readOrder);
+
+    void integrateMtbdExtinction();
+
+    void integrateMtbdExtinctionStep(double* state, double from, double to);
+
+    void setMtbdExtinctionRow(int node, const double* state);
+
+    bool integrateMtbdExtinctionFast();
+
+    void updateMtbdExtinctionSlopes();
+
+    BEAGLE_MTBD_INLINE void getMtbdExtinction(double age, double* out) const;
+
+    void readMtbdExtinction(double age, double* out) const;
+
+    BEAGLE_MTBD_INLINE bool locateMtbdExtinction(double age, MtbdExtinctionRead& out) const;
+
+    BEAGLE_MTBD_INLINE int findMtbdExtinctionPiece(double age) const;
+
+    BEAGLE_MTBD_INLINE int findMtbdNodePiece(int n) const;
+
+    BEAGLE_MTBD_INLINE int getMtbdSlopeNode(int row) const;
+
+    BEAGLE_MTBD_INLINE int getMtbdSlopeEpoch(int row) const;
+
+    bool isMtbdSourcesBound() const;
+
+    int bindMtbdExtinctionSources();
+
+    int addMtbdExtinctionSource(double age, int type, double value);
+
+    void addMtbdPointSource(int node, int type, double value);
+
+    void ensureMtbdPointSources();
+
+    void ensureMtbdSlopeSources();
+
+    int flushMtbdDerivativeSources(double* gradient);
+
+    int accumulateMtbdExtinctionAdjoint(double* gradient);
+
+    void reverseMtbdExtinctionStep(double upper, double h, double* gradient);
+
+    void calcMtbdAdjointDerivatives(const double* y, const double* e, int epoch, double* out);
+
+    int prepareMtbdExtinctionSweep();
+
+    void sweepMtbdExtinctionNode(int n);
+
+    void sweepMtbdExtinctionCostate(int upper, int lower);
+
+    void sweepMtbdExtinctionType(int a, int upper, int lower, double* gradient);
+
+    BEAGLE_MTBD_INLINE void flushMtbdSweepRow(int r);
+
+    BEAGLE_MTBD_INLINE void sweepMtbdStep(int n);
+
+    void addMtbdSweepPoint(int n, double* state);
+
+    int updateMtbdFlowCells();
+
+    int updateMtbdFlowTable();
+
+    int calcMtbdTableLayout(MtbdTableLayout& out) const;
+
+    int setMtbdTableLayout(const MtbdTableLayout& from, bool keepArrays);
+
+    int findMtbdLowerBlock(double age) const;
+
+    int findMtbdUpperBlock(double age) const;
+
+    int getMtbdLastNode(int block) const;
+
+    int locateMtbdCell(int block, double age, double weights[2][3]) const;
+
+    void resetMtbdEigenSystem(int n);
+
+    void updateMtbdTableNode(int block, int node, MtbdThreadData& w);
+
+    int updateMtbdCell(int c, MtbdThreadData& w);
+
+    int decomposeMtbdCell(int n, MtbdThreadData& w);
+
+    void calcMtbdGaussAges(int cell, double* gaussAge) const;
+
+    void calcMtbdCellOmega(int cell, MtbdThreadData& w, double* gaussAge, double* gaussE, double* gaussA,
+                           double* omega);
+
+    void updateMtbdBlockProducts(int b);
+
+    void updateMtbdNodeLevels(int b, int n, double* prod, double* oth);
+
+    void readMtbdTable(bool forward, int cell, const double w[2][3], const double* in, double* out) const;
+
+    void multiplyMtbdRows(const double* mat, const double* in, double* out) const;
+
+    void propagateMtbdBranch(double lower, double upper, const double* in, double* out, MtbdBranchRecord* record) const;
+
+    int liftMtbdBranch(int lowerBlock, int upperBlock, double lower, const double* in, MtbdBranchRecord* record) const;
+
+    void setMtbdIdentity(double* out) const;
+
+    void multiplyMtbdScalar(const double* in, double factor, double* out) const;
+
+    void multiplyMtbdSlopeLeft(const double* slope, const double* b, double* out) const;
+
+    void multiplyMtbdSlopeRight(const double* a, const double* slope, double* out) const;
+
+    int reverseMtbdPartials(const int* operations,
+                            int operationCount,
+                            const int* trees,
+                            int treeCount,
+                            const double* treeAges,
+                            const MtbdRateBuffers* rates,
+                            int partialAdjointBufferBase,
+                            double* treeRateGradients);
+
+    int gatherMtbdDeposits(int matrixAdjointBufferBase);
+
+    int updateMtbdFlowTableGrad(int matrixAdjointBufferBase);
+
+    void prepareMtbdThreads();
+
+    static int getMtbdThreadNumber();
+
+    int getMtbdChunk(long long items) const;
+
+    void dropMtbdPasses();
+
+    void dropMtbdTable();
+
+    int readMtbdRates(const MtbdRateBuffers* rates, MtbdRateRead* out);
+
+    int checkMtbdRates(const MtbdRateBuffers* rates);
+
+    void writeMtbdMatrix(long long index, const double* in);
+
+    void readMtbdMatrix(long long index, double* out);
+
+    int prepareMtbdOperations(const int* operations, int count, const double* opAges,
+                              std::vector<MtbdOperationRecord>& passOps, std::vector<double>& allowedRows);
+
+    int prepareMtbdTrees(const int* operations, int opCount, const int* trees, int treeCount, const double* treeAges);
+
+    static bool scheduleMtbdLevels(const MtbdOperationRecord* operations, int count, int rows, std::vector<int>& maker,
+                                   std::vector<unsigned char>& used, int* level, int* levelCount);
+
+    static int getMtbdTreeSpan(const MtbdTreeRecord& tree);
+
+    static int countMtbdChildren(int kind);
+
+    void copyMtbdForwardOutputs(const int* operations, int k);
+
+    int allocateMtbdRows(int rows);
+
+    void resetMtbdRows();
+
+    bool isMtbdRowValid(int row) const;
+
+    int updateMtbdOperation(const MtbdOperationRecord& op, MtbdThreadData& w);
+
+    int calcMtbdTipDensity(const MtbdOperationRecord& op, double* result,
+                           MtbdThreadData& w);
+
+    int calcMtbdSampledAncestorDensity(const MtbdOperationRecord& op, double* result);
+
+    int calcMtbdBirthDensity(const MtbdOperationRecord& op, double* result);
+
+    const double* propagateMtbdToParent(const MtbdOperationRecord& op, int child);
+
+    void carryMtbdBranch(int row, double lower, double upper, const double* in, double* top);
+
+    void rescaleMtbdRow(double* values, int row);
+
+    double calcMtbdTreeLogLikelihood(const MtbdTreeRecord& tree, const MtbdOperationRecord* operations,
+                                     MtbdThreadData& w);
+
+    double calcMtbdTreeLogLikelihoodRows(const MtbdTreeRecord& tree, const int* nodeRows,
+                                         MtbdThreadData& w);
+
+    double calcMtbdRootLogLikelihood(const MtbdTreeRecord& tree, double logScaleFactor, MtbdThreadData& w,
+                                     double& kept);
+
+    double carryMtbdToOrigin(const MtbdTreeRecord& tree, const double* atRoot, double logScaleFactor,
+                             MtbdThreadData& w);
+
+    double calcMtbdOriginExtinction(const double* rootPrior, const double* e) const;
+
+    double calcMtbdLabelledTreeCorrection(const double* rootPrior, int leafCount, int sampledAncestorCount,
+                                          double rootAge, MtbdThreadData& w);
+
+    double calcMtbdConditionDensity(int rootEpoch, const double* rootPrior,
+                                    const double* e) const;
+
+    bool isMtbdRowInRange(int row) const;
+
+    void prepareMtbdReverse();
+
+    bool isMtbdReverseCurrent() const;
+
+    bool isMtbdReplayCurrent(const MtbdOperationRecord& op, int child) const;
+
+    int seedMtbdTree(const MtbdTreeRecord& tree, MtbdThreadData& w);
+
+    int seedMtbdRoot(const MtbdTreeRecord& tree, MtbdThreadData& w, MtbdJournal& o);
+
+    int seedMtbdOrigin(const MtbdTreeRecord& tree, MtbdThreadData& w, MtbdJournal& o);
+
+    int reverseMtbdOperation(const MtbdOperationRecord& op, MtbdThreadData& w);
+
+    const double* getMtbdUnscaledRow(int node, MtbdThreadData& w);
+
+    int reverseMtbdTip(const MtbdOperationRecord& op, const double* adjoint,
+                       MtbdThreadData& w, MtbdJournal& o);
+
+    int reverseMtbdSampledAncestor(const MtbdOperationRecord& op, const double* adjoint,
+                                   MtbdThreadData& w, MtbdJournal& o);
+
+    int reverseMtbdBirth(const MtbdOperationRecord& op, const double* adjoint,
+                         MtbdThreadData& w, MtbdJournal& o);
+
+    void liftMtbdBirthAdjoint(int epoch, const double* adjoint, const double* other,
+                              MtbdThreadData& w);
+
+    void reverseMtbdBranch(const MtbdOperationRecord& op, int child, const double* seed, MtbdThreadData& w,
+                           MtbdJournal& o);
+
+    void transposeMtbdBranch(int row, const double* adjointAtUpper, const double* stateAtLower, double* adjointOut,
+                             MtbdThreadData& w, MtbdJournal& o);
+
+    void readMtbdTableTransposed(bool forward, int cell, const double w[2][3], const double* in, double* out) const;
+
+    int addMtbdPair(MtbdJournal& o, const double* y, const double* right);
+
+    void addMtbdDeposit(MtbdJournal& o, int which, int level, int node, double weight, int pair);
+
+    static void addMtbdGradient(MtbdJournal& o, int index, double value);
+
+    static int addMtbdSource(MtbdJournal& o, double age, int type, double value);
+
+    static MtbdJournalMark getMtbdJournalMark(const MtbdJournal& journal);
+
+    int replayMtbdJournal(int thread, const MtbdJournalMark& from, const MtbdJournalMark& to,
+                          double* gradient);
+
+    int getMtbdBirthIndex(int epoch, int type) const;
+
+    int getMtbdSamplingIndex(int epoch, int type) const;
+
+    int getMtbdCrossBirthIndex(int epoch, int from, int to) const;
+
+    int prepareMtbdGather();
+
+    void countMtbdDeposits(size_t from, size_t to, int* counts) const;
+
+    void setMtbdSlotStarts(const int* totals);
+
+    void placeMtbdDeposits(size_t from, size_t to, int* fill);
+
+    int getMtbdSlotCount() const;
+
+    void gatherMtbdSlot(int s);
+
+    void addMtbdSegment(int thread, size_t from, size_t to);
+
+    size_t findMtbdSegment(size_t pos) const;
+
+    int ensureMtbdTableAdjoint();
+
+    void resetMtbdTableAdjointNode(int n);
+
+    bool isMtbdTableAdjointCurrent() const;
+
+    void sweepMtbdTableBlock(int b, MtbdThreadData& w);
+
+    static void calcMtbdNodeGeneratorAdjoint(int d, int derivatives, bool slopeDiagonal, double h, const double* a,
+                                             const double* slope, const double* fn, const double* gn, const double* f1,
+                                             const double* g1, double* fValueBar, double* gValueBar,
+                                             const double* f1Bar, const double* g1Bar, const double* f2Bar,
+                                             const double* g2Bar, double* aBar, double* aSlopeBar,
+                                             MtbdThreadData& w);
+
+    static void calcMtbdCellProductAdjoint(int d, const double* fNext, const double* gNext, const double* fc,
+                                           const double* gc, const double* m, const double* mInverse, double* fBarC,
+                                           double* gBarC, double* mBar, double* mInverseBar, double* t1);
+
+    static void multiplyMtbdSlopeTransposed(const double* slope, const double* x, double* out, int d,
+                                            bool slopeDiagonal);
+
+    static void multiplyByMtbdSlopeTransposed(const double* x, const double* slope, double* out, int d,
+                                              bool slopeDiagonal);
+
+    static void addMtbdSlopeOuter(const double* left, const double* right, double weight, double* out, bool accumulate,
+                                  int d, bool slopeDiagonal, double* s);
+
+    int prepareMtbdSinkCalls(int points);
+
+    int checkMtbdOperations(const int* operations, int operationCount) const;
+
+    void scheduleMtbdTasks(int count);
+
+    void scheduleMtbdPhases(const std::vector<int>& ops, bool downwards, int minParallel);
+
+    bool isMtbdTreeSetDisjoint();
+
+    void addMtbdReverseRecord(MtbdThreadData& w, int item, int status, const MtbdJournalMark& from);
+
+    void setMtbdFirstFailure(MtbdThreadData& w, int item, int status);
+
+    int bindMtbdSources();
+
+    void resetMtbdRateSums();
+
+    void calcMtbdSinkTerms(int slopeCall, int epoch, const double* adjoint,
+                           const double* slope, const double* extinction, double* combinedTerms, double* source,
+                           double* cotangent, MtbdThreadData& w) const;
+
+    void multiplyMtbdBirth(int epoch, const double* pointDiagonal,
+                           const double* pointRowTimesR, double* out) const;
+
+    void calcMtbdHermiteTerms(double age, const double* value, int* rows, double* terms) const;
+
+    void accumulateMtbdSinkCalls(double* gradient);
+
+    void flushMtbdRateSums(double* gradient);
+
+    int checkMtbdCell(const double* omega, int* route, double* V, double* Vinv, double* values, double* M, double* Minv,
+                      MtbdThreadData& w);
+
+    int decomposeMtbdCellMatrix(const double* matrix, int* route, MtbdThreadData& w);
+
+    int decomposeMtbdNearlySymmetric(const double* matrix, int* route, MtbdThreadData& w);
+
+    int decomposeMtbdSimilar(const double* matrix, int* route, bool* decomposed, MtbdThreadData& w);
+
+    int rescaleMtbdDecomposition(int* route, bool* decomposed, MtbdThreadData& w);
+
+    int decomposeMtbdMatrix(const double* matrix, MtbdThreadData& w);
+
+    static bool isMtbdNearlySymmetric(const double* m, int n);
+
+    static bool isMtbdExactlySymmetric(const double* m, int n);
+
+    static double calcMtbdOneNorm(const double* a, int dim);
+
+    static bool hasMtbdComplexEigenvalues(const double* eigenValues, int valueCount, int stateCount);
+
+    static bool isMtbdFinite(const double* values, int count);
+
+    static double getMtbdSimilarityScale(int i);
+
+    int decomposeMtbdEigen(const double* A, int dimension, int iterationLimit, MtbdThreadData& w);
+
+    int calcMtbdHqr2(MtbdThreadData& thread);
+
+    void calcMtbdOrthes(MtbdThreadData& w);
+
+    int calcMtbdTql2(MtbdThreadData& w);
+
+    void calcMtbdTred2(MtbdThreadData& w);
+
+    void calcMtbdComplexDivision(double xr, double xi, double yr, double yi, MtbdThreadData& w);
+
+    static bool isMtbdColtSymmetric(const double* A, int n, double tolerance);
+
+    static bool isMtbdColtDiagonal(const double* A, int n, double tolerance);
+
+    bool invertMtbdMatrix(const double* A, int dimension, double tolerance, double* out, MtbdThreadData& w);
+
+    void decomposeMtbdLu(const double* A, MtbdThreadData& w);
+
+    bool isMtbdLuNonsingular(const MtbdThreadData& w) const;
+
+    bool calcMtbdLuSolve(double* B, MtbdThreadData& w);
+
+    int findMtbdNonZero(int key, const MtbdThreadData& w) const;
+
+    void getMtbdNonZeros(const double* v, int size, int maxCardinality, MtbdThreadData& w);
+
+    double calcMtbdDenseDot(const double* x, const double* y, int from, int length, const MtbdThreadData& w) const;
+
+    double calcMtbdSparseDot(const double* x, const double* y, int from, int length, const MtbdThreadData& w) const;
+
+    void addMtbdScaledDense(double* x, const double* y, double multiplicator, const MtbdThreadData& w) const;
+
+    void addMtbdScaledSparse(double* x, const double* y, double multiplicator, const MtbdThreadData& w) const;
+
+    bool calcMtbdSpectralExponential(double time, const double* evec, const double* ievc, const double* eval,
+                                     int valueCount, int stateCount, double* target, double* iexp);
+
+    static double calcMtbdExpmOneNorm(const double* a, int n);
+
+    bool calcMtbdTaylorExponential(const double* a, int n, double* out, double* scaled, double* term, double* product);
+
+    void calcMtbdMagnusExponent(double h, const double* a, double* out, MtbdThreadData& w);
+
+    void prepareMtbdMagnusSixth(double h, const double* a, double* alpha1, double* alpha2, double* alpha3, double* c1,
+                                double* p, double* q, double* r, double* t2, double* yx);
+
+    void calcMtbdCommutator(const double* x, const double* y, double* out, double* yx);
+
+    void calcMtbdMagnusAdjoint(double h, const double* a, const double* omegaBar, double* aBar, MtbdThreadData& w);
+
+    void calcMtbdCommutatorAdjoint(const double* x, const double* y, const double* bar, double* xBar, double* yBar,
+                                   double weight, double linear, double* u);
+
+    bool calcMtbdFrechetTransposed(const double* q, double time, const double* direction, int n, MtbdThreadData& w,
+                                   double* out);
+
+    bool calcMtbdOmegaBarFrechet(const double* omega, const double* mBar, const double* mInverseBar, int d,
+                                 MtbdThreadData& w, double* omegaBar);
+
+    static bool isMtbdEigenRoute(int route);
 
 private:
 
