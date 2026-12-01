@@ -58,6 +58,7 @@ int main() {
     int *instructionsDevice;
     int totalPatterns = NPATTERNS;
     unsigned int instructions[] = {0, 0, 0};
+    int partialsStride = STATE_SIZE * NPATTERNS, statesStride = NPATTERNS;
     int skip = 0;
     int categoryCount = 1;
     double weights[] = {1};
@@ -80,7 +81,7 @@ int main() {
     cudaMemcpy(weightsDevice, weights, sizeof(double) * categoryCount, cudaMemcpyHostToDevice);
 
     void *params[] = {
-            &out, & states0, &partials0, &matrices0, &instructionsDevice, &weightsDevice, &skip, &totalPatterns, &categoryCount
+            &out, & states0, &partials0, &matrices0, &instructionsDevice, &weightsDevice, &skip, &totalPatterns, &categoryCount, &partialsStride, &statesStride
     };
 
     res = cuLaunchKernel(cudaFunction, 2, 1, 1, STATE_SIZE, 4, 1, 0, NULL, params, NULL);

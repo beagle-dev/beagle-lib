@@ -20,9 +20,9 @@
  * Op table: 8 unsigned ints per operation, ptrOffsets[8 * k + ...]:
  *   0  kind | mode << 2; kind 1 PP, 2 SP, 3 SS; mode 0 none, 1 read, 2 write
  *   1  0
- *   2  child 1 offset (partials for PP; states for SP, SS)
- *   3  child 2 offset (partials for PP, SP; states for SS)
- *   4  parent partials offset
+ *   2  child 1 slot (partials for PP; states for SP, SS)
+ *   3  child 2 slot (partials for PP, SP; states for SS)
+ *   4  parent partials slot
  *   5  child-1 matrix offset (SP: the states child's)
  *   6  child-2 matrix offset
  *   7  scale buffer offset (the written or read factors)
@@ -42,9 +42,9 @@
  * kernelPartials{Partials,States}Growing by level from the root, with the table and the fences of
  * kernelUpPartialsFusedLevels. A record:
  *   0  kind: 1 the sibling has partials, 2 states; bit 2: the operation reads scale factors
- *   2  the parent's pre-order partials offset
- *   3  the sibling's offset (post-order partials, or states)
- *   4  self's pre-order partials offset
+ *   2  the parent's pre-order partials slot
+ *   3  the sibling's slot (post-order partials, or states)
+ *   4  self's pre-order partials slot
  *   5  self's matrix offset (4 states: as updatePartials uses it, read transposed here; above: transposed)
  *   6  the sibling's matrix offset
  *   7  the scale factors' offset
@@ -53,8 +53,8 @@
  * kernelPartials{Partials,States}EdgeFirstDerivatives with the sums over the patterns of
  * kernelMultipleNodeSite{,Squared}Reduction, bit for bit. A branch's record is 4 unsigned ints:
  *   0  the post-order end: 1 partials, 2 states
- *   1  its offset
- *   2  the pre-order partials offset
+ *   1  its slot
+ *   2  the pre-order partials slot
  *   3  the derivative matrix's offset
  */
 
@@ -158,7 +158,7 @@ kernelUpPartialsFused(KW_GLOBAL_VAR REAL* partials,
                       KW_GLOBAL_VAR REAL* scaleFactors,
                       const KW_GLOBAL_VAR unsigned int* KW_RESTRICT ptrOffsets,
                       int opCount, int totalPatterns, int matrixCount,
-                      int layoutParam, int cumulativeOffset, int fusedFlags) {
+                      int layoutParam, int cumulativeOffset, int fusedFlags, int partialsStride, int statesStride) {
     KW_LOCAL_MEM REAL fsPartials1[2][256], fsPartials2[2][256];     /* [op parity][category tile 16 * R] */
     KW_LOCAL_MEM REAL fsMatrix1[2][16][16], fsMatrix2[2][16][16];   /* [op parity][category][16] */
     KW_LOCAL_MEM REAL fsRed[16][16];                                /* [category * R + patIdx][tx] */
@@ -179,10 +179,10 @@ kernelUpPartialsFused(KW_GLOBAL_VAR REAL* partials,
         KW_LOCAL_VAR REAL* sMatrix1   = fsMatrix1[b][catLocal];
         KW_LOCAL_VAR REAL* sMatrix2   = fsMatrix2[b][catLocal];
         DETERMINE_INDICES_4_MULTI_2_GPU()              /* partials3, matrix1, matrix2 */
-        KW_GLOBAL_VAR REAL* partials1 = partials + ptrOffsets[opIndexPtr + 2];          /* PP */
-        KW_GLOBAL_VAR REAL* partials2 = partials + ptrOffsets[opIndexPtr + 3];          /* PP, SP */
-        KW_GLOBAL_VAR int*  states1   = states   + ptrOffsets[opIndexPtr + 2];          /* SP, SS */
-        KW_GLOBAL_VAR int*  states2   = states   + ptrOffsets[opIndexPtr + 3];          /* SS */
+        KW_GLOBAL_VAR REAL* partials1 = partials + POOL_SLOT(ptrOffsets[opIndexPtr + 2], partialsStride);          /* PP */
+        KW_GLOBAL_VAR REAL* partials2 = partials + POOL_SLOT(ptrOffsets[opIndexPtr + 3], partialsStride);          /* PP, SP */
+        KW_GLOBAL_VAR int*  states1   = states   + POOL_SLOT(ptrOffsets[opIndexPtr + 2], statesStride);          /* SP, SS */
+        KW_GLOBAL_VAR int*  states2   = states   + POOL_SLOT(ptrOffsets[opIndexPtr + 3], statesStride);          /* SS */
         if (kind == 1)      { LOAD_PARTIALS_PARTIALS_4_MULTI_PART_BODY_GPU() }        /* zero-filled beyond endPattern */
         else if (kind == 2) { LOAD_PARTIALS_SINGLE_4_MULTI_PART_BODY_GPU() }
         LOAD_MATRIX_4_MULTI_ADVANCE_GPU()              /* this work-item's category */
@@ -252,9 +252,13 @@ KW_DEVICE_FUNC void fusedLevelStep(KW_GLOBAL_VAR REAL* partials,
                                    const KW_GLOBAL_VAR REAL* matrices,
                                    KW_GLOBAL_VAR REAL* scaleFactors,
                                    const KW_GLOBAL_VAR unsigned int* r,
-                                   int k, int totalPatterns, int categoryCount, int fusedFlags) {
+                                   int k, int totalPatterns, int partialsStride, int statesStride, int categoryCount, int fusedFlags) {
     const unsigned int kind = FUSED_KIND(r[0]), mode = FUSED_MODE(r[0]);
-    KW_GLOBAL_VAR REAL* out = partials + r[4] + k * 4;
+    const POOL_OFFSET c1 = POOL_SLOT(r[2], (kind == 1) ? partialsStride : statesStride);
+    const POOL_OFFSET c2 = POOL_SLOT(r[3], (kind == 3) ? statesStride : partialsStride);
+    const int state1 = (kind == 1) ? 0 : states[c1 + k];   /* before the categories: on NVIDIA the kernel keeps within 64 registers */
+    const int state2 = (kind == 3) ? states[c2 + k] : 0;
+    KW_GLOBAL_VAR REAL* out = partials + POOL_SLOT(r[4], partialsStride) + k * 4;
     REAL v0[4], v1[4];
     REAL max = 0;
     const REAL factor = (mode == 1) ? scaleFactors[r[7] + k] : (REAL) 1;
@@ -264,11 +268,11 @@ KW_DEVICE_FUNC void fusedLevelStep(KW_GLOBAL_VAR REAL* partials,
     for (int l = 0; l < categoryCount; l++) {
         const KW_GLOBAL_VAR REAL* m1 = matrices + r[5] + l * 16;
         const KW_GLOBAL_VAR REAL* m2 = matrices + r[6] + l * 16;
-        const KW_GLOBAL_VAR REAL* p1 = partials + r[2] + (l * totalPatterns + k) * 4;   /* read for PP only */
-        const KW_GLOBAL_VAR REAL* p2 = partials + r[3] + (l * totalPatterns + k) * 4;   /* read for PP and SP */
+        const KW_GLOBAL_VAR REAL* p1 = partials + c1 + (l * totalPatterns + k) * 4;   /* read for PP only */
+        const KW_GLOBAL_VAR REAL* p2 = partials + c2 + (l * totalPatterns + k) * 4;   /* read for PP and SP */
         if (kind == 1) FUSED_LEVEL_APPLY(v0, m1, p1, k & 3)
-        else           { const int s1 = states[r[2] + k]; FUSED_LEVEL_STATE(v0, m1, s1) }
-        if (kind == 3) { const int s2 = states[r[3] + k]; FUSED_LEVEL_STATE(v1, m2, s2) }
+        else           { FUSED_LEVEL_STATE(v0, m1, state1) }
+        if (kind == 3) { FUSED_LEVEL_STATE(v1, m2, state2) }
         else           FUSED_LEVEL_APPLY(v1, m2, p2, k & 3)
         REAL v[4];
         for (int i = 0; i < 4; i++) v[i] = v0[i] * v1[i];
@@ -304,7 +308,7 @@ KW_GLOBAL_KERNEL void kernelUpPartialsFusedLevels(KW_GLOBAL_VAR REAL* partials,
                                                   KW_GLOBAL_VAR REAL* scaleFactors,
                                                   const KW_GLOBAL_VAR unsigned int* KW_RESTRICT table,
                                                   int headRecords, int levelCount, int totalPatterns, int categoryCount,
-                                                  int patternsPerGroup, int groupSize, int fusedFlags) {
+                                                  int patternsPerGroup, int groupSize, int fusedFlags, int partialsStride, int statesStride) {
     const int firstPattern = KW_GROUP_ID_0 * patternsPerGroup;
     for (int p = 0; p < levelCount; p++) {             /* uniform trip count */
         const int first = table[p];
@@ -314,7 +318,7 @@ KW_GLOBAL_KERNEL void kernelUpPartialsFusedLevels(KW_GLOBAL_VAR REAL* partials,
             const int k = firstPattern + (w - op * patternsPerGroup);
             if (k < totalPatterns)
                 fusedLevelStep(partials, states, matrices, scaleFactors, table + (headRecords + first + op) * 8,
-                               k, totalPatterns, categoryCount, fusedFlags);
+                               k, totalPatterns, partialsStride, statesStride, categoryCount, fusedFlags);
         }
         KW_GLOBAL_FENCE;                               /* this level's outputs to the group's next levels */
     }
@@ -351,7 +355,7 @@ KW_DEVICE_FUNC void fusedPreStep(KW_GLOBAL_VAR REAL* partials,
                                  const KW_GLOBAL_VAR REAL* matrices,
                                  const KW_GLOBAL_VAR REAL* scaleFactors,
                                  const KW_GLOBAL_VAR unsigned int* r,
-                                 int k, int totalPatterns, int categoryCount) {
+                                 int k, int totalPatterns, int partialsStride, int statesStride, int categoryCount) {
     const unsigned int kind = FUSED_KIND(r[0]);
     const REAL scale = FUSED_MODE(r[0]) == 1 ? ((REAL)1 / scaleFactors[r[7] + k]) : (REAL)1;
     KW_NO_UNROLL
@@ -359,13 +363,13 @@ KW_DEVICE_FUNC void fusedPreStep(KW_GLOBAL_VAR REAL* partials,
         const int category = (l * totalPatterns + k) * 4;
         const KW_GLOBAL_VAR REAL* m1 = matrices + r[5] + l * 16;
         const KW_GLOBAL_VAR REAL* m2 = matrices + r[6] + l * 16;
-        const KW_GLOBAL_VAR REAL* parent = partials + r[2] + category;
+        const KW_GLOBAL_VAR REAL* parent = partials + POOL_SLOT(r[2], partialsStride) + category;
         REAL sibling[4], product[4], v[4];
-        if (kind == 1) { const KW_GLOBAL_VAR REAL* p2 = partials + r[3] + category; FUSED_LEVEL_APPLY(sibling, m2, p2, k & 3) }
-        else           { const int s2 = states[r[3] + k]; FUSED_LEVEL_STATE(sibling, m2, s2) }
+        if (kind == 1) { const KW_GLOBAL_VAR REAL* p2 = partials + POOL_SLOT(r[3], partialsStride) + category; FUSED_LEVEL_APPLY(sibling, m2, p2, k & 3) }
+        else           { const int s2 = states[POOL_SLOT(r[3], statesStride) + k]; FUSED_LEVEL_STATE(sibling, m2, s2) }
         for (int i = 0; i < 4; i++) product[i] = parent[i] * scale * sibling[i];
         FUSED_LEVEL_APPLY_T(v, m1, product, k & 3)
-        for (int i = 0; i < 4; i++) partials[r[4] + category + i] = v[i];
+        for (int i = 0; i < 4; i++) partials[POOL_SLOT(r[4], partialsStride) + category + i] = v[i];
     }
 }
 
@@ -375,7 +379,7 @@ KW_GLOBAL_KERNEL void kernelPrePartialsFusedLevels(KW_GLOBAL_VAR REAL* partials,
                                                    KW_GLOBAL_VAR REAL* KW_RESTRICT scaleFactors,
                                                    const KW_GLOBAL_VAR unsigned int* KW_RESTRICT table,
                                                    int headRecords, int levelCount, int totalPatterns, int categoryCount,
-                                                   int patternsPerGroup, int groupSize) {
+                                                   int patternsPerGroup, int groupSize, int partialsStride, int statesStride) {
     const int firstPattern = KW_GROUP_ID_0 * patternsPerGroup;
     for (int p = 0; p < levelCount; p++) {             /* uniform trip count */
         const int first = table[p];
@@ -385,7 +389,7 @@ KW_GLOBAL_KERNEL void kernelPrePartialsFusedLevels(KW_GLOBAL_VAR REAL* partials,
             const int k = firstPattern + (w - op * patternsPerGroup);
             if (k < totalPatterns)
                 fusedPreStep(partials, states, matrices, scaleFactors, table + (headRecords + first + op) * 8, k,
-                             totalPatterns, categoryCount);
+                             totalPatterns, partialsStride, statesStride, categoryCount);
         }
         KW_GLOBAL_FENCE;                               /* this level's outputs to the group's next levels */
     }
@@ -409,13 +413,14 @@ KW_GLOBAL_KERNEL void kernelEdgeDerivativesFused(KW_GLOBAL_VAR REAL* KW_RESTRICT
                                                  KW_GLOBAL_VAR REAL* KW_RESTRICT patternWeights,
                                                  KW_GLOBAL_VAR REAL* KW_RESTRICT out,
                                                  int totalPatterns, int categoryCount, int groupSize, int patternsPerEdge,
-                                                 int edgeCount, int squaredOffset, int edgeFlags) {
+                                                 int edgeCount, int squaredOffset, int edgeFlags, int partialsStride, int statesStride) {
     KW_LOCAL_MEM REAL fsReduce[MULTI_NODE_SUM_BLOCK_SIZE];
     const KW_GLOBAL_VAR unsigned int* r = table + KW_GROUP_ID_0 * 4;
     const int isStates = (r[0] == 2);
+    const POOL_OFFSET belowOffset = POOL_SLOT(r[1], isStates ? statesStride : partialsStride);
     REAL sum = 0, squared = 0;
     for (int k = KW_LOCAL_ID_0; k < totalPatterns; k += MULTI_NODE_SUM_BLOCK_SIZE) {
-        const int state = isStates ? states[r[1] + k] : 0;
+        const int state = isStates ? states[belowOffset + k] : 0;
         REAL numerator[4], denominator[4], below[4];
         for (int s = 0; s < 4; s++) {
             numerator[s] = denominator[s] = 0;
@@ -427,8 +432,8 @@ KW_GLOBAL_KERNEL void kernelEdgeDerivativesFused(KW_GLOBAL_VAR REAL* KW_RESTRICT
             const KW_GLOBAL_VAR REAL* d = matrices + r[3] + l * 16;
             const REAL weight = weights[l];
             REAL above[4], q[4];
-            if (!isStates) FUSED_LEVEL_LOAD4(below, partials + r[1] + category)
-            FUSED_LEVEL_LOAD4(above, partials + r[2] + category)
+            if (!isStates) FUSED_LEVEL_LOAD4(below, partials + belowOffset + category)
+            FUSED_LEVEL_LOAD4(above, partials + POOL_SLOT(r[2], partialsStride) + category)
             FUSED_LEVEL_APPLY_T(q, d, above, k & 3)
             for (int s = 0; s < 4; s++) {
                 FMA(below[s], above[s] * weight, denominator[s]);
@@ -461,7 +466,7 @@ kernelUpPartialsFused(KW_GLOBAL_VAR REAL* partials,
                       KW_GLOBAL_VAR REAL* scaleFactors,
                       const KW_GLOBAL_VAR unsigned int* KW_RESTRICT ptrOffsets,
                       int opCount, int totalPatterns, int matrixCount,
-                      int layoutParam, int cumulativeOffset, int fusedFlags) {
+                      int layoutParam, int cumulativeOffset, int fusedFlags, int partialsStride, int statesStride) {
     SUM_PARTIALS_PARTIALS_X_DECLARE_GPU()              /* sMatrix1/2, sPartials1/2; states-partials reuses them */
     KW_LOCAL_MEM REAL fsRedX[PATTERN_BLOCK_SIZE][PADDED_STATE_COUNT];
     KW_GLOBAL_VAR REAL* cumulativeScaling = scaleFactors + cumulativeOffset;
@@ -470,7 +475,7 @@ kernelUpPartialsFused(KW_GLOBAL_VAR REAL* partials,
     for (int k = 0; k < opCount; k++) {                /* uniform trip count */
         const int opIndexPtr = k * 8;
         const unsigned int kind = FUSED_KIND(ptrOffsets[opIndexPtr]), mode = FUSED_MODE(ptrOffsets[opIndexPtr]);
-        KW_GLOBAL_VAR REAL* partials3 = partials + ptrOffsets[opIndexPtr + 4];
+        KW_GLOBAL_VAR REAL* partials3 = partials + POOL_SLOT(ptrOffsets[opIndexPtr + 4], partialsStride);
         KW_GLOBAL_VAR REAL* matrices1 = matrices + ptrOffsets[opIndexPtr + 5];
         KW_GLOBAL_VAR REAL* matrices2 = matrices + ptrOffsets[opIndexPtr + 6];
         REAL tmax = 0;
@@ -478,19 +483,19 @@ kernelUpPartialsFused(KW_GLOBAL_VAR REAL* partials,
             DETERMINE_INDICES_X_CATEGORY_GPU(c)        /* matrix, patternCount, deltas, deltaMatrix, u */
             REAL v = 0;
             if (kind == 1) {
-                KW_GLOBAL_VAR REAL* partials1 = partials + ptrOffsets[opIndexPtr + 2];
-                KW_GLOBAL_VAR REAL* partials2 = partials + ptrOffsets[opIndexPtr + 3];
+                KW_GLOBAL_VAR REAL* partials1 = partials + POOL_SLOT(ptrOffsets[opIndexPtr + 2], partialsStride);
+                KW_GLOBAL_VAR REAL* partials2 = partials + POOL_SLOT(ptrOffsets[opIndexPtr + 3], partialsStride);
                 SUM_PARTIALS_PARTIALS_X_PTRS_GPU()
                 SUM_PARTIALS_PARTIALS_X_BODY_GPU()
                 v = sum1 * sum2;
             } else if (kind == 2) {
-                KW_GLOBAL_VAR int*  states1   = states   + ptrOffsets[opIndexPtr + 2];
-                KW_GLOBAL_VAR REAL* partials2 = partials + ptrOffsets[opIndexPtr + 3];
+                KW_GLOBAL_VAR int*  states1   = states   + POOL_SLOT(ptrOffsets[opIndexPtr + 2], statesStride);
+                KW_GLOBAL_VAR REAL* partials2 = partials + POOL_SLOT(ptrOffsets[opIndexPtr + 3], partialsStride);
                 SUM_STATES_PARTIALS_X_BODY_GPU()
                 v = sum1 * sum2;
             } else if (pattern < totalPatterns) {      /* the macro reads states[pattern] unguarded; no barriers */
-                KW_GLOBAL_VAR int* states1 = states + ptrOffsets[opIndexPtr + 2];
-                KW_GLOBAL_VAR int* states2 = states + ptrOffsets[opIndexPtr + 3];
+                KW_GLOBAL_VAR int* states1 = states + POOL_SLOT(ptrOffsets[opIndexPtr + 2], statesStride);
+                KW_GLOBAL_VAR int* states2 = states + POOL_SLOT(ptrOffsets[opIndexPtr + 3], statesStride);
                 SUM_STATES_STATES_X_GPU(v)
             }
             if (pattern < totalPatterns) {
@@ -558,9 +563,11 @@ KW_DEVICE_FUNC REAL fusedLevelStep(KW_GLOBAL_VAR REAL* partials,
                                    const KW_GLOBAL_VAR REAL* matrices,
                                    const KW_GLOBAL_VAR REAL* scaleFactors,
                                    const KW_GLOBAL_VAR unsigned int* r,
-                                   int k, int tile, int totalPatterns, int categoryCount, int fusedFlags, int readAhead) {
+                                   int k, int tile, int totalPatterns, int partialsStride, int statesStride, int categoryCount, int fusedFlags, int readAhead) {
     const unsigned int kind = FUSED_KIND(r[0]), mode = FUSED_MODE(r[0]);
-    KW_GLOBAL_VAR REAL* out = partials + r[4] + k * PADDED_STATE_COUNT + tile * 4;
+    const POOL_OFFSET c1 = POOL_SLOT(r[2], (kind == 1) ? partialsStride : statesStride);
+    const POOL_OFFSET c2 = POOL_SLOT(r[3], (kind == 3) ? statesStride : partialsStride);
+    KW_GLOBAL_VAR REAL* out = partials + POOL_SLOT(r[4], partialsStride) + k * PADDED_STATE_COUNT + tile * 4;
     REAL max = 0;
     const REAL factor = (mode == 1) ? scaleFactors[r[7] + k] : (REAL) 1;
     const REAL oneOverFactor = (REAL) 1 / factor;
@@ -570,8 +577,8 @@ KW_DEVICE_FUNC REAL fusedLevelStep(KW_GLOBAL_VAR REAL* partials,
         const int category = (l * totalPatterns + k) * PADDED_STATE_COUNT;
         const KW_GLOBAL_VAR REAL* m1 = matrices + r[5] + l * PADDED_STATE_COUNT * PADDED_STATE_COUNT + tile * 4;
         const KW_GLOBAL_VAR REAL* m2 = matrices + r[6] + l * PADDED_STATE_COUNT * PADDED_STATE_COUNT + tile * 4;
-        const KW_GLOBAL_VAR REAL* p1 = partials + r[2] + category;   /* read for PP only */
-        const KW_GLOBAL_VAR REAL* p2 = partials + r[3] + category;   /* read for PP and SP */
+        const KW_GLOBAL_VAR REAL* p1 = partials + c1 + category;   /* read for PP only */
+        const KW_GLOBAL_VAR REAL* p2 = partials + c2 + category;   /* read for PP and SP */
         REAL v0[4], v1[4], v[4];
         for (int s = 0; s < 4; s++) { v0[s] = 0; v1[s] = 0; }
         unsigned int touched = 0;
@@ -587,13 +594,13 @@ KW_DEVICE_FUNC REAL fusedLevelStep(KW_GLOBAL_VAR REAL* partials,
                 FUSED_LEVEL_SUM4(v1, m2, p2, i)
             }
         } else {
-            const int s1 = states[r[2] + k];
+            const int s1 = states[c1 + k];
             if (s1 < PADDED_STATE_COUNT) FUSED_LEVEL_LOAD4(v0, m1 + s1 * PADDED_STATE_COUNT)
             else                         { for (int s = 0; s < 4; s++) v0[s] = 1; }
             if (kind == 2) {
                 for (int i = 0; i < PADDED_STATE_COUNT; i += 4) FUSED_LEVEL_SUM4(v1, m2, p2, i)
             } else {
-                const int s2 = states[r[3] + k];
+                const int s2 = states[c2 + k];
                 if (s2 < PADDED_STATE_COUNT) FUSED_LEVEL_LOAD4(v1, m2 + s2 * PADDED_STATE_COUNT)
                 else                         { for (int s = 0; s < 4; s++) v1[s] = 1; }
             }
@@ -611,8 +618,8 @@ KW_DEVICE_FUNC REAL fusedLevelStep(KW_GLOBAL_VAR REAL* partials,
 /* Divides the tile a write operation's fusedLevelStep stored by the pattern's largest value */
 KW_DEVICE_FUNC void fusedLevelScale(KW_GLOBAL_VAR REAL* partials,
                                     const KW_GLOBAL_VAR unsigned int* r,
-                                    int k, int tile, int totalPatterns, int categoryCount, int fusedFlags, REAL patMax) {
-    KW_GLOBAL_VAR REAL* out = partials + r[4] + k * PADDED_STATE_COUNT + tile * 4;
+                                    int k, int tile, int totalPatterns, int partialsStride, int categoryCount, int fusedFlags, REAL patMax) {
+    KW_GLOBAL_VAR REAL* out = partials + POOL_SLOT(r[4], partialsStride) + k * PADDED_STATE_COUNT + tile * 4;
     const REAL oneOverMax = (REAL) 1 / patMax;
     const int maxFast = FUSED_LEVEL_FAST(patMax);
     KW_NO_UNROLL
@@ -635,7 +642,7 @@ KW_GLOBAL_KERNEL void kernelUpPartialsFusedLevels(KW_GLOBAL_VAR REAL* partials,
                                                   KW_GLOBAL_VAR REAL* scaleFactors,
                                                   const KW_GLOBAL_VAR unsigned int* KW_RESTRICT table,
                                                   int headRecords, int levelCount, int totalPatterns, int categoryCount,
-                                                  int patternsPerGroup, int groupSize, int fusedFlags) {
+                                                  int patternsPerGroup, int groupSize, int fusedFlags, int partialsStride, int statesStride) {
     KW_LOCAL_MEM REAL fsTileMax[FUSED_LEVEL_MAX_GROUP];
     const int firstPattern = KW_GROUP_ID_0 * patternsPerGroup;
     const int tile = KW_LOCAL_ID_0 % FUSED_LEVEL_TILES, slot = KW_LOCAL_ID_0 / FUSED_LEVEL_TILES;
@@ -652,7 +659,7 @@ KW_GLOBAL_KERNEL void kernelUpPartialsFusedLevels(KW_GLOBAL_VAR REAL* partials,
             const KW_GLOBAL_VAR unsigned int* r = table + (headRecords + first + op) * 8;   /* read when active */
             REAL tileMax = 0;
             if (active)
-                tileMax = fusedLevelStep(partials, states, matrices, scaleFactors, r, k, tile, totalPatterns,
+                tileMax = fusedLevelStep(partials, states, matrices, scaleFactors, r, k, tile, totalPatterns, partialsStride, statesStride,
                                          categoryCount, fusedFlags, readAhead);
             if (fusedFlags & FUSED_HAS_WRITES) {       /* uniform */
                 fsTileMax[KW_LOCAL_ID_0] = tileMax;
@@ -669,7 +676,7 @@ KW_GLOBAL_KERNEL void kernelUpPartialsFusedLevels(KW_GLOBAL_VAR REAL* partials,
                 }
                 KW_LOCAL_FENCE;
                 if (active && FUSED_MODE(r[0]) == 2)
-                    fusedLevelScale(partials, r, k, tile, totalPatterns, categoryCount, fusedFlags,
+                    fusedLevelScale(partials, r, k, tile, totalPatterns, partialsStride, categoryCount, fusedFlags,
                                     fsTileMax[slot * FUSED_LEVEL_TILES]);
                 KW_LOCAL_FENCE;                        /* the next round rewrites fsTileMax */
             }
@@ -687,14 +694,14 @@ KW_DEVICE_FUNC void fusedPreProduct(KW_GLOBAL_VAR REAL* partials,
                                     const KW_GLOBAL_VAR REAL* scaleFactors,
                                     const KW_GLOBAL_VAR unsigned int* r,
                                     KW_LOCAL_VAR REAL* row,
-                                    int k, int l, int tile, int totalPatterns, int readAhead) {
+                                    int k, int l, int tile, int totalPatterns, int partialsStride, int statesStride, int readAhead) {
     const unsigned int kind = FUSED_KIND(r[0]);
     const REAL scale = FUSED_MODE(r[0]) == 1 ? ((REAL)1 / scaleFactors[r[7] + k]) : (REAL)1;
     const int category = (l * totalPatterns + k) * PADDED_STATE_COUNT;
     const KW_GLOBAL_VAR REAL* m1 = matrices + r[5] + l * PADDED_STATE_COUNT * PADDED_STATE_COUNT + tile * 4;
     const KW_GLOBAL_VAR REAL* m2 = matrices + r[6] + l * PADDED_STATE_COUNT * PADDED_STATE_COUNT + tile * 4;
-    const KW_GLOBAL_VAR REAL* parent = partials + r[2] + category + tile * 4;
-    const KW_GLOBAL_VAR REAL* p2 = partials + r[3] + category;   /* read for partials only */
+    const KW_GLOBAL_VAR REAL* parent = partials + POOL_SLOT(r[2], partialsStride) + category + tile * 4;
+    const KW_GLOBAL_VAR REAL* p2 = partials + POOL_SLOT(r[3], partialsStride) + category;   /* read for partials only */
     REAL sibling[4], above[4];
     unsigned int touched = 0;
     if (readAhead) {
@@ -709,7 +716,7 @@ KW_DEVICE_FUNC void fusedPreProduct(KW_GLOBAL_VAR REAL* partials,
     if (kind == 1) {
         for (int i = 0; i < PADDED_STATE_COUNT; i += 4) FUSED_LEVEL_SUM4(sibling, m2, p2, i)
     } else {
-        const int s2 = states[r[3] + k];
+        const int s2 = states[POOL_SLOT(r[3], statesStride) + k];
         if (s2 < PADDED_STATE_COUNT) FUSED_LEVEL_LOAD4(sibling, m2 + s2 * PADDED_STATE_COUNT)
         else                         { for (int s = 0; s < 4; s++) sibling[s] = 1; }
     }
@@ -721,9 +728,9 @@ KW_DEVICE_FUNC void fusedPreSum(KW_GLOBAL_VAR REAL* partials,
                                 const KW_GLOBAL_VAR REAL* matrices,
                                 const KW_GLOBAL_VAR unsigned int* r,
                                 KW_LOCAL_VAR REAL* row,
-                                int k, int l, int tile, int totalPatterns) {
+                                int k, int l, int tile, int totalPatterns, int partialsStride) {
     const KW_GLOBAL_VAR REAL* m1 = matrices + r[5] + l * PADDED_STATE_COUNT * PADDED_STATE_COUNT + tile * 4;
-    KW_GLOBAL_VAR REAL* out = partials + r[4] + (l * totalPatterns + k) * PADDED_STATE_COUNT + tile * 4;
+    KW_GLOBAL_VAR REAL* out = partials + POOL_SLOT(r[4], partialsStride) + (l * totalPatterns + k) * PADDED_STATE_COUNT + tile * 4;
     REAL v[4];
     for (int s = 0; s < 4; s++) v[s] = 0;
     for (int i = 0; i < PADDED_STATE_COUNT; i += 4) {
@@ -748,7 +755,7 @@ KW_GLOBAL_KERNEL void kernelPrePartialsFusedLevels(KW_GLOBAL_VAR REAL* partials,
                                                    KW_GLOBAL_VAR REAL* KW_RESTRICT scaleFactors,
                                                    const KW_GLOBAL_VAR unsigned int* KW_RESTRICT table,
                                                    int headRecords, int levelCount, int totalPatterns, int categoryCount,
-                                                   int patternsPerGroup, int groupSize) {
+                                                   int patternsPerGroup, int groupSize, int partialsStride, int statesStride) {
     KW_LOCAL_MEM REAL fsProduct[FUSED_PRE_MAX_GROUP * 4];
     const int firstPattern = KW_GROUP_ID_0 * patternsPerGroup;
     const int tile = KW_LOCAL_ID_0 % FUSED_LEVEL_TILES, slot = KW_LOCAL_ID_0 / FUSED_LEVEL_TILES;
@@ -767,10 +774,10 @@ KW_GLOBAL_KERNEL void kernelPrePartialsFusedLevels(KW_GLOBAL_VAR REAL* partials,
             for (int l = 0; l < categoryCount; l++) {
                 KW_LOCAL_VAR REAL* row = fsProduct + slot * PADDED_STATE_COUNT;
                 if (active)
-                    fusedPreProduct(partials, states, matrices, scaleFactors, r, row, k, l, tile, totalPatterns, readAhead);
+                    fusedPreProduct(partials, states, matrices, scaleFactors, r, row, k, l, tile, totalPatterns, partialsStride, statesStride, readAhead);
                 KW_LOCAL_FENCE;
                 if (active)
-                    fusedPreSum(partials, matrices, r, row, k, l, tile, totalPatterns);
+                    fusedPreSum(partials, matrices, r, row, k, l, tile, totalPatterns, partialsStride);
                 KW_LOCAL_FENCE;
             }
         }
@@ -787,12 +794,13 @@ KW_DEVICE_FUNC void fusedEdgeTile(const KW_GLOBAL_VAR REAL* partials,
                                   const KW_GLOBAL_VAR REAL* weights,
                                   const KW_GLOBAL_VAR unsigned int* r,
                                   REAL* numerator, REAL* denominator,
-                                  int k, int tile, int totalPatterns, int categoryCount) {
+                                  int k, int tile, int totalPatterns, int partialsStride, int statesStride, int categoryCount) {
     const int isStates = (r[0] == 2);
+    const POOL_OFFSET belowOffset = POOL_SLOT(r[1], isStates ? statesStride : partialsStride);
     int only = -1;                                     /* the known state's place in the tile */
     REAL below[4];
     if (isStates) {
-        const int state = states[r[1] + k];
+        const int state = states[belowOffset + k];
         if (state < PADDED_STATE_COUNT) {
             if (state / 4 != tile) return;
             only = state - tile * 4;
@@ -803,10 +811,10 @@ KW_DEVICE_FUNC void fusedEdgeTile(const KW_GLOBAL_VAR REAL* partials,
     for (int l = 0; l < categoryCount; l++) {
         const int category = (l * totalPatterns + k) * PADDED_STATE_COUNT;
         const KW_GLOBAL_VAR REAL* d = matrices + r[3] + l * PADDED_STATE_COUNT * PADDED_STATE_COUNT + tile * 4;
-        const KW_GLOBAL_VAR REAL* above = partials + r[2] + category;
+        const KW_GLOBAL_VAR REAL* above = partials + POOL_SLOT(r[2], partialsStride) + category;
         const REAL weight = weights[l];
         REAL own[4], q[4];
-        if (!isStates) FUSED_LEVEL_LOAD4(below, partials + r[1] + category + tile * 4)
+        if (!isStates) FUSED_LEVEL_LOAD4(below, partials + belowOffset + category + tile * 4)
         FUSED_LEVEL_LOAD4(own, above + tile * 4)
         for (int s = 0; s < 4; s++) q[s] = 0;
         if (only >= 0) {
@@ -845,7 +853,7 @@ KW_GLOBAL_KERNEL void kernelEdgeDerivativesFused(KW_GLOBAL_VAR REAL* KW_RESTRICT
                                                  KW_GLOBAL_VAR REAL* KW_RESTRICT patternWeights,
                                                  KW_GLOBAL_VAR REAL* KW_RESTRICT out,
                                                  int totalPatterns, int categoryCount, int groupSize, int patternsPerEdge,
-                                                 int edgeCount, int squaredOffset, int edgeFlags) {
+                                                 int edgeCount, int squaredOffset, int edgeFlags, int partialsStride, int statesStride) {
     KW_LOCAL_MEM REAL fsNumerator[FUSED_EDGE_MAX_GROUP * 4], fsDenominator[FUSED_EDGE_MAX_GROUP * 4];
     KW_LOCAL_MEM REAL fsSum[MULTI_NODE_SUM_BLOCK_SIZE], fsSquared[MULTI_NODE_SUM_BLOCK_SIZE];
     const int tile = KW_LOCAL_ID_0 % FUSED_LEVEL_TILES;
@@ -866,7 +874,7 @@ KW_GLOBAL_KERNEL void kernelEdgeDerivativesFused(KW_GLOBAL_VAR REAL* KW_RESTRICT
         REAL numerator[4], denominator[4];
         for (int s = 0; s < 4; s++) numerator[s] = denominator[s] = 0;
         if (active)
-            fusedEdgeTile(partials, states, matrices, weights, r, numerator, denominator, k, tile, totalPatterns, categoryCount);
+            fusedEdgeTile(partials, states, matrices, weights, r, numerator, denominator, k, tile, totalPatterns, partialsStride, statesStride, categoryCount);
         for (int s = 0; s < 4; s++) { rowN[s] = numerator[s]; rowD[s] = denominator[s]; }
         KW_LOCAL_FENCE;
         for (int apart = FUSED_EDGE_HALF; apart >= 4; apart >>= 1) {

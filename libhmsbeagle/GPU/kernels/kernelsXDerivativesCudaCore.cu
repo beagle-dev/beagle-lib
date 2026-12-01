@@ -151,7 +151,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsEdgeFirstDerivatives(KW_GLOBAL_VAR R
                                                                  KW_GLOBAL_VAR unsigned int* KW_RESTRICT instructions,
                                                                  KW_GLOBAL_VAR REAL* KW_RESTRICT weights,
                                                                  int skip,
-                                                                 int totalPatterns, int categoryCount) {
+                                                                 int totalPatterns, int categoryCount, int partialsStride) {
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     todo(); // TODO
 #else // GPU implementation
@@ -165,8 +165,8 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsEdgeFirstDerivatives(KW_GLOBAL_VAR R
     int node = KW_GROUP_ID_1 + skip;
     int instructionOffset = node * 3;
 
-    unsigned int partials1Offset = instructions[instructionOffset + 0];
-    unsigned int partials2Offset = instructions[instructionOffset + 1];
+    POOL_OFFSET  partials1Offset = POOL_SLOT(instructions[instructionOffset + 0], partialsStride);
+    POOL_OFFSET  partials2Offset = POOL_SLOT(instructions[instructionOffset + 1], partialsStride);
     unsigned int matrices1Offset = instructions[instructionOffset + 2];
 
     KW_LOCAL_MEM REAL sMatrix2[NEW_BLOCK_PEELING_SIZE][PADDED_STATE_COUNT];
@@ -287,7 +287,7 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesEdgeFirstDerivatives(KW_GLOBAL_VAR REA
                                                                KW_GLOBAL_VAR unsigned int* KW_RESTRICT instructions,
                                                                KW_GLOBAL_VAR REAL* KW_RESTRICT weights,
                                                                int skip,
-                                                               int totalPatterns, int categoryCount) {
+                                                               int totalPatterns, int categoryCount, int partialsStride, int statesStride) {
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     todo(); // TODO
 #else // GPU implementation
@@ -301,8 +301,8 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesEdgeFirstDerivatives(KW_GLOBAL_VAR REA
     int node = KW_GROUP_ID_1 + skip;
     int instructionOffset = node * 3;
 
-    unsigned int states1Offset   = instructions[instructionOffset + 0];
-    unsigned int partials2Offset = instructions[instructionOffset + 1];
+    POOL_OFFSET  states1Offset   = POOL_SLOT(instructions[instructionOffset + 0], statesStride);
+    POOL_OFFSET  partials2Offset = POOL_SLOT(instructions[instructionOffset + 1], partialsStride);
     unsigned int matrices1Offset = instructions[instructionOffset + 2];
 
     KW_LOCAL_MEM REAL sMatrix2[NEW_BLOCK_PEELING_SIZE][PADDED_STATE_COUNT];

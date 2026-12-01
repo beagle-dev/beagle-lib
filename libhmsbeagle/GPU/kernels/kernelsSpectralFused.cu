@@ -17,9 +17,10 @@
  * the group's later operations read what it wrote. Every operation of the call has the same eigen decomposition, so the rows
  * share the peeled matrix blocks as in those kernels, and each value is computed by the same steps in the same order.
  *
- * The table: the first operation of each level and their number (levelCount + 1 words, in headRecords records), then
- * SPECTRAL_FUSED_WORDS words per operation: child 1's and child 2's offsets (partials, or states), the destination's,
- * distances 1 and 2, flags, the scale buffer's offset.
+ * The table: the record of each level's first operation and the end (levelCount + 1 words, padded to whole records), then
+ * SPECTRAL_FUSED_WORDS words per operation: child 1's and child 2's slots (partials, or states), the destination's,
+ * distances 1 and 2, flags, the scale buffer's offset, the states pool's stride. (No more arguments than these: on AMD in
+ * double precision the kernels use every scalar register.)
  */
 
 #ifndef KW_GLOBAL_FENCE
@@ -40,15 +41,18 @@
     const int rest   = valid ? triple - op * patterns * categoryCount : 0; \
     const int matrix = rest / patterns; \
     const int pattern = firstPattern + (rest - matrix * patterns); \
-    KW_GLOBAL_VAR const unsigned int* rec = table + (headRecords + first + op) * SPECTRAL_FUSED_WORDS; \
+    KW_GLOBAL_VAR const unsigned int* rec = table + (first + op) * SPECTRAL_FUSED_WORDS; \
     const unsigned int flags = rec[5]; \
     const int y = (matrix * totalPatterns + pattern) * PADDED_STATE_COUNT;
 
 /* e^x - 1. For AMD in double precision with the rounding error of e^x: with expm1's constants the kernels spill scalar registers */
 #if defined(FW_TINYGPU_AMD) && defined(DOUBLE_PRECISION)
 #define SPECTRAL_FUSED_EXPM1(X) (exp(X) - 1)
+/* Evaluated here: comgr moves half of the exponentials to their use, past the first sums, and then spills vector registers */
+#define SPECTRAL_FUSED_EVALUATE(X) __asm__ volatile("" : "+v"(X));
 #else
 #define SPECTRAL_FUSED_EXPM1(X) expm1(X)
+#define SPECTRAL_FUSED_EVALUATE(X)
 #endif
 
 /* e^{Dt} - I of this thread's eigenstate for the two branches (SPECTRAL_EXP_TERMS_GPU), which have one eigen decomposition */
@@ -101,11 +105,11 @@ KW_GLOBAL_KERNEL void kernelSpectralProductLevels(
         KW_GLOBAL_VAR REAL* KW_RESTRICT distOrigin,
         KW_GLOBAL_VAR REAL* KW_RESTRICT scaleOrigin,
         KW_GLOBAL_VAR unsigned int* KW_RESTRICT table,
-        int headRecords,
         int levelCount,
         int totalPatterns,
         int categoryCount,
-        int perGroup) {
+        int perGroup,
+        int partialsStride) {
     const int state  = KW_LOCAL_ID_0;
     const int patIdx = KW_LOCAL_ID_1;
     const int firstPattern = KW_GROUP_ID_0 * perGroup;
@@ -127,9 +131,10 @@ KW_GLOBAL_KERNEL void kernelSpectralProductLevels(
             const bool states2 = (flags & SPECTRAL_LEVEL_CHILD2_STATES) != 0u;
             const bool root    = (flags & SPECTRAL_FUSED_ROOT) != 0u;
             SPECTRAL_FUSED_EXP_TERMS_GPU()
+            SPECTRAL_FUSED_EVALUATE(ds1) SPECTRAL_FUSED_EVALUATE(cs1) SPECTRAL_FUSED_EVALUATE(ds2) SPECTRAL_FUSED_EVALUATE(cs2)
             REAL x1 = (REAL)0, x2 = (REAL)0;   /* the children's partials for this state, which the products add; x1 a root operation's factor */
-            if (valid && !states1) x1 = partialsOrigin[rec[0] + y + state];
-            if (valid && !states2) x2 = partialsOrigin[rec[1] + y + state];
+            if (valid && !states1) x1 = partialsOrigin[POOL_SLOT(rec[0], partialsStride) + y + state];
+            if (valid && !states2) x2 = partialsOrigin[POOL_SLOT(rec[1], partialsStride) + y + state];
             sP1[patIdx][state] = x1;
             sQ2[patIdx][state] = x2;
             REAL q1 = (REAL)0, q2 = (REAL)0;
@@ -149,8 +154,8 @@ KW_GLOBAL_KERNEL void kernelSpectralProductLevels(
                 }
                 KW_LOCAL_FENCE;
             }
-            if (valid && states1) SPECTRAL_FUSED_STATES_GPU(toEigen1, rec[0], q1, x1)
-            if (valid && states2) SPECTRAL_FUSED_STATES_GPU(toEigen2, rec[1], q2, x2)
+            if (valid && states1) SPECTRAL_FUSED_STATES_GPU(toEigen1, POOL_SLOT(rec[0], rec[7]), q1, x1)
+            if (valid && states2) SPECTRAL_FUSED_STATES_GPU(toEigen2, POOL_SLOT(rec[1], rec[7]), q2, x2)
             sQ1[patIdx][state] = q1;
             sQ2[patIdx][state] = q2;
             KW_LOCAL_FENCE;
@@ -191,7 +196,7 @@ KW_GLOBAL_KERNEL void kernelSpectralProductLevels(
                     value = (sum1 + x1) * (sum2 + x2);
                 if (flags & SPECTRAL_LEVEL_FIXED_SCALE)
                     value *= ((REAL)1 / scaleOrigin[rec[6] + pattern]);
-                partialsOrigin[rec[2] + y + state] = value;
+                partialsOrigin[POOL_SLOT(rec[2], partialsStride) + y + state] = value;
             }
         }
         KW_GLOBAL_FENCE;                               /* this level's outputs to the group's next levels */
@@ -210,11 +215,11 @@ KW_GLOBAL_KERNEL void kernelSpectralBottomLevels(
         KW_GLOBAL_VAR REAL* KW_RESTRICT distOrigin,
         KW_GLOBAL_VAR REAL* KW_RESTRICT scaleOrigin,
         KW_GLOBAL_VAR unsigned int* KW_RESTRICT table,
-        int headRecords,
         int levelCount,
         int totalPatterns,
         int categoryCount,
-        int perGroup) {
+        int perGroup,
+        int partialsStride) {
     const int state  = KW_LOCAL_ID_0;
     const int patIdx = KW_LOCAL_ID_1;
     const int firstPattern = KW_GROUP_ID_0 * perGroup;
@@ -231,9 +236,9 @@ KW_GLOBAL_KERNEL void kernelSpectralBottomLevels(
             SPECTRAL_FUSED_TRIPLE_GPU()
             const bool states2 = (flags & SPECTRAL_LEVEL_CHILD2_STATES) != 0u;
             SPECTRAL_FUSED_EXP_TERMS_GPU()
-            const REAL p1 = valid ? partialsOrigin[rec[0] + y + state] : (REAL)0;
+            const REAL p1 = valid ? partialsOrigin[POOL_SLOT(rec[0], partialsStride) + y + state] : (REAL)0;
             REAL x = (REAL)0;                          /* what a product adds: the sibling's partials */
-            if (valid && !states2) x = partialsOrigin[rec[1] + y + state];
+            if (valid && !states2) x = partialsOrigin[POOL_SLOT(rec[1], partialsStride) + y + state];
             sQ[patIdx][state] = x;
 
             /* four peeled products: the sibling to and from the eigen basis (forward), then branch 1 (backward) */
@@ -253,7 +258,7 @@ KW_GLOBAL_KERNEL void kernelSpectralBottomLevels(
                     }
                     KW_LOCAL_FENCE;
                 }
-                if (step == 0 && valid && states2) SPECTRAL_FUSED_STATES_GPU(ievc, rec[1], q, x)
+                if (step == 0 && valid && states2) SPECTRAL_FUSED_STATES_GPU(ievc, POOL_SLOT(rec[1], rec[7]), q, x)
                 if (step == 1) {
                     q = (q + x) * p1;                  /* p_par o P_2 x_sib */
                     x = q;                             /* ... and then that product */
@@ -277,7 +282,7 @@ KW_GLOBAL_KERNEL void kernelSpectralBottomLevels(
                 REAL value = sQ[patIdx][state];
                 if (flags & SPECTRAL_LEVEL_FIXED_SCALE)
                     value *= ((REAL)1 / scaleOrigin[rec[6] + pattern]);
-                partialsOrigin[rec[2] + y + state] = value;
+                partialsOrigin[POOL_SLOT(rec[2], partialsStride) + y + state] = value;
             }
             KW_LOCAL_FENCE;                            /* before the next triples' loads overwrite sQ */
         }

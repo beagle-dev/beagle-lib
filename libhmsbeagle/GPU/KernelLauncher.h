@@ -267,6 +267,8 @@ private:
     unsigned int kCategoryCount;
     unsigned int kPatternCount;
     unsigned int kUnpaddedPatternCount;
+    unsigned int kPartialsStride;   // elements from one buffer of the partials pool to the next, and of the states pool
+    unsigned int kStatesStride;
     unsigned int kPatternBlockSize;
     unsigned int kMatrixBlockSize;
     unsigned int kSlowReweighing;
@@ -287,6 +289,9 @@ public:
 
     KernelLauncher(GPUInterface* inGpu);
 
+    // for the kernels whose queues hold the pools' slots
+    void SetPoolStrides(unsigned int partials, unsigned int states) { kPartialsStride = partials; kStatesStride = states; }
+
     ~KernelLauncher();
 
     // void SetupPartitioningKernelGrid(unsigned int partitionBlockCount);
@@ -296,7 +301,7 @@ public:
     void ReorderPatterns(GPUPtr dPartials,
                          GPUPtr dStates,
                          GPUPtr dStatesSort,
-                         GPUPtr dTipOffsets,
+                         GPUPtr dTipSlots,
                          GPUPtr dTipTypes,
                          GPUPtr dPatternsNewOrder,
                          GPUPtr dPatternWeights,

@@ -200,11 +200,11 @@ private:
     GPUPtr  dPartialsPtrs;
     // GPUPtr  dPartitionOffsets;
     GPUPtr  dPatternsNewOrder;
-    GPUPtr  dTipOffsets;
+    GPUPtr  dTipSlots;
     GPUPtr  dTipTypes;
     GPUPtr  dPartialsOrigin;
     int kPartialsPoolCapacity;  // slots in dPartialsOrigin, which may exceed kPartialsBufferCount (pattern reorder)
-    int kPartialsHandleCount;   // entries in dPartials and hPartialsOffsets, which may exceed kBufferCount
+    int kPartialsHandleCount;   // entries in dPartials and hPartialsSlots, which may exceed kBufferCount
     GPUPtr  dStatesOrigin;
     GPUPtr  dStatesSortOrigin;
     GPUPtr  dPatternWeightsSort;
@@ -212,9 +212,9 @@ private:
     unsigned int* hPartialsPtrs;
     unsigned int* hPartitionOffsets;
     unsigned int* hIntegratePartitionOffsets;
-    unsigned int* hPartialsOffsets;
-    unsigned int* hStatesOffsets;
-    int* hTipOffsets;
+    unsigned int* hPartialsSlots;   // the buffers' places in the pools
+    unsigned int* hStatesSlots;
+    int* hTipSlots;
     BeagleDeviceImplementationCodes kDeviceCode;
     long long kDeviceType;
     int kPartitionCount;
@@ -873,18 +873,22 @@ protected:
     // its handles with createSubPointer(origin, ...).
     int growPool(GPUPtr& origin, int& capacity, size_t strideBytes, int newCapacity, int usedSlots);
 
-    /* Accessors for the pooled partials/states origins and their per-index
-     * element offsets, and the per-eigen-decomposition matrix/eigenvalue
+    /* Accessors for the pooled partials/states origins, their buffers'
+     * slots and strides, and the per-eigen-decomposition matrix/eigenvalue
      * strides — needed by BeagleGPUSpectralImpl to build a single batched
      * offset-queue kernel argument (mirrors this class's own dPtrQueue
      * idiom) instead of resolving one GPUPtr per branch on the host. The
-     * offset accessors (not a naive index*stride recompute) are required
+     * slot accessors (not a naive index*stride recompute) are required
      * for correctness across tip/pattern resorting, which swaps which
      * physical buffer a logical index maps to. */
     GPUPtr getPartialsOrigin() const { return dPartialsOrigin; }
     GPUPtr getStatesOrigin() const { return dStatesOrigin; }
-    unsigned int getPartialsOffsetElements(int index) const { return hPartialsOffsets[index]; }
-    unsigned int getStatesOffsetElements(int index) const { return hStatesOffsets[index]; }
+    unsigned int getPartialsSlot(int index) const { return hPartialsSlots[index]; }
+    unsigned int getStatesSlot(int index) const { return hStatesSlots[index]; }
+    unsigned int getPartialsStrideElements() const { return kIndexOffsetPat; }
+    unsigned int getStatesStrideElements() const { return kIndexOffsetStates; }
+    // BASTA's and MTBD's queues hold element offsets
+    size_t partialsOffset(int index) const { return (size_t) hPartialsSlots[index] * kIndexOffsetPat; }
     unsigned int getEvecStrideElements() const { return kEvecOffset; }
     unsigned int getEvalStrideElements() const { return kEvalOffset; }
     // For BeagleGPUFusedImpl's op table: the matrix pool and its per-index stride, and the scale pool (0 without scale
@@ -1466,8 +1470,8 @@ private:
      * per branch (see STATUS.md for fields 0-8; 9-12 are the branch's row in
      * dAdjointSiteLogLk, 0 if not rescaled, and its post, pre and root scale
      * buffers' offsets in the scale pool), addressed via
-     * integer offsets into the pooled partials/states/evec/ievc/eigenvalue/
-     * distance/gradient origins — never per-branch device pointers. Grown
+     * slots of the pooled partials and states and integer offsets into the
+     * evec/ievc/eigenvalue/distance/gradient origins — never per-branch device pointers. Grown
      * lazily since branch count varies per calculateAdjointCrossProducts
      * call and isn't known at createInstance time. */
     static const int kAdjointQueueFieldsPerBranch = 13;
