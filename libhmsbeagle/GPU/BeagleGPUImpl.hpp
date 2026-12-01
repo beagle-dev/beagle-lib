@@ -13435,9 +13435,10 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calcEdgeFirstDerivatives(const int *postB
 BEAGLE_GPU_TEMPLATE
 void BeagleGPUImpl<BEAGLE_GPU_GENERIC>::initDerivatives(int replicates) {
 
+    // Edge derivatives write kPaddedPatternCount values per edge (at most kBufferCount edges);
+    // cross products write one kPaddedStateCount^2 block per replicate.
     int minSize = std::max(kPaddedStateCount * kPaddedStateCount * replicates,
-                           std::max(kPaddedPatternCount * kBufferCount,
-                                    kPaddedPatternCount * kPaddedPatternCount * replicates));
+                           kPaddedPatternCount * kBufferCount);
 
     if (kMultipleDerivativesLength < minSize) {
 
