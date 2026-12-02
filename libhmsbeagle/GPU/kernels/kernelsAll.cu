@@ -4959,17 +4959,18 @@ KW_GLOBAL_KERNEL void kernelForwardCoalescentSlab(
 
 
 
-#if defined(CUDA) && defined(DOUBLE_PRECISION)
+#if defined(DOUBLE_PRECISION) && (defined(CUDA) || defined(FW_HESSIAN)) && !defined(FW_OPENCL_CPU)
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // The edge Hessian (beagleCalculateEdgeHessian; BeagleGPUImpl::calcEdgeHessianDevice). Double-precision CUDA modules
-// only. A pass covers patterns [p0, p0 + Cp) of the C patterns; its R = K Cp rows are (category, pattern) pairs, row
+// and the OpenCL Hessian program (FW_HESSIAN, built at the first Hessian call; GPUInterface::BuildHessianProgram) only. A pass covers patterns [p0, p0 + Cp) of the C patterns; its R = K Cp rows are (category, pattern) pairs, row
 // r = cat Cp + (pattern - p0). Every per-row vector holds PADDED_STATE_COUNT doubles, the lanes from stateCount on
 // zero, and vector v of a buffer starts at v R PADDED_STATE_COUNT. Slots are the branches in the shared builder's
 // order (HessianTopology.h); nodes are the internal slots, then the root.
 //   G   per slot: the seed zdot_{x,x} = P_x u_x, then zdot_{c,x} as the sweep lifts x through its ancestors c
 //   Zv  per slot: z_x = P_x p_x;  Sv per slot: s_x = Q_x^T q_x
-//   NV  per node k, 4 vectors: f_{k,1} = rho_k z_c2, f_{k,2} = rho_k z_c1, w_k = omega w_cat q_k / l'_k and
-//       sv_k = omega w_cat s_k / l_k (f and sv at non-root nodes only)
+//   NV  per node k, HESSIAN_NV vectors: f_{k,1} = rho_k z_c2, f_{k,2} = rho_k z_c1, w_k = omega w_cat q_k / l'_k,
+//       eta_{k,s} = f_{k,s} o omega w_cat s_k / l_k (case 1) and xi_{k,1} = w_k o seed_c2, xi_{k,2} = w_k o seed_c1
+//       (case 2 against the other child); f and eta at non-root nodes only
 //   A   m x m: case sums a_ij (i < j) above the diagonal, sum omega g_i g_j on and below it;  Dg: sum omega h_x, then
 //       sum omega g_x;  flags: [0] a local likelihood underflowed (FLOATING_POINT), [1] stale post-order partials
 //       (GENERAL)
@@ -4985,46 +4986,48 @@ KW_GLOBAL_KERNEL void kernelForwardCoalescentSlab(
 #define HESS_NREC HESSIAN_NREC
 #define HESS_HREC HESSIAN_HREC
 #define HESS_GREC HESSIAN_GREC
+#define HESS_NV HESSIAN_NV
+#define HESS_NVEC(n, v) (((size_t) (n) * HESS_NV + (v)) * R * HESS_SP) // vector v of node n
 
-KW_DEVICE_FUNC bool hessBad(double x) { return !(x >= HESS_MIN_NORMAL) || isinf(x); }
+KW_DEVICE_FUNC int hessBad(double x) { return !(x >= HESS_MIN_NORMAL) || isinf(x); }
 
 // the sum of v over the block's HESS_BLOCK threads, in a fixed order (every thread gets it)
-KW_DEVICE_FUNC double hessBlockSum(double v, double* sh) {
-    const int t = threadIdx.x;
+KW_DEVICE_FUNC double hessBlockSum(double v, KW_LOCAL_VAR double* sh) {
+    const int t = KW_LOCAL_ID_0;
     sh[t] = v;
-    __syncthreads();
+    KW_LOCAL_FENCE;
     for (int h = HESS_BLOCK / 2; h > 0; h >>= 1) {
         if (t < h) sh[t] += sh[t + h];
-        __syncthreads();
+        KW_LOCAL_FENCE;
     }
     const double r = sh[0];
-    __syncthreads();
+    KW_LOCAL_FENCE;
     return r;
 }
 
-KW_GLOBAL_KERNEL void kernelHessianZero(REAL* x, unsigned int n) {
-    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+KW_GLOBAL_KERNEL void kernelHessianZero(KW_GLOBAL_VAR REAL* x, unsigned int n) {
+    for (size_t i = (size_t) KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0; i < n; i += (size_t) KW_NUM_GROUPS_0 * KW_LOCAL_SIZE_0)
         x[i] = 0.0;
 }
 
 // per (row, slot): z, s and the seed into Zv, Sv and G; l, <u, q> and <u, s> per row into rowSc (3 per row)
-KW_GLOBAL_KERNEL void kernelHessianBranch(REAL* G, REAL* Zv, REAL* Sv, REAL* rowSc, REAL* partials, int* states,
-                                          REAL* matrices, unsigned int* rec,
+KW_GLOBAL_KERNEL void kernelHessianBranch(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REAL* Zv, KW_GLOBAL_VAR REAL* Sv, KW_GLOBAL_VAR REAL* rowSc, KW_GLOBAL_VAR REAL* partials, KW_GLOBAL_VAR int* states,
+                                          KW_GLOBAL_VAR REAL* matrices, KW_GLOBAL_VAR unsigned int* rec,
                                           int R, int Cp, int p0, int PP, int S, int qLikeP) {
-    const int r = blockIdx.x * blockDim.x + threadIdx.x, x = blockIdx.y;
+    const int r = KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0, x = KW_GROUP_ID_1;
     if (r >= R) return;
-    const unsigned int* rx = rec + (size_t) x * HESS_BREC;
+    KW_GLOBAL_VAR const unsigned int* rx = rec + (size_t) x * HESS_BREC;
     const int cat = r / Cp, pat = p0 + r % Cp;
-    const REAL* Pm = matrices + rx[3] + (size_t) cat * HESS_SP * HESS_SP;
-    const REAL* Qm = matrices + rx[4] + (size_t) cat * HESS_SP * HESS_SP;
-    const REAL* q = partials + rx[2] + ((size_t) cat * PP + pat) * HESS_SP;
+    KW_GLOBAL_VAR const REAL* Pm = matrices + rx[3] + (size_t) cat * HESS_SP * HESS_SP;
+    KW_GLOBAL_VAR const REAL* Qm = matrices + rx[4] + (size_t) cat * HESS_SP * HESS_SP;
+    KW_GLOBAL_VAR const REAL* q = partials + rx[2] + ((size_t) cat * PP + pat) * HESS_SP;
     #define HESS_Q(a, b) (qLikeP ? Qm[(b) * HESS_SP + (a)] : Qm[(a) * HESS_SP + (b)]) // Q[a][b]
     const size_t o = ((size_t) x * R + r) * HESS_SP;
     REAL p[HESS_SP], u[HESS_SP];
     const int compact = rx[1];
     const int y = compact ? states[rx[0] + pat] : 0;
     if (!compact) {
-        const REAL* pp = partials + rx[0] + ((size_t) cat * PP + pat) * HESS_SP;
+        KW_GLOBAL_VAR const REAL* pp = partials + rx[0] + ((size_t) cat * PP + pat) * HESS_SP;
         for (int a = 0; a < S; a++) p[a] = pp[a];
     }
     for (int a = 0; a < S; a++) { // z = P p and u = Q p; a compact tip's p is column y, or all ones if missing
@@ -5058,20 +5061,20 @@ KW_GLOBAL_KERNEL void kernelHessianBranch(REAL* G, REAL* Zv, REAL* Sv, REAL* row
     } else {
         for (int a = 0; a < S; a++) lv += p[a] * q[a];
     }
-    REAL* sc = rowSc + ((size_t) x * R + r) * 3;
+    KW_GLOBAL_VAR REAL* sc = rowSc + ((size_t) x * R + r) * 3;
     sc[0] = lv; sc[1] = gv; sc[2] = hv;
     #undef HESS_Q
 }
 
 // per (pattern, slot): l_x = sum_cat w <p, q>, g_x = <u, q> / l_x and h_x = <u, s> / l_x pooled over categories:
 // gS = g, gW = omega g, hS = omega h (each slot's Cp values)
-KW_GLOBAL_KERNEL void kernelHessianBranchSites(REAL* rowSc, REAL* gS, REAL* gW, REAL* hS, REAL* catW, REAL* patW,
-                                               unsigned int* flags, int R, int Cp, int p0, int K) {
-    const int l = blockIdx.x * blockDim.x + threadIdx.x, x = blockIdx.y;
+KW_GLOBAL_KERNEL void kernelHessianBranchSites(KW_GLOBAL_VAR REAL* rowSc, KW_GLOBAL_VAR REAL* gS, KW_GLOBAL_VAR REAL* gW, KW_GLOBAL_VAR REAL* hS, KW_GLOBAL_VAR REAL* catW, KW_GLOBAL_VAR REAL* patW,
+                                               KW_GLOBAL_VAR unsigned int* flags, int R, int Cp, int p0, int K) {
+    const int l = KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0, x = KW_GROUP_ID_1;
     if (l >= Cp) return;
     REAL lc = 0.0, num = 0.0, num2 = 0.0;
     for (int cat = 0; cat < K; cat++) {
-        const REAL* sc = rowSc + ((size_t) x * R + cat * Cp + l) * 3;
+        KW_GLOBAL_VAR const REAL* sc = rowSc + ((size_t) x * R + cat * Cp + l) * 3;
         lc += catW[cat] * sc[0]; num += catW[cat] * sc[1]; num2 += catW[cat] * sc[2];
     }
     if (hessBad(lc)) flags[0] = 1;
@@ -5083,37 +5086,37 @@ KW_GLOBAL_KERNEL void kernelHessianBranchSites(REAL* rowSc, REAL* gS, REAL* gW, 
 }
 
 // per slot (block): Dg[x] += sum omega h, Dg[m + x] += sum omega g over the pass
-KW_GLOBAL_KERNEL void kernelHessianSlotSums(REAL* Dg, REAL* gW, REAL* hS, int Cp, int m) {
+KW_GLOBAL_KERNEL void kernelHessianSlotSums(KW_GLOBAL_VAR REAL* Dg, KW_GLOBAL_VAR REAL* gW, KW_GLOBAL_VAR REAL* hS, int Cp, int m) {
     KW_LOCAL_MEM double sh[HESS_BLOCK];
-    const int x = blockIdx.x;
+    const int x = KW_GROUP_ID_0;
     REAL sg = 0.0, sd = 0.0;
-    for (int l = threadIdx.x; l < Cp; l += HESS_BLOCK) { sg += gW[(size_t) x * Cp + l]; sd += hS[(size_t) x * Cp + l]; }
+    for (int l = KW_LOCAL_ID_0; l < Cp; l += HESS_BLOCK) { sg += gW[(size_t) x * Cp + l]; sd += hS[(size_t) x * Cp + l]; }
     sg = hessBlockSum(sg, sh);
     sd = hessBlockSum(sd, sh);
-    if (threadIdx.x == 0) { Dg[x] += sd; Dg[m + x] += sg; }
+    if (KW_LOCAL_ID_0 == 0) { Dg[x] += sd; Dg[m + x] += sg; }
 }
 
 // per (pattern, node): l'_k, l_k, rho_k, the residual check of the stored p_k, and the node's vectors
-KW_GLOBAL_KERNEL void kernelHessianNode(REAL* Zv, REAL* Sv, REAL* NV, REAL* partials, REAL* catW, REAL* patW,
-                                        unsigned int* flags, unsigned int* rec,
+KW_GLOBAL_KERNEL void kernelHessianNode(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REAL* Zv, KW_GLOBAL_VAR REAL* Sv, KW_GLOBAL_VAR REAL* NV, KW_GLOBAL_VAR REAL* partials, KW_GLOBAL_VAR REAL* catW, KW_GLOBAL_VAR REAL* patW,
+                                        KW_GLOBAL_VAR unsigned int* flags, KW_GLOBAL_VAR unsigned int* rec,
                                         int R, int Cp, int p0, int PP, int S, int K) {
-    const int l = blockIdx.x * blockDim.x + threadIdx.x, n = blockIdx.y;
+    const int l = KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0, n = KW_GROUP_ID_1;
     if (l >= Cp) return;
-    const unsigned int* rn = rec + (size_t) n * HESS_NREC;
+    KW_GLOBAL_VAR const unsigned int* rn = rec + (size_t) n * HESS_NREC;
     const bool root = rn[0] == HESS_ROOT;
     const int c1 = rn[1], c2 = rn[2], pat = p0 + l;
     const REAL omega = patW[pat];
     REAL lp = 0.0, lk = 0.0;
     for (int cat = 0; cat < K; cat++) {
         const size_t r = (size_t) cat * Cp + l;
-        const REAL* z1 = Zv + ((size_t) c1 * R + r) * HESS_SP;
-        const REAL* z2 = Zv + ((size_t) c2 * R + r) * HESS_SP;
-        const REAL* q = partials + rn[3] + ((size_t) cat * PP + pat) * HESS_SP;
+        KW_GLOBAL_VAR const REAL* z1 = Zv + ((size_t) c1 * R + r) * HESS_SP;
+        KW_GLOBAL_VAR const REAL* z2 = Zv + ((size_t) c2 * R + r) * HESS_SP;
+        KW_GLOBAL_VAR const REAL* q = partials + rn[3] + ((size_t) cat * PP + pat) * HESS_SP;
         REAL v = 0.0;
         for (int a = 0; a < S; a++) v += z1[a] * z2[a] * q[a];
         lp += catW[cat] * v;
         if (!root) {
-            const REAL* pk = partials + rn[4] + ((size_t) cat * PP + pat) * HESS_SP;
+            KW_GLOBAL_VAR const REAL* pk = partials + rn[4] + ((size_t) cat * PP + pat) * HESS_SP;
             REAL w = 0.0;
             for (int a = 0; a < S; a++) w += pk[a] * q[a];
             lk += catW[cat] * w;
@@ -5128,9 +5131,9 @@ KW_GLOBAL_KERNEL void kernelHessianNode(REAL* Zv, REAL* Sv, REAL* NV, REAL* part
             REAL maxPz = 0.0, residual = 0.0;
             for (int cat = 0; cat < K; cat++) {
                 const size_t r = (size_t) cat * Cp + l;
-                const REAL* z1 = Zv + ((size_t) c1 * R + r) * HESS_SP;
-                const REAL* z2 = Zv + ((size_t) c2 * R + r) * HESS_SP;
-                const REAL* pk = partials + rn[4] + ((size_t) cat * PP + pat) * HESS_SP;
+                KW_GLOBAL_VAR const REAL* z1 = Zv + ((size_t) c1 * R + r) * HESS_SP;
+                KW_GLOBAL_VAR const REAL* z2 = Zv + ((size_t) c2 * R + r) * HESS_SP;
+                KW_GLOBAL_VAR const REAL* pk = partials + rn[4] + ((size_t) cat * PP + pat) * HESS_SP;
                 for (int a = 0; a < S; a++) {
                     const REAL pz = z1[a] * z2[a];
                     maxPz = fmax(maxPz, fabs(pz));
@@ -5142,133 +5145,289 @@ KW_GLOBAL_KERNEL void kernelHessianNode(REAL* Zv, REAL* Sv, REAL* NV, REAL* part
     }
     for (int cat = 0; cat < K; cat++) {
         const size_t r = (size_t) cat * Cp + l;
-        const REAL* z1 = Zv + ((size_t) c1 * R + r) * HESS_SP;
-        const REAL* z2 = Zv + ((size_t) c2 * R + r) * HESS_SP;
-        const REAL* q = partials + rn[3] + ((size_t) cat * PP + pat) * HESS_SP;
-        REAL* f1 = NV + (((size_t) n * 4 + 0) * R + r) * HESS_SP;
-        REAL* f2 = NV + (((size_t) n * 4 + 1) * R + r) * HESS_SP;
-        REAL* wv = NV + (((size_t) n * 4 + 2) * R + r) * HESS_SP;
-        REAL* sv = NV + (((size_t) n * 4 + 3) * R + r) * HESS_SP;
+        KW_GLOBAL_VAR const REAL* z1 = Zv + ((size_t) c1 * R + r) * HESS_SP;
+        KW_GLOBAL_VAR const REAL* z2 = Zv + ((size_t) c2 * R + r) * HESS_SP;
+        KW_GLOBAL_VAR const REAL* q = partials + rn[3] + ((size_t) cat * PP + pat) * HESS_SP;
+        KW_GLOBAL_VAR const REAL* s1 = G + ((size_t) c1 * R + r) * HESS_SP; // the seeds
+        KW_GLOBAL_VAR const REAL* s2 = G + ((size_t) c2 * R + r) * HESS_SP;
+        KW_GLOBAL_VAR REAL* f1 = NV + HESS_NVEC(n, 0) + r * HESS_SP;
+        KW_GLOBAL_VAR REAL* f2 = NV + HESS_NVEC(n, 1) + r * HESS_SP;
+        KW_GLOBAL_VAR REAL* wv = NV + HESS_NVEC(n, 2) + r * HESS_SP;
+        KW_GLOBAL_VAR REAL* e1 = NV + HESS_NVEC(n, 3) + r * HESS_SP;
+        KW_GLOBAL_VAR REAL* e2 = NV + HESS_NVEC(n, 4) + r * HESS_SP;
+        KW_GLOBAL_VAR REAL* x1 = NV + HESS_NVEC(n, 5) + r * HESS_SP;
+        KW_GLOBAL_VAR REAL* x2 = NV + HESS_NVEC(n, 6) + r * HESS_SP;
         const REAL ww = omega * catW[cat];
-        for (int a = 0; a < S; a++) wv[a] = ww * q[a] / lp; // formed by division (l'_k may be tiny)
-        for (int a = S; a < HESS_SP; a++) wv[a] = 0.0;
+        for (int a = 0; a < S; a++) {
+            const REAL w = ww * q[a] / lp; // formed by division (l'_k may be tiny)
+            wv[a] = w; x1[a] = w * s2[a]; x2[a] = w * s1[a];
+        }
+        for (int a = S; a < HESS_SP; a++) { wv[a] = 0.0; x1[a] = 0.0; x2[a] = 0.0; }
         if (!root) {
-            const REAL* sk = Sv + ((size_t) rn[0] * R + r) * HESS_SP;
+            KW_GLOBAL_VAR const REAL* sk = Sv + ((size_t) rn[0] * R + r) * HESS_SP;
             const REAL scale = ww / lk;
-            for (int a = 0; a < S; a++) { f1[a] = rho * z2[a]; f2[a] = rho * z1[a]; sv[a] = sk[a] * scale; }
-            for (int a = S; a < HESS_SP; a++) { f1[a] = 0.0; f2[a] = 0.0; sv[a] = 0.0; }
+            for (int a = 0; a < S; a++) {
+                f1[a] = rho * z2[a]; f2[a] = rho * z1[a];
+                const REAL sv = sk[a] * scale;
+                e1[a] = f1[a] * sv; e2[a] = f2[a] * sv;
+            }
+            for (int a = S; a < HESS_SP; a++) { f1[a] = 0.0; f2[a] = 0.0; e1[a] = 0.0; e2[a] = 0.0; }
         }
     }
 }
 
-// per (node, kind) block, before the sweep: kind 0 a_{c1 c2} = sum seed_c1 o seed_c2 o w_k; kinds 1 and 2 (non-root)
-// the children's case 1, a_{c k} = sum seed_c o f_{k,side} o sv_k
-KW_GLOBAL_KERNEL void kernelHessianChildDots(REAL* G, REAL* NV, REAL* A, unsigned int* rec, int R, int m) {
+// per (node, kind) block, before the sweep: kind 0 a_{c1 c2} = sum seed_c1 o xi_{k,1}; kinds 1 and 2 (non-root) the
+// children's case 1, a_{c k} = sum seed_c o eta_{k,side}
+KW_GLOBAL_KERNEL void kernelHessianChildDots(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REAL* NV, KW_GLOBAL_VAR REAL* A, KW_GLOBAL_VAR unsigned int* rec, int R, int m) {
     KW_LOCAL_MEM double sh[HESS_BLOCK];
-    const int n = blockIdx.x, kind = blockIdx.y;
-    const unsigned int* rn = rec + (size_t) n * HESS_NREC;
+    const int n = KW_GROUP_ID_0, kind = KW_GROUP_ID_1;
+    KW_GLOBAL_VAR const unsigned int* rn = rec + (size_t) n * HESS_NREC;
     if (kind > 0 && rn[0] == HESS_ROOT) return; // the whole block
     const int c1 = rn[1], c2 = rn[2];
     const size_t X = (size_t) R * HESS_SP;
-    const REAL* a = G + (size_t) (kind == 2 ? c2 : c1) * X;
-    const REAL* b = (kind == 0) ? G + (size_t) c2 * X : NV + ((size_t) n * 4 + (kind - 1)) * X;
-    const REAL* w = NV + ((size_t) n * 4 + (kind == 0 ? 2 : 3)) * X;
+    KW_GLOBAL_VAR const REAL* a = G + (size_t) (kind == 2 ? c2 : c1) * X;
+    KW_GLOBAL_VAR const REAL* b = NV + HESS_NVEC(n, kind == 0 ? 5 : 2 + kind);
     REAL acc = 0.0;
-    for (size_t e = threadIdx.x; e < X; e += HESS_BLOCK) acc += a[e] * b[e] * w[e];
+    for (size_t e = KW_LOCAL_ID_0; e < X; e += HESS_BLOCK) acc += a[e] * b[e];
     acc = hessBlockSum(acc, sh);
-    if (threadIdx.x == 0) {
+    if (KW_LOCAL_ID_0 == 0) {
         if (kind == 0) A[(size_t) c1 * m + c2] += acc;
         else A[(size_t) (kind == 1 ? c1 : c2) * m + rn[0]] += acc;
     }
 }
 
 // one block per walker of a level's half-steps (k, c): the lift zdot_{c,i} = P_c (f_{c,side} o zdot_{c',i}) in place,
-// then case 1 a_{ik} (non-root k) and case 2 against the other child a_{i co} = sum zdot_{c,i} o seed_co o w_k.
-// rec + 10 hs0 .. rec + 10 hs1 are the level's half-steps; this block is walker first + blockIdx.x of the call
-KW_GLOBAL_KERNEL void kernelHessianWalk(REAL* G, REAL* NV, REAL* A, REAL* matrices, unsigned int* rec,
+// then case 1 a_{ik} = sum zdot_{c,i} o eta_{k,side} (non-root k) and case 2 against the other child
+// a_{i co} = sum zdot_{c,i} o xi_{k,side}. The reference for kernelHessianChain4, and the walk of padded S > 4.
+// rec + 10 hs0 .. rec + 10 hs1 are the level's half-steps; this block is walker first + KW_GROUP_ID_0 of the call
+KW_GLOBAL_KERNEL void kernelHessianWalk(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REAL* NV, KW_GLOBAL_VAR REAL* A, KW_GLOBAL_VAR REAL* matrices, KW_GLOBAL_VAR unsigned int* rec,
                                         int hs0, int hs1, int first, int R, int Cp, int S, int m) {
     KW_LOCAL_MEM double sh[HESS_BLOCK];
-    const unsigned int b = first + blockIdx.x;
+    const unsigned int b = first + KW_GROUP_ID_0;
     int lo = hs0, hi = hs1 - 1; // the last half-step whose first walker is <= b
     while (lo < hi) {
         const int mid = (lo + hi + 1) / 2;
         if (rec[(size_t) mid * HESS_HREC] <= b) lo = mid; else hi = mid - 1;
     }
-    const unsigned int* rh = rec + (size_t) lo * HESS_HREC;
+    KW_GLOBAL_VAR const unsigned int* rh = rec + (size_t) lo * HESS_HREC;
     const int i = rh[1] + (b - rh[0]);
     const int cSide = (i <= (int) rh[3]) ? 0 : 1;
     const unsigned int cNode = rh[4], kNode = rh[5], kSide = rh[6], co = rh[7], kSlot = rh[8];
-    const REAL* fc = NV + ((size_t) cNode * 4 + cSide) * R * HESS_SP;
-    const REAL* fk = NV + ((size_t) kNode * 4 + kSide) * R * HESS_SP;
-    const REAL* wk = NV + ((size_t) kNode * 4 + 2) * R * HESS_SP;
-    const REAL* svk = NV + ((size_t) kNode * 4 + 3) * R * HESS_SP;
-    const REAL* seedCo = G + (size_t) co * R * HESS_SP;
-    REAL* zi = G + (size_t) i * R * HESS_SP;
+    KW_GLOBAL_VAR const REAL* fc = NV + HESS_NVEC(cNode, cSide);
+    KW_GLOBAL_VAR const REAL* ek = NV + HESS_NVEC(kNode, 3 + kSide);
+    KW_GLOBAL_VAR const REAL* xk = NV + HESS_NVEC(kNode, 5 + kSide);
+    KW_GLOBAL_VAR REAL* zi = G + (size_t) i * R * HESS_SP;
     REAL acc1 = 0.0, acc2 = 0.0;
-    for (int r = threadIdx.x; r < R; r += HESS_BLOCK) {
+    for (int r = KW_LOCAL_ID_0; r < R; r += HESS_BLOCK) {
         const size_t o = (size_t) r * HESS_SP;
-        const REAL* Pm = matrices + rh[9] + (size_t) (r / Cp) * HESS_SP * HESS_SP;
+        KW_GLOBAL_VAR const REAL* Pm = matrices + rh[9] + (size_t) (r / Cp) * HESS_SP * HESS_SP;
         REAL v[HESS_SP];
         for (int a = 0; a < S; a++) v[a] = fc[o + a] * zi[o + a];
         for (int a = 0; a < S; a++) {
             REAL out = 0.0;
             for (int e = 0; e < S; e++) out += Pm[e * HESS_SP + a] * v[e];
             zi[o + a] = out;
-            if (kSlot != HESS_ROOT) acc1 += out * fk[o + a] * svk[o + a];
-            acc2 += out * seedCo[o + a] * wk[o + a];
+            if (kSlot != HESS_ROOT) acc1 += out * ek[o + a];
+            acc2 += out * xk[o + a];
         }
     }
     acc1 = hessBlockSum(acc1, sh);
     acc2 = hessBlockSum(acc2, sh);
-    if (threadIdx.x == 0) {
+    if (KW_LOCAL_ID_0 == 0) {
         if (kSlot != HESS_ROOT) A[(size_t) i * m + kSlot] += acc1;
         if (i < (int) co) A[(size_t) i * m + co] += acc2;
         else              A[(size_t) co * m + i] += acc2;
     }
 }
 
+#if PADDED_STATE_COUNT == 4
+// The chained walk (4 states): blocks of up to HESSIAN_CHAIN_WALKERS consecutive walkers of one chain segment, the
+// half-steps (parent(c_j), c_j) along a path c_0 (top) .. c_d whose parents all have one internal child except c_0's
+// (a node with two internal children, or the root). Walker w first steps at j = start[w] and walks up to j = 0; each
+// thread keeps its row of every walker's zdot in registers through the steps, and the node vectors of a step are read
+// once per row for all of the tile's walkers. The rows go in chunks of HESSIAN_BLOCK, split over Z blocks per tile
+// (grid.x = tiles x Z): block z takes chunks [z nChunks / Z, (z + 1) nChunks / Z). Per step and chunk the block sums
+// case 1 and case 2 in a fixed tree; with Z = 1 it adds them to A, whose entries for these walkers no other block
+// writes, else it stores them in row (tile row + j) Z + z of the split table (2 HESSIAN_CHAIN_WALKERS values per row)
+// and kernelHessianChainReduce adds the Z rows in order. Equal to kernelHessianWalk run level by level, up to rounding
+#define HESS_WT HESSIAN_CHAIN_WALKERS
+#define HESS_SREC HESSIAN_SREC
+#define HESS_TREC HESSIAN_TREC
+KW_GLOBAL_KERNEL void kernelHessianChain4(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REAL* NV, KW_GLOBAL_VAR REAL* A,
+                                          KW_GLOBAL_VAR REAL* matrices, KW_GLOBAL_VAR unsigned int* tiles,
+                                          KW_GLOBAL_VAR unsigned int* steps, KW_GLOBAL_VAR REAL* table,
+                                          int first, int Z, int R, int Cp, int m) {
+    KW_LOCAL_MEM double sh[2 * HESS_WT][HESS_BLOCK];
+    KW_LOCAL_MEM double shPart[2 * HESS_WT][8];
+    const int t = KW_LOCAL_ID_0;
+    const int z = KW_GROUP_ID_0 % Z;
+    KW_GLOBAL_VAR const unsigned int* tr = tiles + (size_t) (first + KW_GROUP_ID_0 / Z) * HESS_TREC;
+    KW_GLOBAL_VAR const unsigned int* seg = steps + (size_t) tr[0] * HESS_SREC;
+    const int smax = tr[1], i0 = tr[2], n = tr[3];
+    const size_t tableRow = tr[4];
+    int start[HESS_WT]; // every per-walker loop is unrolled, so these arrays stay in registers
+    #pragma unroll
+    for (int w = 0; w < HESS_WT; w++) start[w] = (w < n) ? (int) tr[5 + w] : -1;
+    const size_t X = (size_t) R * 4;
+    const int nChunks = (R + HESS_BLOCK - 1) / HESS_BLOCK;
+    const int ch0 = (int) (((long) nChunks * z) / Z), ch1 = (int) (((long) nChunks * (z + 1)) / Z);
+    for (int ch = ch0; ch < ch1; ch++) {
+        const int r = ch * HESS_BLOCK + t;
+        const bool valid = r < R;
+        const size_t o = (size_t) r * 4;
+        REAL zv[HESS_WT][4];
+        #pragma unroll
+        for (int w = 0; w < HESS_WT; w++)
+            #pragma unroll
+            for (int a = 0; a < 4; a++) zv[w][a] = (valid && w < n) ? G[(size_t) (i0 + w) * X + o + a] : 0.0;
+        for (int j = smax; j >= 0; j--) {
+            KW_GLOBAL_VAR const unsigned int* st = seg + (size_t) j * HESS_SREC;
+            const int child1c = st[2];
+            const unsigned int kSlot = st[7];
+            REAL acc[2 * HESS_WT];
+            #pragma unroll
+            for (int v = 0; v < 2 * HESS_WT; v++) acc[v] = 0.0;
+            if (valid) {
+                KW_GLOBAL_VAR const REAL* Pm = matrices + st[3] + (size_t) (r / Cp) * 16;
+                REAL P[16], f1[4], f2[4], e[4], x[4];
+                for (int q = 0; q < 16; q++) P[q] = Pm[q];
+                KW_GLOBAL_VAR const REAL* pf1 = NV + HESS_NVEC(st[1], 0) + o;
+                KW_GLOBAL_VAR const REAL* pf2 = NV + HESS_NVEC(st[1], 1) + o;
+                KW_GLOBAL_VAR const REAL* pe = NV + HESS_NVEC(st[4], 3 + st[5]) + o;
+                KW_GLOBAL_VAR const REAL* px = NV + HESS_NVEC(st[4], 5 + st[5]) + o;
+                for (int a = 0; a < 4; a++) { f1[a] = pf1[a]; f2[a] = pf2[a]; e[a] = pe[a]; x[a] = px[a]; }
+                #pragma unroll
+                for (int w = 0; w < HESS_WT; w++) {
+                    if (start[w] >= j) { // walking (start -1: no walker)
+                        const bool side1 = (i0 + w) <= child1c;
+                        REAL v[4], out[4];
+                        for (int a = 0; a < 4; a++) v[a] = (side1 ? f1[a] : f2[a]) * zv[w][a];
+                        for (int a = 0; a < 4; a++) {
+                            out[a] = P[a] * v[0];
+                            out[a] = fma(P[4 + a], v[1], out[a]);
+                            out[a] = fma(P[8 + a], v[2], out[a]);
+                            out[a] = fma(P[12 + a], v[3], out[a]);
+                        }
+                        REAL d1 = 0.0, d2 = 0.0;
+                        for (int a = 0; a < 4; a++) {
+                            zv[w][a] = out[a];
+                            d1 = fma(out[a], e[a], d1);
+                            d2 = fma(out[a], x[a], d2);
+                        }
+                        acc[w] = d1;
+                        acc[HESS_WT + w] = d2;
+                    }
+                }
+            }
+            // the block sums in two rounds: 8 threads per value each add 16 threads' terms, then 8 partial sums
+            #pragma unroll
+            for (int v = 0; v < 2 * HESS_WT; v++) sh[v][t] = acc[v];
+            KW_LOCAL_FENCE;
+            {
+                const int v = t >> 3, q = t & 7; // HESS_BLOCK = 128 = 2 HESS_WT x 8
+                REAL p = 0.0;
+                for (int u = 0; u < HESS_BLOCK / 8; u++) p += sh[v][q + 8 * u];
+                shPart[v][q] = p;
+            }
+            KW_LOCAL_FENCE;
+            if (t < 2 * HESS_WT) {
+                REAL p = 0.0;
+                for (int q = 0; q < 8; q++) p += shPart[t][q];
+                sh[t][0] = p;
+            }
+            KW_LOCAL_FENCE;
+            if (Z == 1) {
+                if (t == 0) {
+                    const int co = st[6];
+                    for (int w = 0; w < n; w++) {
+                        if (start[w] < j) continue;
+                        const int i = i0 + w;
+                        if (kSlot != HESS_ROOT) A[(size_t) i * m + kSlot] += sh[w][0];
+                        if (i < co) A[(size_t) i * m + co] += sh[HESS_WT + w][0];
+                        else        A[(size_t) co * m + i] += sh[HESS_WT + w][0];
+                    }
+                }
+            } else if (t < 2 * HESS_WT) { // this block's row of the split table: stored by its first chunk
+                KW_GLOBAL_VAR REAL* row = table + ((tableRow + j) * Z + z) * (2 * HESS_WT);
+                row[t] = (ch == ch0) ? sh[t][0] : row[t] + sh[t][0];
+            }
+            KW_LOCAL_FENCE;
+        }
+        #pragma unroll
+        for (int w = 0; w < HESS_WT; w++)
+            if (valid && w < n)
+                for (int a = 0; a < 4; a++) G[(size_t) (i0 + w) * X + o + a] = zv[w][a];
+    }
+}
+
+// the split tables of a kernelHessianChain4 launch into A: one block per tile, each (step, walker) summed over its Z
+// rows in order
+KW_GLOBAL_KERNEL void kernelHessianChainReduce(KW_GLOBAL_VAR REAL* A, KW_GLOBAL_VAR unsigned int* tiles,
+                                               KW_GLOBAL_VAR unsigned int* steps, KW_GLOBAL_VAR REAL* table,
+                                               int first, int Z, int m) {
+    KW_GLOBAL_VAR const unsigned int* tr = tiles + (size_t) (first + KW_GROUP_ID_0) * HESS_TREC;
+    KW_GLOBAL_VAR const unsigned int* seg = steps + (size_t) tr[0] * HESS_SREC;
+    const int smax = tr[1], i0 = tr[2], n = tr[3];
+    for (int e = KW_LOCAL_ID_0; e < (smax + 1) * 2 * HESS_WT; e += KW_LOCAL_SIZE_0) {
+        const int j = e / (2 * HESS_WT), v = e % (2 * HESS_WT), w = v % HESS_WT;
+        if (w >= n || (int) tr[5 + w] < j) continue;
+        KW_GLOBAL_VAR const REAL* col = table + ((size_t) tr[4] + j) * Z * (2 * HESS_WT) + v;
+        REAL s = 0.0;
+        for (int z = 0; z < Z; z++) s += col[(size_t) z * (2 * HESS_WT)];
+        KW_GLOBAL_VAR const unsigned int* st = seg + (size_t) j * HESS_SREC;
+        const int i = i0 + w, co = st[6];
+        if (v < HESS_WT) {
+            if (st[7] != HESS_ROOT) A[(size_t) i * m + st[7]] += s;
+        } else {
+            if (i < co) A[(size_t) i * m + co] += s;
+            else        A[(size_t) co * m + i] += s;
+        }
+    }
+}
+#endif // PADDED_STATE_COUNT == 4
+
 // one 16 x 16 block per tile of a wide node k's descendant x descendant block: A[i][j] += sum zdot_i o w_k o zdot_j
 // over the pass's rows and states (i below the first child, j below the second, so i < j)
-KW_GLOBAL_KERNEL void kernelHessianGemm(REAL* G, REAL* NV, REAL* A, unsigned int* rec, int first, int R, int m) {
+KW_GLOBAL_KERNEL void kernelHessianGemm(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REAL* NV, KW_GLOBAL_VAR REAL* A, KW_GLOBAL_VAR unsigned int* rec, int first, int R, int m) {
     KW_LOCAL_MEM double As[HESS_TILE][HESS_TILE + 1];
     KW_LOCAL_MEM double Bs[HESS_TILE][HESS_TILE + 1];
-    const unsigned int* rg = rec + (size_t) (first + blockIdx.x) * HESS_GREC;
+    KW_GLOBAL_VAR const unsigned int* rg = rec + (size_t) (first + KW_GROUP_ID_0) * HESS_GREC;
     const int i0 = rg[0], ni = rg[1], j0 = rg[2], nj = rg[3];
     const size_t X = (size_t) R * HESS_SP;
-    const REAL* w = NV + ((size_t) rg[4] * 4 + 2) * X;
-    const int tx = threadIdx.x, ty = threadIdx.y;
+    KW_GLOBAL_VAR const REAL* w = NV + HESS_NVEC(rg[4], 2);
+    const int tx = KW_LOCAL_ID_0, ty = KW_LOCAL_ID_1;
     REAL acc = 0.0;
     for (size_t x0 = 0; x0 < X; x0 += HESS_TILE) {
         const size_t e = x0 + tx;
         As[ty][tx] = (ty < ni && e < X) ? G[(size_t) (i0 + ty) * X + e] * w[e] : 0.0;
         Bs[ty][tx] = (ty < nj && e < X) ? G[(size_t) (j0 + ty) * X + e] : 0.0;
-        __syncthreads();
+        KW_LOCAL_FENCE;
         for (int t = 0; t < HESS_TILE; t++) acc += As[ty][t] * Bs[tx][t];
-        __syncthreads();
+        KW_LOCAL_FENCE;
     }
     if (ty < ni && tx < nj) A[(size_t) (i0 + ty) * m + j0 + tx] += acc;
 }
 
 // the outer product on and below the diagonal: A[x][y] += sum omega g_x g_y over the pass (y <= x), 16 x 16 tiles
-KW_GLOBAL_KERNEL void kernelHessianOuter(REAL* gW, REAL* gS, REAL* A, int Cp, int m) {
+KW_GLOBAL_KERNEL void kernelHessianOuter(KW_GLOBAL_VAR REAL* gW, KW_GLOBAL_VAR REAL* gS, KW_GLOBAL_VAR REAL* A, int Cp, int m) {
     KW_LOCAL_MEM double As[HESS_TILE][HESS_TILE + 1];
     KW_LOCAL_MEM double Bs[HESS_TILE][HESS_TILE + 1];
-    if (blockIdx.x > blockIdx.y) return; // tile column above the diagonal
-    const int x0 = blockIdx.y * HESS_TILE, y0 = blockIdx.x * HESS_TILE;
-    const int tx = threadIdx.x, ty = threadIdx.y;
+    if (KW_GROUP_ID_0 > KW_GROUP_ID_1) return; // tile column above the diagonal
+    const int x0 = KW_GROUP_ID_1 * HESS_TILE, y0 = KW_GROUP_ID_0 * HESS_TILE;
+    const int tx = KW_LOCAL_ID_0, ty = KW_LOCAL_ID_1;
     REAL acc = 0.0;
     for (int l0 = 0; l0 < Cp; l0 += HESS_TILE) {
         const int l = l0 + tx;
         As[ty][tx] = (x0 + ty < m && l < Cp) ? gW[(size_t) (x0 + ty) * Cp + l] : 0.0;
         Bs[ty][tx] = (y0 + ty < m && l < Cp) ? gS[(size_t) (y0 + ty) * Cp + l] : 0.0;
-        __syncthreads();
+        KW_LOCAL_FENCE;
         for (int t = 0; t < HESS_TILE; t++) acc += As[ty][t] * Bs[tx][t];
-        __syncthreads();
+        KW_LOCAL_FENCE;
     }
     const int x = x0 + ty, y = y0 + tx;
     if (x < m && y < m && y <= x) A[(size_t) x * m + y] += acc;
 }
-#endif // CUDA && DOUBLE_PRECISION
+#endif // DOUBLE_PRECISION && (CUDA || FW_HESSIAN)
 
 #ifdef CUDA
 } // extern "C"

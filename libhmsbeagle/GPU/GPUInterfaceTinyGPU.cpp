@@ -243,6 +243,10 @@ GPUFunction GPUInterface::GetFunction(const char* name) {
     return NvGetFunction(this, name);
 }
 
+bool GPUInterface::BuildHessianProgram() { return true; }
+
+bool GPUInterface::KernelFitsBlock(GPUFunction, size_t) { return true; }
+
 GPUFunction GPUInterface::TryGetFunction(const char* name) {
     if (!isNVIDIA) return AmdTryGetFunction(this, name);
     return NvTryGetFunction(this, name);

@@ -1391,12 +1391,22 @@ bool gpuContractTests(int resource) {
         rs.rootViaSetPartials = true; // the GPU has no beagleSetRootPrePartials
         setHessianGpu(false);
         if (setup(x, pr, gpuDouble, rs, ps.seed).empty()) return false;
-        gGpuComputes = x.impl.compare(0, 4, "CUDA") == 0;
-        printf("hessiantest --gpu %d: %s, which %s the Hessian\n", resource, x.impl.c_str(),
-               gGpuComputes ? "computes" : "refuses");
         fullEvaluate(x, pr.tree.length);
         hessian(x, x.lastPre, 0, "BEAGLE_HESSIAN_GPU unset", BEAGLE_ERROR_NO_IMPLEMENTATION);
         setHessianGpu(true);
+        {   // does this resource compute it? CUDA and OpenCL must
+            const int B = (int) x.branches.size(), w0 = 0;
+            std::vector<int> posts, pres, qs(B, x.kQ);
+            for (int n : x.branches) { posts.push_back(x.buf[n]); pres.push_back(x.preBuf[n]); }
+            Vec H((size_t) B * B), G(B);
+            gGpuComputes = beagleCalculateEdgeHessian(x.inst, posts.data(), pres.data(), qs.data(), &w0, B,
+                                                      x.lastPre.data(), B, G.data(), H.data()) != BEAGLE_ERROR_NO_IMPLEMENTATION;
+            const bool must = x.impl.compare(0, 4, "CUDA") == 0 || x.impl.compare(0, 6, "OpenCL") == 0;
+            printf("hessiantest --gpu %d: %s, which %s the Hessian\n", resource, x.impl.c_str(),
+                   gGpuComputes ? "computes" : "refuses");
+            ++gRuns;
+            if (must && !gGpuComputes) { ++gFailures; printf("  FAIL: %s must compute it\n", x.impl.c_str()); }
+        }
         contractCases(x, pr, gpuExpected, gpuExpected(BEAGLE_ERROR_GENERAL));
         hessian(x, x.lastPre, 1, "category weights index never set", gpuExpected(BEAGLE_ERROR_OUT_OF_RANGE));
         setBudget("BEAGLE_HESSIAN_GPU_PASS_BYTES", 1); // less than one pattern per pass
@@ -1475,7 +1485,7 @@ size_t gpuBytesPerPattern(int S, int N, int K) {
     int SP = 4;
     if (S > 4) for (int p : {16, 32, 48, 64, 80, 128, 192, 256}) if (p >= S) { SP = p; break; }
     const size_t m = 2 * (size_t) N - 2, nodes = N;
-    return sizeof(double) * (size_t) K * SP * (3 * m + 4 * nodes) + sizeof(double) * (3 * m * K + 3 * m);
+    return sizeof(double) * (size_t) K * SP * (3 * m + 7 * nodes) + sizeof(double) * (3 * m * K + 3 * m);
 }
 
 void gpuAccuracyTests(int resource) {
@@ -1500,6 +1510,8 @@ void gpuAccuracyTests(int resource) {
         {"lad25 S=61 K=4",         61,  25,  17, 4, true,  false, false, 1.0,  M_RAW,  true,  AUTO_T},
         {"rnd200 S=4 K=4 RAW+pre",  4, 200, 300, 4, false, false, false, 1.0,  M_RAW,  true,  0},
         {"lad600 S=4 K=1 RAW+pre",  4, 600,   2, 1, true,  false, false, 0.25, M_RAW,  true,  0},
+        {"rnd300 S=4 K=4 C=17",     4, 300,  17, 4, false, false, false, 1.0,  M_RAW,  true,  0},
+        {"rnd300 S=4 K=1 C=17",     4, 300,  17, 1, false, false, false, 1.0,  M_RAW,  true,  0},
     };
     const ImplSpec cpuDouble{"CPU-Double", 4, BEAGLE_FLAG_VECTOR_NONE, false};
     setHessianGpu(true);
@@ -1511,8 +1523,12 @@ void gpuAccuracyTests(int resource) {
         ImplSpec cs = cpuDouble; cs.S = c.S;
         ImplSpec gs{"GPU-Double", c.S, 0, false, resource, c.transpose};
         Run xc, xg;
+        if (setup(xg, pr, gs, rs, ps.seed).empty() && c.mode == M_DYNAMIC) { // DYNAMIC: CUDA only
+            if (gVerbose) printf("gpu accuracy %-26s skipped: no DYNAMIC instance on this resource\n", c.name);
+            continue;
+        }
         ++gRuns;
-        if (setup(xc, pr, cs, rs, ps.seed).empty() || setup(xg, pr, gs, rs, ps.seed).empty()) {
+        if (xg.inst < 0 || setup(xc, pr, cs, rs, ps.seed).empty()) {
             ++gFailures; printf("gpu accuracy %-26s no instance  FAIL\n", c.name); continue;
         }
         fullEvaluate(xc, pr.tree.length);
@@ -1530,17 +1546,22 @@ void gpuAccuracyTests(int resource) {
         setBudget("BEAGLE_HESSIAN_GPU_PASS_BYTES", 3 * gpuBytesPerPattern(c.S, c.N, c.K) + 1); // passes of 3 patterns
         const int rcP = call(xg, Hp, Gp);
         setBudget("BEAGLE_HESSIAN_GPU_PASS_BYTES", 0);
+        Vec Hr, Gr; // the level-by-level walk (the reference for the 4-state chained walk)
+        setBudget("BEAGLE_HESSIAN_GPU_REFERENCE", 1);
+        const int rcR = call(xg, Hr, Gr);
+        setBudget("BEAGLE_HESSIAN_GPU_REFERENCE", 0);
+        const double eR = std::max(relDiff(Hg, Hr), relDiff(Gg, Gr));
         bool sym = true;
         for (int i = 0; i < B && sym; ++i) for (int j = 0; j < i; ++j) if (!(Hg[(size_t) i*B+j] == Hg[(size_t) j*B+i])) { sym = false; break; }
         const bool repeat = Hg == Hg2 && Gg == Gg2;
         const double eH = relDiff(Hg, Hc), eG = relDiff(Gg, Gc), eP = std::max(relDiff(Hp, Hg), relDiff(Gp, Gg));
         const bool ok = rcC == BEAGLE_SUCCESS && rcG == BEAGLE_SUCCESS && rcG2 == BEAGLE_SUCCESS && rcP == BEAGLE_SUCCESS &&
-                        eH <= 1e-11 && eG <= 1e-12 && eP <= 1e-12 && sym && repeat;
+                        rcR == BEAGLE_SUCCESS && eH <= 1e-11 && eG <= 1e-12 && eP <= 1e-12 && eR <= 1e-13 && sym && repeat;
         if (!ok) ++gFailures;
         if (!ok || gVerbose)
-            printf("gpu accuracy %-26s m=%3d rc %d/%d/%d/%d  H %.2g  grad %.2g  passes %.2g  %s%s%s\n", c.name, B, rcC,
-                   rcG, rcG2, rcP, eH, eG, eP, sym ? "symmetric" : "NOT symmetric", repeat ? "" : ", repeat differs",
-                   ok ? "" : "  FAIL");
+            printf("gpu accuracy %-26s m=%3d rc %d/%d/%d/%d/%d  H %.2g  grad %.2g  passes %.2g  reference %.2g  %s%s%s\n",
+                   c.name, B, rcC, rcG, rcG2, rcP, rcR, eH, eG, eP, eR, sym ? "symmetric" : "NOT symmetric",
+                   repeat ? "" : ", repeat differs", ok ? "" : "  FAIL");
         beagleFinalizeInstance(xc.inst);
         beagleFinalizeInstance(xg.inst);
     }

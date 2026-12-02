@@ -1590,12 +1590,16 @@ BEAGLE_DLLEXPORT int beagleCalculateAdjointDerivative(
  * threads (BEAGLE_FLAG_THREADING_CPP and beagleSetCPUThreadCount, at any pattern count) the patterns, and the
  * descendant branches of each node when there are threads left, are split over that many threads.
  *
- * GPU (in development): dense double-precision GPU instances check their arguments with the codes below and then
- * return BEAGLE_ERROR_NO_IMPLEMENTATION; nothing is computed yet. They refuse first, before any argument check, with
- * BEAGLE_ERROR_NO_IMPLEMENTATION when the environment variable BEAGLE_HESSIAN_GPU is unset or "0", in single
- * precision, under BEAGLE_FLAG_SCALING_AUTO with more than one rate category, on OpenCL CPU devices, and on spectral
- * instances; degree-2 nodes (the root included) give BEAGLE_ERROR_NO_IMPLEMENTATION after the topology checks, and
- * more than 46,340 branches give BEAGLE_ERROR_OUT_OF_MEMORY. Differences from the CPU: internal buffers and matrices
+ * GPU (in development, enabled by the environment variable BEAGLE_HESSIAN_GPU): dense double-precision instances on
+ * CUDA and OpenCL GPUs compute it, with the same codes as the CPU and results bitwise reproducible on a given device;
+ * on OpenCL the first call builds the Hessian's kernels. They refuse first, before any argument check, with
+ * BEAGLE_ERROR_NO_IMPLEMENTATION when BEAGLE_HESSIAN_GPU is unset or "0", in single precision, under
+ * BEAGLE_FLAG_SCALING_AUTO with more than one rate category, on TinyGPU and on OpenCL CPU devices, on spectral
+ * instances, and when the device cannot build or run the kernels; degree-2 nodes (the root included) give
+ * BEAGLE_ERROR_NO_IMPLEMENTATION after the topology checks, and more than 46,340 branches, or scratch the device
+ * cannot allocate, give BEAGLE_ERROR_OUT_OF_MEMORY. The GPU rescales pre-order partials only through
+ * destinationScaleRead (BEAGLE_FLAG_PREORDER_SCALE_READ, above); without it a deep tree's pre-order partials
+ * underflow and the call returns BEAGLE_ERROR_FLOATING_POINT. Differences from the CPU: internal buffers and matrices
  * always count as set; categoryWeightsIndices[0] must have been written by beagleSetCategoryWeights. Under
  * BEAGLE_FLAG_PREORDER_TRANSPOSE_MANUAL (the GPU default) with more than 4 padded states, each pre-order operation
  * names the transposed copy of its own branch's matrix (as for beagleUpdatePrePartials), so the branch's

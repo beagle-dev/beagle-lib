@@ -116,6 +116,9 @@ private:
     cl_command_queue* openClCommandQueues;   // compute command queue
     cl_event* openClEvents;                  // compute events
     cl_program openClProgram;                // compute program
+    cl_program openClHessianProgram;         // the edge Hessian's program (BuildHessianProgram), or NULL
+    int openClHessianBuild;                  // 0 not tried, 1 built, -1 failed
+    std::string openClBuildDefs;             // SetDevice's build options, which BuildHessianProgram shares
     std::map<int, cl_device_id> openClDeviceMap;
     bool openClGenericVendor;                // every sub-buffer is a new cl_mem and offsets are aligned (SetDevice)
     size_t openClBaseAlign;                  // CL_DEVICE_MEM_BASE_ADDR_ALIGN in bytes, when openClGenericVendor
@@ -224,6 +227,16 @@ public:
     // GetFunction for a kernel that may be absent from the module: 0 when it is, without exiting or failing the
     // instance (the edge Hessian's kernels exist only in some modules)
     GPUFunction TryGetFunction(const char* functionName);
+
+    // The edge Hessian's kernels: on OpenCL they live in a program of their own, built from the module's
+    // double-precision text with FW_HESSIAN defined at the first Hessian call, so that a failed build cannot stop
+    // instance creation. false if that build fails (without exiting; TryGetFunction then finds nothing). A no-op
+    // that returns true on the other backends, whose modules already hold the kernels
+    bool BuildHessianProgram();
+
+    // false if the device cannot run deviceFunction with blockThreads threads per block (OpenCL's
+    // CL_KERNEL_WORK_GROUP_SIZE); true on the other backends
+    bool KernelFitsBlock(GPUFunction deviceFunction, size_t blockThreads);
 
     void LaunchKernel(GPUFunction deviceFunction,
                                Dim3Int block,

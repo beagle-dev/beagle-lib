@@ -71,6 +71,8 @@ GPUInterface::GPUInterface() {
     openClContext = NULL;
     openClCommandQueues = NULL;
     openClProgram = NULL;
+    openClHessianProgram = NULL;
+    openClHessianBuild = 0;
     openClGenericVendor = false;
     openClBaseAlign = 1;
 
@@ -101,6 +103,8 @@ GPUInterface::~GPUInterface() {
 
     if (openClProgram != NULL)
         SAFE_CL(clReleaseProgram(openClProgram));
+    if (openClHessianProgram != NULL)
+        clReleaseProgram(openClHessianProgram);
 
     if (openClCommandQueues != NULL) {
         for (int i=0; i < BEAGLE_STREAM_COUNT; i++) {
@@ -501,6 +505,7 @@ void GPUInterface::SetDevice(int deviceNumber,
         strcat(buildDefs, "-D FW_OPENCL_AMDGPU");
     }
 
+    openClBuildDefs = buildDefs;
     err = clBuildProgram(openClProgram, 0, NULL, buildDefs, NULL, NULL);
     if (err != CL_SUCCESS) {
         size_t len;
@@ -610,8 +615,50 @@ GPUFunction GPUInterface::GetFunction(const char* functionName) {
 
 GPUFunction GPUInterface::TryGetFunction(const char* functionName) {
     int err;
+    // the Hessian program first, once built: its kernels are absent from the main one
+    if (openClHessianProgram != NULL) {
+        GPUFunction openClFunction = clCreateKernel(openClHessianProgram, functionName, &err);
+        if (err == CL_SUCCESS)
+            return openClFunction;
+    }
     GPUFunction openClFunction = clCreateKernel(openClProgram, functionName, &err);
     return (err == CL_SUCCESS) ? openClFunction : 0;
+}
+
+bool GPUInterface::BuildHessianProgram() {
+    if (openClHessianBuild != 0)
+        return openClHessianBuild > 0;
+    openClHessianBuild = -1;
+    if (kernelResource == NULL || kernelResource->kernelCode == NULL)
+        return false;
+    // the double-precision module text with FW_HESSIAN defined first (the text defines DOUBLE_PRECISION itself)
+    const char* parts[2] = {"#define FW_HESSIAN\n", kernelResource->kernelCode};
+    int err;
+    cl_program program = clCreateProgramWithSource(openClContext, 2, parts, NULL, &err);
+    if (err != CL_SUCCESS || program == NULL)
+        return false;
+    err = clBuildProgram(program, 0, NULL, openClBuildDefs.c_str(), NULL, NULL);
+    if (err != CL_SUCCESS) {
+        if (getenv("BEAGLE_DEBUG_HESSIAN") != NULL) {
+            char log[16384];
+            size_t len = 0;
+            clGetProgramBuildInfo(program, openClDeviceId, CL_PROGRAM_BUILD_LOG, sizeof(log), log, &len);
+            fprintf(stderr, "OpenCL: the Hessian program did not build:\n%s\n", log);
+        }
+        clReleaseProgram(program);
+        return false;
+    }
+    openClHessianProgram = program;
+    openClHessianBuild = 1;
+    return true;
+}
+
+bool GPUInterface::KernelFitsBlock(GPUFunction deviceFunction, size_t blockThreads) {
+    size_t maxThreads = 0;
+    if (clGetKernelWorkGroupInfo(deviceFunction, openClDeviceId, CL_KERNEL_WORK_GROUP_SIZE, sizeof(maxThreads),
+                                 &maxThreads, NULL) != CL_SUCCESS)
+        return false;
+    return maxThreads >= blockThreads;
 }
 
 void GPUInterface::LaunchKernel(GPUFunction deviceFunction,

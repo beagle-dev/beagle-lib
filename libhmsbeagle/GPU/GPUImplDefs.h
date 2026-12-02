@@ -801,6 +801,14 @@ enum BeagleDeviceImplementationCodes {
                           // node of c, node of k, side of c in k (0 or 1), other child, k slot (HESSIAN_ROOT at the
                           // root), P_c offset
 #define HESSIAN_GREC  5   // per Gemm tile: i0, ni, j0, nj, node k
+#define HESSIAN_NV    7   // vectors per node: f1, f2, w, eta1, eta2, xi1, xi2 (kernelsAll.cu)
+#define HESSIAN_CHAIN_WALKERS 8  // walkers per block of the chained walk (kernelHessianChain4)
+#define HESSIAN_SREC  8   // per step of a chain segment: c, node of c, child1 of c, P_c offset, node of k = parent(c),
+                          // side of c in k, other child of k, k slot (HESSIAN_ROOT at the root)
+#define HESSIAN_TREC  (5 + HESSIAN_CHAIN_WALKERS) // per chain tile: first step record, deepest start, first walker,
+                          // walker count, its first row of the launch's split table, then each walker's first step
+                          // (index into the segment, counted from its top)
+#define HESSIAN_CHAIN_TABLE_BYTES ((size_t) 256 << 20) // the chained walk's split tables, at most
 
 typedef struct Dim3Int Dim3Int;
 

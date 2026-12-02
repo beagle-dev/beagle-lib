@@ -94,6 +94,7 @@ private:
     // the edge Hessian (kernelsAll.cu; double-precision CUDA modules), 0 where the module lacks them
     GPUFunction fHessianZero, fHessianBranch, fHessianBranchSites, fHessianSlotSums, fHessianNode,
                 fHessianChildDots, fHessianWalk, fHessianGemm, fHessianOuter;
+    GPUFunction fHessianChain4, fHessianChainReduce; // the 4-state module only; 0 elsewhere
     /* the rescaled branches' site log likelihoods for either merged adjoint kernel */
     GPUFunction fAdjointScaledSiteLogLk;
     GPUFunction fStatesPartialsByPatternBlockCoherentMulti;
@@ -237,13 +238,15 @@ private:
     long long kFlags;
     bool kCPUImplementation;
     bool kAdjoint;   // the adjoint kernels are in the module
-    bool kHessian;   // beagleCalculateEdgeHessian may run on this device (the double-precision modules decide the rest)
+    bool kHessian;        // the edge Hessian's kernels are loaded and fit the device (supportsHessian)
+    bool kHessianLoaded;  // supportsHessian has looked for them
     bool kAppleCPUImplementation;
 
 
 public:
     bool supportsAdjoint() const { return kAdjoint; }
-    bool supportsHessian() const { return kHessian; }
+    // the edge Hessian's kernels are present and fit the device; loads them at the first call
+    bool supportsHessian();
 
     KernelLauncher(GPUInterface* inGpu);
 
@@ -725,7 +728,7 @@ public:
     void HessianBranchSites(GPUPtr rowSc, GPUPtr gS, GPUPtr gW, GPUPtr hS, GPUPtr catW, GPUPtr patW, GPUPtr flags,
                             unsigned int slots, unsigned int R, unsigned int Cp, unsigned int p0, unsigned int K);
     void HessianSlotSums(GPUPtr Dg, GPUPtr gW, GPUPtr hS, unsigned int slots, unsigned int Cp, unsigned int m);
-    void HessianNode(GPUPtr Zv, GPUPtr Sv, GPUPtr NV, GPUPtr partials, GPUPtr catW, GPUPtr patW, GPUPtr flags,
+    void HessianNode(GPUPtr G, GPUPtr Zv, GPUPtr Sv, GPUPtr NV, GPUPtr partials, GPUPtr catW, GPUPtr patW, GPUPtr flags,
                      GPUPtr rec, unsigned int nodes, unsigned int R, unsigned int Cp, unsigned int p0,
                      unsigned int PP, unsigned int S, unsigned int K);
     void HessianChildDots(GPUPtr G, GPUPtr NV, GPUPtr A, GPUPtr rec, unsigned int nodes, unsigned int R,
@@ -733,6 +736,13 @@ public:
     void HessianWalk(GPUPtr G, GPUPtr NV, GPUPtr A, GPUPtr matrices, GPUPtr rec, unsigned int hs0, unsigned int hs1,
                      unsigned int first, unsigned int walkers, unsigned int R, unsigned int Cp, unsigned int S,
                      unsigned int m);
+    // the chained walk; only when hasHessianChain4()
+    bool hasHessianChain4() const { return fHessianChain4 != 0 && fHessianChainReduce != 0; }
+    void HessianChain4(GPUPtr G, GPUPtr NV, GPUPtr A, GPUPtr matrices, GPUPtr tiles, GPUPtr steps, GPUPtr table,
+                       unsigned int first, unsigned int count, unsigned int Z, unsigned int R, unsigned int Cp,
+                       unsigned int m);
+    void HessianChainReduce(GPUPtr A, GPUPtr tiles, GPUPtr steps, GPUPtr table, unsigned int first,
+                            unsigned int count, unsigned int Z, unsigned int m);
     void HessianGemm(GPUPtr G, GPUPtr NV, GPUPtr A, GPUPtr rec, unsigned int first, unsigned int tiles,
                      unsigned int R, unsigned int m);
     void HessianOuter(GPUPtr gW, GPUPtr gS, GPUPtr A, unsigned int Cp, unsigned int m);

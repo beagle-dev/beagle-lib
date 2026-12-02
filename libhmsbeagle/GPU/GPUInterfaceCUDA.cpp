@@ -442,6 +442,10 @@ GPUFunction GPUInterface::GetFunction(const char* functionName) {
     return cudaFunction;
 }
 
+bool GPUInterface::BuildHessianProgram() { return true; }
+
+bool GPUInterface::KernelFitsBlock(GPUFunction, size_t) { return true; }
+
 GPUFunction GPUInterface::TryGetFunction(const char* functionName) {
     GPUFunction cudaFunction;
     if (cuModuleGetFunction(&cudaFunction, cudaModule, functionName) != CUDA_SUCCESS)
