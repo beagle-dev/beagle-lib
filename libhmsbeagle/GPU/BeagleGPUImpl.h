@@ -513,6 +513,11 @@ private:
     std::vector<char> hWeightsSet; // per category-weights index: written by setCategoryWeights (calculateEdgeHessian)
     // the edge Hessian's limit: every offset into its m x m accumulator fits in 32 bits (m^2 < 2^31)
     static const int kHessianMaxBranches = 46340;
+    // the edge Hessian on the device once calculateEdgeHessian's checks pass (kernelsAll.cu): every pattern pass, then
+    // H and the gradient in branch order. BEAGLE_SUCCESS, FLOATING_POINT (outputs written), GENERAL (stale
+    // post-order partials) or OUT_OF_MEMORY (outputs untouched)
+    int calcEdgeHessianDevice(const HessianTopology& t, int weightsIndex, double* outSumDerivatives,
+                              double* outHessian);
     // the shared topology builder's view of this instance (buildHessianTopology, HessianTopology.h). Internal buffers and
     // matrices always count as set on the GPU; compact tips are tested first, as updatePartials does. Under MANUAL
     // transpose at padded S > 4, pre-order operations name transposed copies of P, so P comes from the sibling's
@@ -827,8 +832,7 @@ public:
     // NO_IMPLEMENTATION (dense matrices on demand, no Hessian support on the device, single precision, AUTO scaling
     // with more than one category, BEAGLE_HESSIAN_GPU unset); NULL arguments (GENERAL); counts and the weights index
     // (OUT_OF_RANGE); the shared topology checks (OUT_OF_RANGE); degree-2 nodes (NO_IMPLEMENTATION); more than
-    // kHessianMaxBranches branches (OUT_OF_MEMORY). Writes no output yet: every call that passes returns
-    // NO_IMPLEMENTATION until the kernels exist.
+    // kHessianMaxBranches branches (OUT_OF_MEMORY); then calcEdgeHessianDevice.
     int calculateEdgeHessian(const int* postBufferIndices,
                              const int* preBufferIndices,
                              const int* derivativeMatrixIndices,

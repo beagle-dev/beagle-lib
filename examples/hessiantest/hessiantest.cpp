@@ -718,6 +718,11 @@ struct Run {
     std::vector<int> branches;                              // client branch order (node ids)
     std::vector<BeagleOperation> lastPre;
     std::map<int, const int*> tipStatesByBuffer;
+    // GPU, PREORDER_TRANSPOSE_MANUAL, S > 4: pre-order operations name matT[n], the transpose of mat[n], and the
+    // differential matrices are uploaded transposed (beagle.h, beagleCalculateEdgeHessian)
+    bool manualT = false;
+    std::vector<int> matT;
+    bool gpu = false;
 };
 
 // returns the instance's implName, or "" if the instance could not be created
@@ -760,12 +765,15 @@ std::string setup(Run& x, const Problem& pr, const ImplSpec& is, const RunSpec& 
     x.branches = pr.nodeOrder;
     if (rs.shuffle) rng.shuffle(x.branches);
     BeagleInstanceDetails d;
+    x.gpu = gpu;
+    x.manualT = gpu && S > 4 && is.transpose == 0;
+    if (x.manualT) { x.matT.resize(M); for (int n = 0; n < M; ++n) x.matT[n] = M + 2 + n; }
     // the GPU allocates partials buffers only for tipCount - compactBufferCount tips, so it gets the true count of
     // compact tips; the CPU keeps N
     int compactTips = 0;
     for (int n = 0; n < N; ++n) compactTips += pr.tipStates[n].empty() ? 0 : 1;
     int resource = is.resource;
-    x.inst = beagleCreateInstance(N, 2 * M - N + N, gpu ? compactTips : N, S, C, rs.eigenCount, M + 2, K, scaleCount,
+    x.inst = beagleCreateInstance(N, 2 * M - N + N, gpu ? compactTips : N, S, C, rs.eigenCount, M + 2 + (int) x.matT.size(), K, scaleCount,
                                   gpu ? &resource : NULL, gpu ? 1 : 0, pref, req, &d);
     if (x.inst < 0) return "";
     x.impl = d.implName;
@@ -791,6 +799,14 @@ std::string setup(Run& x, const Problem& pr, const ImplSpec& is, const RunSpec& 
         q[(size_t) c*S*S+i] = pr.rates[c] * pr.model.Q[i];
         q2[(size_t) c*S*S+i] = pr.rates[c] * pr.rates[c] * QQ[i];
     }
+    if (x.manualT) { // Q^T and (Q^2)^T per category
+        for (Vec* v : {&q, &q2}) {
+            Vec tr(v->size());
+            for (int c = 0; c < K; ++c) for (int a = 0; a < S; ++a) for (int b = 0; b < S; ++b)
+                tr[(size_t) c*S*S + b*S + a] = (*v)[(size_t) c*S*S + a*S + b];
+            *v = tr;
+        }
+    }
     chk(beagleSetDifferentialMatrix(x.inst, x.kQ, q.data()), "setDifferentialMatrix");
     chk(beagleSetDifferentialMatrix(x.inst, x.kQ2, q2.data()), "setDifferentialMatrix2");
     if (rs.mode == M_DYNAMIC) { // DYNAMIC initialises every scale buffer to 1.0: zero the cumulatives
@@ -801,7 +817,18 @@ std::string setup(Run& x, const Problem& pr, const ImplSpec& is, const RunSpec& 
 
 struct Eval { double logL = 0.0; Vec g, gsq, g2; };
 
+void setMatricesRaw(Run& x, const Vec& lengths, const std::vector<int>& nodes);
+
 void setMatrices(Run& x, const Vec& lengths, const std::vector<int>& nodes) {
+    setMatricesRaw(x, lengths, nodes);
+    if (x.manualT) {
+        std::vector<int> from, to;
+        for (int n : nodes) { from.push_back(x.mat[n]); to.push_back(x.matT[n]); }
+        chk(beagleTransposeTransitionMatrices(x.inst, from.data(), to.data(), (int) from.size()), "transposeTransitionMatrices");
+    }
+}
+
+void setMatricesRaw(Run& x, const Vec& lengths, const std::vector<int>& nodes) {
     if (x.pr->model.direct) { // host expm(r_c Q tau) per category, padded with 1.0
         const Model& md = x.pr->model; const int S = md.S, K = x.pr->K;
         std::vector<int> idx; Vec all;
@@ -861,10 +888,15 @@ std::vector<BeagleOperation> preOps(const Run& x, bool inSecond) {
     for (int n : t.preInternal) for (size_t k = 0; k < t.children[n].size(); ++k) {
         const int child = t.children[n][k], sib = (t.children[n].size() == 2) ? t.children[n][1 - k] : -1;
         int w = BEAGLE_OP_NONE, r = BEAGLE_OP_NONE;
-        if ((x.rs.mode == M_RAW || x.rs.mode == M_LOG) && x.rs.preScale) w = x.sPre[child];
+        if ((x.rs.mode == M_RAW || x.rs.mode == M_LOG) && x.rs.preScale) {
+            // the GPU rescales pre-order partials only by reading the parent's post-order factors
+            // (BEAGLE_FLAG_PREORDER_SCALE_READ, on by default under MANUAL RAW scaling; beagle.h)
+            if (x.gpu) r = x.sPost[n]; else w = x.sPre[child];
+        }
         if ((x.rs.mode == M_RAW || x.rs.mode == M_LOG) && x.rs.preRead && inSecond) { w = BEAGLE_OP_NONE; r = x.sPre[child]; }
         if (x.rs.mode == M_DYNAMIC) w = r = x.sPre[child];
-        pre.push_back({x.preBuf[child], w, r, x.preBuf[n], x.mat[child], sib < 0 ? BEAGLE_OP_NONE : x.buf[sib], sib < 0 ? BEAGLE_OP_NONE : x.mat[sib]});
+        pre.push_back({x.preBuf[child], w, r, x.preBuf[n], x.manualT ? x.matT[child] : x.mat[child],
+                       sib < 0 ? BEAGLE_OP_NONE : x.buf[sib], sib < 0 ? BEAGLE_OP_NONE : x.mat[sib]});
     }
     return pre;
 }
@@ -1316,14 +1348,17 @@ void contractTests(const std::vector<ImplSpec>& impls) {
     }
 }
 
-// hessiantest --gpu N (P0 of GPU_HESSIAN_PROPOSAL.md): the GPU entry point's contract on resource N. The GPU computes
-// nothing yet, so every call the CPU would answer with SUCCESS expects NO_IMPLEMENTATION, and so does the stale-partials
-// case (its residual check needs the kernels); every error the CPU reports, the GPU must report identically, with the
-// outputs untouched. Also: unset BEAGLE_HESSIAN_GPU, single precision, AUTO scaling with K > 1 and degree-2 nodes
-// refuse; an unset category-weights index is OUT_OF_RANGE; at padded S > 4 a pre-order list in the MANUAL transpose
-// convention (child1TransitionMatrix names a transposed copy) is accepted under MANUAL and refused under AUTO.
-// Returns false if no double-precision GPU instance can be created on resource N.
-int gpuP0Code(int code) { return code == BEAGLE_SUCCESS ? BEAGLE_ERROR_NO_IMPLEMENTATION : code; }
+// hessiantest --gpu N: the GPU edge Hessian on resource N (GPU_HESSIAN_PROPOSAL.md). Where the GPU computes it (the
+// double-precision CUDA modules), every contract case expects the CPU's code; elsewhere every call refuses with
+// NO_IMPLEMENTATION before reading an argument. Outputs must be untouched after an error. Also: unset
+// BEAGLE_HESSIAN_GPU, single precision, AUTO scaling with K > 1 and degree-2 nodes refuse; an unset category-weights
+// index is OUT_OF_RANGE; at padded S > 4 the MANUAL transpose convention (each operation names the transposed copy of
+// its own branch's P) is accepted under MANUAL and refused under AUTO. gpuAccuracyTests then compares H and the
+// gradient with the CPU's on the same problems. gpuContractTests returns false if no double-precision GPU instance can
+// be created on resource N.
+bool gGpuComputes = false; // the resource's double-precision module has the Hessian kernels
+
+int gpuExpected(int code) { return gGpuComputes ? code : BEAGLE_ERROR_NO_IMPLEMENTATION; }
 
 void setHessianGpu(bool on) {
 #ifdef _WIN32
@@ -1356,11 +1391,17 @@ bool gpuContractTests(int resource) {
         rs.rootViaSetPartials = true; // the GPU has no beagleSetRootPrePartials
         setHessianGpu(false);
         if (setup(x, pr, gpuDouble, rs, ps.seed).empty()) return false;
+        gGpuComputes = x.impl.compare(0, 4, "CUDA") == 0;
+        printf("hessiantest --gpu %d: %s, which %s the Hessian\n", resource, x.impl.c_str(),
+               gGpuComputes ? "computes" : "refuses");
         fullEvaluate(x, pr.tree.length);
         hessian(x, x.lastPre, 0, "BEAGLE_HESSIAN_GPU unset", BEAGLE_ERROR_NO_IMPLEMENTATION);
         setHessianGpu(true);
-        contractCases(x, pr, gpuP0Code, BEAGLE_ERROR_NO_IMPLEMENTATION);
-        hessian(x, x.lastPre, 1, "category weights index never set", BEAGLE_ERROR_OUT_OF_RANGE);
+        contractCases(x, pr, gpuExpected, gpuExpected(BEAGLE_ERROR_GENERAL));
+        hessian(x, x.lastPre, 1, "category weights index never set", gpuExpected(BEAGLE_ERROR_OUT_OF_RANGE));
+        setBudget("BEAGLE_HESSIAN_GPU_PASS_BYTES", 1); // less than one pattern per pass
+        hessian(x, x.lastPre, 0, "pass budget below one pattern", gpuExpected(BEAGLE_ERROR_OUT_OF_MEMORY));
+        setBudget("BEAGLE_HESSIAN_GPU_PASS_BYTES", 0);
         beagleFinalizeInstance(x.inst);
     }
     // instance-level refusals: single precision; AUTO scaling with K > 1 (P4 makes it exact). Not evaluated: the
@@ -1388,26 +1429,122 @@ bool gpuContractTests(int resource) {
                 BEAGLE_ERROR_NO_IMPLEMENTATION);
         beagleFinalizeInstance(x.inst);
     }
-    // padded S > 4: P comes from the sibling's operation under MANUAL transpose. The list names matrix kQ as every
-    // branch's transposed copy (any valid index: the GPU never checks a matrix's contents here)
+    // a deep ladder with only post-order rescaling: the pre-order partials underflow, so FLOATING_POINT with the
+    // outputs written (gpuAccuracyTests has the same ladder with pre-order rescaling)
+    {
+        const ProblemSpec ps{4, 600, 2, 1, false, true, false, 0.25, 9100u, 0, false};
+        const Problem pr = makeProblem(ps);
+        Run x; RunSpec rs; rs.mode = M_RAW; rs.rootViaSetPartials = true;
+        if (setup(x, pr, gpuDouble, rs, ps.seed).empty()) { ++gRuns; ++gFailures; }
+        else {
+            fullEvaluate(x, pr.tree.length);
+            hessian(x, x.lastPre, 0, "ladder 600 tips, pre-order unscaled: underflow",
+                    gpuExpected(BEAGLE_ERROR_FLOATING_POINT));
+            beagleFinalizeInstance(x.inst);
+        }
+    }
+    // padded S > 4, evaluated: under MANUAL the list names the transposed copies (P comes from the sibling's
+    // operation); under AUTO transpose the list names P itself, and the MANUAL-convention list is refused
     {
         const ProblemSpec ps{5, 8, 9, 2, false, false, false, 1.0, 8830u, 0, false};
         const Problem pr = makeProblem(ps);
         for (int autoT = 0; autoT < 2; ++autoT) {
             ImplSpec is = gpuDouble; is.S = 5; is.transpose = autoT ? BEAGLE_FLAG_PREORDER_TRANSPOSE_AUTO : 0;
-            Run x; RunSpec rs; rs.mode = M_NONE;
+            Run x; RunSpec rs; rs.mode = M_NONE; rs.rootViaSetPartials = true;
             if (setup(x, pr, is, rs, ps.seed).empty()) { ++gRuns; ++gFailures; continue; }
-            std::vector<BeagleOperation> manual = preOps(x, false);
-            for (auto& op : manual) op.child1TransitionMatrix = x.kQ;
-            hessian(x, preOps(x, false), 0, autoT ? "S=5 AUTO transpose, untransposed list" : "S=5 MANUAL, untransposed list",
-                    BEAGLE_ERROR_NO_IMPLEMENTATION);
-            hessian(x, manual, 0, autoT ? "S=5 AUTO transpose, MANUAL-convention list" : "S=5 MANUAL, MANUAL-convention list",
-                    autoT ? BEAGLE_ERROR_OUT_OF_RANGE : BEAGLE_ERROR_NO_IMPLEMENTATION);
+            fullEvaluate(x, pr.tree.length);
+            hessian(x, x.lastPre, 0, autoT ? "S=5 AUTO transpose" : "S=5 MANUAL", gpuExpected(BEAGLE_SUCCESS));
+            if (autoT) {
+                std::vector<BeagleOperation> manual = x.lastPre;
+                for (auto& op : manual) op.child1TransitionMatrix = x.kQ; // a "transposed copy"
+                hessian(x, manual, 0, "S=5 AUTO transpose, MANUAL-convention list", gpuExpected(BEAGLE_ERROR_OUT_OF_RANGE));
+            }
             beagleFinalizeInstance(x.inst);
         }
     }
-    setHessianGpu(false);
     return true;
+}
+
+// The GPU's H and gradient against the CPU's (CPU-Double, itself checked against R1-R5 above) on the same problems
+// and scaling modes: relative differences of at most 1e-11 (H, scaled by max |H|) and 1e-12 (gradient, scaled by
+// max |g|); bitwise symmetric; a second identical call bitwise equal; forced passes (BEAGLE_HESSIAN_GPU_PASS_BYTES)
+// within 1e-12 of one pass. S > 4 runs use PREORDER_TRANSPOSE_AUTO, as BEAST does, plus MANUAL runs with transposed
+// copies. Known GPU bugs are avoided (GPU_HESSIAN_PROPOSAL decision 3): no ALWAYS or AUTO scaling, no LOG reuse
+// BeagleGPUImpl::calcEdgeHessianDevice's bytes per pattern, for a pass budget of a given number of patterns
+size_t gpuBytesPerPattern(int S, int N, int K) {
+    int SP = 4;
+    if (S > 4) for (int p : {16, 32, 48, 64, 80, 128, 192, 256}) if (p >= S) { SP = p; break; }
+    const size_t m = 2 * (size_t) N - 2, nodes = N;
+    return sizeof(double) * (size_t) K * SP * (3 * m + 4 * nodes) + sizeof(double) * (3 * m * K + 3 * m);
+}
+
+void gpuAccuracyTests(int resource) {
+    struct Case { const char* name; int S, N, C, K; bool caterpillar, complexModel, tiny; double scale; Mode mode;
+                  bool preScale; long long transpose; };
+    const long long AUTO_T = BEAGLE_FLAG_PREORDER_TRANSPOSE_AUTO;
+    const std::vector<Case> cases = {
+        {"rnd8 S=4 K=4",            4,   8,  37, 4, false, false, false, 1.0,  M_NONE, false, 0},
+        {"rnd8 S=4 K=1",            4,   8,  37, 1, false, false, false, 1.0,  M_NONE, false, 0},
+        {"rnd8 S=4 K=3 complex",    4,   8,  37, 3, false, true,  false, 1.0,  M_NONE, false, 0},
+        {"rnd40 S=4 K=4 RAW",       4,  40, 101, 4, false, false, false, 1.0,  M_RAW,  false, 0},
+        {"rnd40 S=4 K=4 RAW+pre",   4,  40, 101, 4, false, false, false, 1.0,  M_RAW,  true,  0},
+        {"rnd40 S=4 K=2 LOG+pre",   4,  40, 101, 2, false, false, false, 1.0,  M_LOG,  true,  0},
+        {"rnd40 S=4 K=4 DYNAMIC",   4,  40, 101, 4, false, false, false, 1.0,  M_DYNAMIC, false, 0},
+        {"lad60 S=4 K=4",           4,  60,  64, 4, true,  false, false, 1.0,  M_RAW,  true,  0},
+        {"rnd12 S=4 K=4 tiny tips", 4,  12,  29, 4, false, false, true,  1.0,  M_RAW,  true,  0},
+        {"rnd8 S=5 K=4 AUTO-T",     5,   8,  37, 4, false, false, false, 1.0,  M_NONE, false, AUTO_T},
+        {"rnd8 S=5 K=4 MANUAL-T",   5,   8,  37, 4, false, false, false, 1.0,  M_NONE, false, 0},
+        {"rnd8 S=6 K=2 complex",    6,   8,  37, 2, false, true,  false, 1.0,  M_NONE, false, AUTO_T},
+        {"rnd30 S=20 K=4 RAW+pre", 20,  30,  45, 4, false, false, false, 1.0,  M_RAW,  true,  AUTO_T},
+        {"rnd30 S=20 K=4 MANUAL-T",20,  30,  45, 4, false, false, false, 1.0,  M_RAW,  true,  0},
+        {"lad25 S=61 K=4",         61,  25,  17, 4, true,  false, false, 1.0,  M_RAW,  true,  AUTO_T},
+        {"rnd200 S=4 K=4 RAW+pre",  4, 200, 300, 4, false, false, false, 1.0,  M_RAW,  true,  0},
+        {"lad600 S=4 K=1 RAW+pre",  4, 600,   2, 1, true,  false, false, 0.25, M_RAW,  true,  0},
+    };
+    const ImplSpec cpuDouble{"CPU-Double", 4, BEAGLE_FLAG_VECTOR_NONE, false};
+    setHessianGpu(true);
+    for (const Case& c : cases) {
+        const ProblemSpec ps{c.S, c.N, c.C, c.K, c.complexModel, c.caterpillar, c.tiny, c.scale, 9300u + c.N + c.S, 0,
+                             false};
+        const Problem pr = makeProblem(ps);
+        RunSpec rs; rs.mode = c.mode; rs.preScale = c.preScale; rs.rootViaSetPartials = true;
+        ImplSpec cs = cpuDouble; cs.S = c.S;
+        ImplSpec gs{"GPU-Double", c.S, 0, false, resource, c.transpose};
+        Run xc, xg;
+        ++gRuns;
+        if (setup(xc, pr, cs, rs, ps.seed).empty() || setup(xg, pr, gs, rs, ps.seed).empty()) {
+            ++gFailures; printf("gpu accuracy %-26s no instance  FAIL\n", c.name); continue;
+        }
+        fullEvaluate(xc, pr.tree.length);
+        fullEvaluate(xg, pr.tree.length);
+        const int B = (int) xc.branches.size(), w0 = 0;
+        auto call = [&](Run& x, Vec& H, Vec& G) {
+            std::vector<int> posts, pres, qs(B, x.kQ);
+            for (int n : x.branches) { posts.push_back(x.buf[n]); pres.push_back(x.preBuf[n]); }
+            H.assign((size_t) B * B, 0.0); G.assign(B, 0.0);
+            return beagleCalculateEdgeHessian(x.inst, posts.data(), pres.data(), qs.data(), &w0, B, x.lastPre.data(),
+                                              (int) x.lastPre.size(), G.data(), H.data());
+        };
+        Vec Hc, Gc, Hg, Gg, Hg2, Gg2, Hp, Gp;
+        const int rcC = call(xc, Hc, Gc), rcG = call(xg, Hg, Gg), rcG2 = call(xg, Hg2, Gg2);
+        setBudget("BEAGLE_HESSIAN_GPU_PASS_BYTES", 3 * gpuBytesPerPattern(c.S, c.N, c.K) + 1); // passes of 3 patterns
+        const int rcP = call(xg, Hp, Gp);
+        setBudget("BEAGLE_HESSIAN_GPU_PASS_BYTES", 0);
+        bool sym = true;
+        for (int i = 0; i < B && sym; ++i) for (int j = 0; j < i; ++j) if (!(Hg[(size_t) i*B+j] == Hg[(size_t) j*B+i])) { sym = false; break; }
+        const bool repeat = Hg == Hg2 && Gg == Gg2;
+        const double eH = relDiff(Hg, Hc), eG = relDiff(Gg, Gc), eP = std::max(relDiff(Hp, Hg), relDiff(Gp, Gg));
+        const bool ok = rcC == BEAGLE_SUCCESS && rcG == BEAGLE_SUCCESS && rcG2 == BEAGLE_SUCCESS && rcP == BEAGLE_SUCCESS &&
+                        eH <= 1e-11 && eG <= 1e-12 && eP <= 1e-12 && sym && repeat;
+        if (!ok) ++gFailures;
+        if (!ok || gVerbose)
+            printf("gpu accuracy %-26s m=%3d rc %d/%d/%d/%d  H %.2g  grad %.2g  passes %.2g  %s%s%s\n", c.name, B, rcC,
+                   rcG, rcG2, rcP, eH, eG, eP, sym ? "symmetric" : "NOT symmetric", repeat ? "" : ", repeat differs",
+                   ok ? "" : "  FAIL");
+        beagleFinalizeInstance(xc.inst);
+        beagleFinalizeInstance(xg.inst);
+    }
+    setHessianGpu(false);
 }
 
 // A tree large enough (m = 298 branches) that the m x m work after the jobs (the jobs' sum, H in tiles, the scatter
@@ -1601,6 +1738,7 @@ int main(int argc, char** argv) {
             printf("hessiantest: no double-precision GPU instance on resource %d; skipped\n", gGpuResource);
             return 77;
         }
+        if (gGpuComputes) gpuAccuracyTests(gGpuResource);
         printf("\nhessiantest --gpu %d: %d run(s), %d failure(s), BEAGLE call errors %d\n", gGpuResource, gRuns, gFailures,
                gBeagleErrors);
         return (gFailures || gBeagleErrors) ? 1 : 0;

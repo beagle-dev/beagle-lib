@@ -442,6 +442,13 @@ GPUFunction GPUInterface::GetFunction(const char* functionName) {
     return cudaFunction;
 }
 
+GPUFunction GPUInterface::TryGetFunction(const char* functionName) {
+    GPUFunction cudaFunction;
+    if (cuModuleGetFunction(&cudaFunction, cudaModule, functionName) != CUDA_SUCCESS)
+        return 0;
+    return cudaFunction;
+}
+
 void GPUInterface::LaunchKernel(GPUFunction deviceFunction,
                                          Dim3Int block,
                                          Dim3Int grid,

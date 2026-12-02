@@ -243,6 +243,11 @@ GPUFunction GPUInterface::GetFunction(const char* name) {
     return NvGetFunction(this, name);
 }
 
+GPUFunction GPUInterface::TryGetFunction(const char* name) {
+    if (!isNVIDIA) return AmdTryGetFunction(this, name);
+    return NvTryGetFunction(this, name);
+}
+
 // ── LaunchKernelImpl ──────────────────────────────────────────────────────────
 
 void GPUInterface::LaunchKernelImpl(GPUFunction fn, Dim3Int block, Dim3Int grid,

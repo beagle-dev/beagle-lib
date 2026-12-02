@@ -658,6 +658,15 @@ void AmdSetDevice(GPUInterface* self, int paddedStateCount, int categoryCount,
     }
 }
 
+// AmdGetFunction without failing the instance: nullptr when the kernel is not in the HSACO
+GPUFunction AmdTryGetFunction(GPUInterface* self, const char* name) {
+    std::lock_guard<std::recursive_timed_mutex> lk(amd_mutex());
+    AMDInstance* in = (AMDInstance*)self->amdInstance;
+    if (!in || !in->programs) return nullptr;
+    auto it = in->programs->handles.find(name);
+    return (it != in->programs->handles.end()) ? &it->second : nullptr;
+}
+
 GPUFunction AmdGetFunction(GPUInterface* self, const char* name) {
     std::lock_guard<std::recursive_timed_mutex> lk(amd_mutex());
     AMDInstance* in = (AMDInstance*)self->amdInstance;

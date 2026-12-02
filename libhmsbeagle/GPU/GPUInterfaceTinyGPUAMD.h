@@ -22,6 +22,7 @@ int        AmdAttachShared(GPUInterface* self);   // TODO.md plan step A5: 1 if 
 void       AmdSetDevice(GPUInterface* self, int paddedStateCount, int categoryCount,
                          int patternCount, int unpaddedPatternCount, int tipCount, long long flags);
 GPUFunction AmdGetFunction(GPUInterface* self, const char* name);
+GPUFunction AmdTryGetFunction(GPUInterface* self, const char* name);
 void       AmdLaunchKernelImpl(GPUInterface* self, GPUFunction fn, Dim3Int block, Dim3Int grid,
                                 int nPtr, int nTotal, GPUPtr* ptrs, unsigned int* ints);
 void       AmdSynchronizeHost(GPUInterface* self);

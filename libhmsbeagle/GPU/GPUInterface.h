@@ -130,6 +130,7 @@ private:
     // Their per-instance state is amdInstance (TODO.md plan step A5)
     friend int AmdAttachShared(GPUInterface*);
     friend GPUFunction AmdGetFunction(GPUInterface*, const char*);
+    friend GPUFunction AmdTryGetFunction(GPUInterface*, const char*);
     friend void AmdLaunchKernelImpl(GPUInterface*, GPUFunction, Dim3Int, Dim3Int, int, int, GPUPtr*, unsigned int*);
     friend void AmdSynchronizeHost(GPUInterface*);
     friend void AmdMemcpyHostToDevice(GPUInterface*, GPUPtr, const void*, size_t);
@@ -147,6 +148,7 @@ private:
     friend void NvSetDevice(GPUInterface*, int, int, int, int, int, long long);
     friend int NvAttachShared(GPUInterface*);
     friend GPUFunction NvGetFunction(GPUInterface*, const char*);
+    friend GPUFunction NvTryGetFunction(GPUInterface*, const char*);
     friend void NvLaunchKernelImpl(GPUInterface*, GPUFunction, Dim3Int, Dim3Int, int, int, GPUPtr*, unsigned int*);
     friend void NvSynchronizeHost(GPUInterface*);
     friend void NvMemcpyHostToDevice(GPUInterface*, GPUPtr, const void*, size_t);
@@ -218,6 +220,10 @@ public:
                                     int streamWaitIndex);
 
     GPUFunction GetFunction(const char* functionName);
+
+    // GetFunction for a kernel that may be absent from the module: 0 when it is, without exiting or failing the
+    // instance (the edge Hessian's kernels exist only in some modules)
+    GPUFunction TryGetFunction(const char* functionName);
 
     void LaunchKernel(GPUFunction deviceFunction,
                                Dim3Int block,

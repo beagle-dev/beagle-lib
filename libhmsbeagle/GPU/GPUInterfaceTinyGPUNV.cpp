@@ -1214,6 +1214,14 @@ void NvSetDevice(GPUInterface* self, int paddedStateCount, int categoryCount,
         fprintf(stderr, "TinyGPU/NV: atexit failed; the GPU is torn down only by the crash guard, at the end of this process\n");
 }
 
+// NvGetFunction without failing the instance: nullptr when the kernel is not in the cache
+GPUFunction NvTryGetFunction(GPUInterface* self, const char* name) {
+    NVInstance* in = (NVInstance*)self->nvGspState;
+    if (!in) return nullptr;
+    auto it = in->kernels.find(name);
+    return (it != in->kernels.end()) ? it->second : nullptr;
+}
+
 GPUFunction NvGetFunction(GPUInterface* self, const char* name) {
     NVInstance* in = (NVInstance*)self->nvGspState;
     if (!in) return nullptr;

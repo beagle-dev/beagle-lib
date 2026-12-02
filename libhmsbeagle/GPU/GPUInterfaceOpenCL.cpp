@@ -608,6 +608,12 @@ GPUFunction GPUInterface::GetFunction(const char* functionName) {
     return openClFunction;
 }
 
+GPUFunction GPUInterface::TryGetFunction(const char* functionName) {
+    int err;
+    GPUFunction openClFunction = clCreateKernel(openClProgram, functionName, &err);
+    return (err == CL_SUCCESS) ? openClFunction : 0;
+}
+
 void GPUInterface::LaunchKernel(GPUFunction deviceFunction,
                                 Dim3Int block,
                                 Dim3Int grid,

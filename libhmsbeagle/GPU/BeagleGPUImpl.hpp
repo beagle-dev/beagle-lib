@@ -24,6 +24,7 @@
 #include <cassert>
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <cstring>
@@ -6109,7 +6110,228 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calculateEdgeHessian(const int* postBuffe
     if (t.m > kHessianMaxBranches)
         return BEAGLE_ERROR_OUT_OF_MEMORY;
 
-    return BEAGLE_ERROR_NO_IMPLEMENTATION; // the kernels come next (GPU_HESSIAN_PROPOSAL P1)
+#ifdef BEAGLE_DEBUG_MEMORY
+    // BEAGLE_DEBUG_MEMORY_FAIL=<k1,k2,...>: the k-th device allocation of this call fails, counting from 1
+    hDebugFailAllocations.clear();
+    kDebugAllocationCount = 0;
+    for (const char* f = getenv("BEAGLE_DEBUG_MEMORY_FAIL"); f != NULL && *f != '\0'; ) {
+        char* end;
+        const long k = strtol(f, &end, 10);
+        if (end == f)
+            break;
+        hDebugFailAllocations.push_back((int) k);
+        f = (*end == ',') ? end + 1 : end;
+    }
+    int returnCode;
+    try {
+        returnCode = calcEdgeHessianDevice(t, weightsIndex, outSumDerivatives, outHessian);
+    } catch (...) {
+        hDebugFailAllocations.clear();
+        throw;
+    }
+    hDebugFailAllocations.clear();
+    return returnCode;
+#else
+    return calcEdgeHessianDevice(t, weightsIndex, outSumDerivatives, outHessian);
+#endif
+}
+
+BEAGLE_GPU_TEMPLATE
+int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calcEdgeHessianDevice(const HessianTopology& t, int weightsIndex,
+                                                              double* outSumDerivatives, double* outHessian) {
+    const int m = t.m, K = kCategoryCount, S = kStateCount, SP = kPaddedStateCount, C = kPatternCount;
+    typedef unsigned int uint;
+
+    // nodes: the internal slots, then the root; heights (slots are in post-order, children first)
+    std::vector<int> nodeOf(m, -1), ht(m, 0);
+    std::vector<int> nodeSlot;
+    for (int x = 0; x < m; x++) {
+        if (t.child1[x] == -1) continue;
+        nodeOf[x] = (int) nodeSlot.size();
+        nodeSlot.push_back(x);
+        ht[x] = 1 + std::max(ht[t.child1[x]], ht[t.child2[x]]);
+    }
+    const int rootNode = (int) nodeSlot.size(), nNodes = rootNode + 1;
+    const int rc1 = t.rootChildren[0], rc2 = t.rootChildren[1];
+    const int rootHt = 1 + std::max(ht[rc1], ht[rc2]);
+
+    // records: slots, nodes, and per height of k its half-steps (k, c) with walkers and its Gemm tiles
+    std::vector<uint> recB((size_t) m * HESSIAN_BREC), recN((size_t) nNodes * HESSIAN_NREC, 0);
+    for (int x = 0; x < m; x++) {
+        uint* r = &recB[(size_t) x * HESSIAN_BREC];
+        r[0] = t.compact[x] ? hStatesOffsets[t.post[x]] : hPartialsOffsets[t.post[x]];
+        r[1] = t.compact[x] ? 1 : 0;
+        r[2] = hPartialsOffsets[t.pre[x]];
+        r[3] = (uint) t.P[x] * kIndexOffsetMat;
+        r[4] = (uint) t.Q[x] * kIndexOffsetMat;
+    }
+    for (int n = 0; n < nNodes; n++) {
+        uint* r = &recN[(size_t) n * HESSIAN_NREC];
+        const bool root = n == rootNode;
+        const int k = root ? -1 : nodeSlot[n];
+        r[0] = root ? HESSIAN_ROOT : (uint) k;
+        r[1] = root ? rc1 : t.child1[k];
+        r[2] = root ? rc2 : t.child2[k];
+        r[3] = hPartialsOffsets[root ? t.rootPre : t.pre[k]];
+        r[4] = root ? 0 : hPartialsOffsets[t.post[k]];
+    }
+    std::vector<std::vector<uint> > levelHs(rootHt + 1), levelTiles(rootHt + 1);
+    auto addNode = [&](int kNode, int kSlot, int c1, int c2, int level) {
+        const int cs[2] = {c1, c2};
+        for (int side = 0; side < 2; side++) {
+            const int c = cs[side];
+            if (t.child1[c] == -1) continue; // a tip: no walkers
+            const uint f[HESSIAN_HREC] = {0, (uint) t.begin[c], (uint) c, (uint) t.child1[c], (uint) nodeOf[c],
+                                          (uint) kNode, (uint) side, (uint) cs[1 - side],
+                                          kSlot < 0 ? HESSIAN_ROOT : (uint) kSlot,
+                                          (uint) t.P[c] * kIndexOffsetMat};
+            levelHs[level].insert(levelHs[level].end(), f, f + HESSIAN_HREC);
+        }
+        if (t.child1[c1] != -1 && t.child1[c2] != -1) { // wide: descendant x descendant tiles
+            for (int i0 = t.begin[c1]; i0 < c1; i0 += HESSIAN_TILE)
+                for (int j0 = t.begin[c2]; j0 < c2; j0 += HESSIAN_TILE) {
+                    const uint f[HESSIAN_GREC] = {(uint) i0, (uint) std::min(HESSIAN_TILE, c1 - i0), (uint) j0,
+                                                  (uint) std::min(HESSIAN_TILE, c2 - j0), (uint) kNode};
+                    levelTiles[level].insert(levelTiles[level].end(), f, f + HESSIAN_GREC);
+                }
+        }
+    };
+    for (int n = 0; n < rootNode; n++) {
+        const int k = nodeSlot[n];
+        addNode(n, k, t.child1[k], t.child2[k], ht[k]);
+    }
+    addNode(rootNode, -1, rc1, rc2, rootHt);
+    // concatenated in level order; each half-step's first walker is a running count
+    std::vector<uint> recH, recG;
+    std::vector<uint> hsStart(rootHt + 2, 0), walkerStart(rootHt + 2, 0), tileStart(rootHt + 2, 0);
+    uint walkers = 0;
+    for (int L = 0; L <= rootHt; L++) {
+        hsStart[L] = (uint) (recH.size() / HESSIAN_HREC);
+        walkerStart[L] = walkers;
+        tileStart[L] = (uint) (recG.size() / HESSIAN_GREC);
+        for (size_t h = 0; h < levelHs[L].size(); h += HESSIAN_HREC) {
+            uint* f = &levelHs[L][h];
+            f[0] = walkers;
+            walkers += f[2] - f[1]; // c - begin(c)
+            recH.insert(recH.end(), f, f + HESSIAN_HREC);
+        }
+        recG.insert(recG.end(), levelTiles[L].begin(), levelTiles[L].end());
+    }
+    hsStart[rootHt + 1] = (uint) (recH.size() / HESSIAN_HREC);
+    walkerStart[rootHt + 1] = walkers;
+    tileStart[rootHt + 1] = (uint) (recG.size() / HESSIAN_GREC);
+
+    // the pass size: depends only on the problem; BEAGLE_HESSIAN_GPU_PASS_BYTES overrides the budget
+    const size_t vecBytes = sizeof(double) * (size_t) K * SP;
+    const size_t bytesPerPattern = vecBytes * (3 * (size_t) m + 4 * (size_t) nNodes) +
+                                   sizeof(double) * (3 * (size_t) m * K + 3 * (size_t) m);
+    size_t budget = std::max((size_t) 1 << 30, 16 * bytesPerPattern);
+    if (const char* env = getenv("BEAGLE_HESSIAN_GPU_PASS_BYTES")) {
+        const unsigned long long v = strtoull(env, NULL, 10);
+        if (v > 0) budget = (size_t) v;
+    }
+    size_t Cb = std::min({(size_t) C, budget / bytesPerPattern,
+                          (size_t) INT_MAX / ((size_t) 4 * nNodes * K * SP),
+                          (size_t) INT_MAX / ((size_t) m * K * SP)});
+    if (Cb >= 64 && Cb < (size_t) C)
+        Cb -= Cb % 16;
+    if (Cb < 1)
+        return BEAGLE_ERROR_OUT_OF_MEMORY;
+
+    // scratch, all allocated before the first launch and freed on every return
+    struct Scratch {
+        GPUInterface* gpu;
+        std::vector<GPUPtr> ptrs;
+        ~Scratch() { for (GPUPtr p : ptrs) gpu->FreeMemory(p); }
+    } scratch{gpu, {}};
+    bool allocated = true;
+    auto alloc = [&](size_t bytes) -> GPUPtr {
+        if (!allocated) return (GPUPtr) 0;
+        const GPUPtr p = tryAllocate(std::max<size_t>(bytes, sizeof(double)));
+        if (p == (GPUPtr) 0) allocated = false;
+        else scratch.ptrs.push_back(p);
+        return p;
+    };
+    const size_t vec = (size_t) K * Cb * SP * sizeof(double); // one per-row vector of a pass
+    const GPUPtr dA = alloc(sizeof(double) * (size_t) m * m);
+    const GPUPtr dDg = alloc(sizeof(double) * 2 * (size_t) m);
+    const GPUPtr dFlags = alloc(sizeof(uint) * 2);
+    const GPUPtr dG = alloc(vec * m), dZ = alloc(vec * m), dS = alloc(vec * m);
+    const GPUPtr dRowSc = alloc(sizeof(double) * 3 * (size_t) m * K * Cb);
+    const GPUPtr dgS = alloc(sizeof(double) * (size_t) m * Cb), dgW = alloc(sizeof(double) * (size_t) m * Cb);
+    const GPUPtr dhS = alloc(sizeof(double) * (size_t) m * Cb);
+    const GPUPtr dNV = alloc(vec * 4 * nNodes);
+    const GPUPtr dRecB = alloc(sizeof(uint) * recB.size()), dRecN = alloc(sizeof(uint) * recN.size());
+    const GPUPtr dRecH = alloc(sizeof(uint) * recH.size()), dRecG = alloc(sizeof(uint) * recG.size());
+    if (!allocated) {
+        BEAGLE_GPU_RETURN_IF_LOST();
+        return BEAGLE_ERROR_OUT_OF_MEMORY;
+    }
+    gpu->MemcpyHostToDevice(dRecB, recB.data(), sizeof(uint) * recB.size());
+    gpu->MemcpyHostToDevice(dRecN, recN.data(), sizeof(uint) * recN.size());
+    if (!recH.empty()) gpu->MemcpyHostToDevice(dRecH, recH.data(), sizeof(uint) * recH.size());
+    if (!recG.empty()) gpu->MemcpyHostToDevice(dRecG, recG.data(), sizeof(uint) * recG.size());
+    const uint zeroFlags[2] = {0, 0};
+    gpu->MemcpyHostToDevice(dFlags, zeroFlags, sizeof(zeroFlags));
+    kernels->HessianZero(dA, (uint) ((size_t) m * m));
+    kernels->HessianZero(dDg, (uint) (2 * m));
+
+    const GPUPtr catW = dWeights[weightsIndex];
+    const uint qLikeP = (kPaddedStateCount == 4) ? 1 : 0;
+    uint flags[2] = {0, 0};
+    for (int p0 = 0; p0 < C; p0 += (int) Cb) {
+        const uint Cp = (uint) std::min<size_t>(Cb, (size_t) (C - p0)), R = (uint) K * Cp;
+        kernels->HessianBranch(dG, dZ, dS, dRowSc, dPartialsOrigin, dStatesOrigin, dMatricesOrigin, dRecB, m, R, Cp,
+                               p0, kPaddedPatternCount, S, qLikeP);
+        kernels->HessianBranchSites(dRowSc, dgS, dgW, dhS, catW, dPatternWeights, dFlags, m, R, Cp, p0, K);
+        kernels->HessianSlotSums(dDg, dgW, dhS, m, Cp, m);
+        kernels->HessianNode(dZ, dS, dNV, dPartialsOrigin, catW, dPatternWeights, dFlags, dRecN, nNodes, R, Cp, p0,
+                             kPaddedPatternCount, S, K);
+        if (p0 == 0) { // stale post-order partials stop the call before the sweep
+            gpu->MemcpyDeviceToHost(flags, dFlags, sizeof(flags));
+            BEAGLE_GPU_RETURN_IF_LOST();
+            if (flags[1])
+                return BEAGLE_ERROR_GENERAL;
+        }
+        kernels->HessianChildDots(dG, dNV, dA, dRecN, nNodes, R, m);
+        for (int L = 0; L <= rootHt; L++) {
+            const uint nw = walkerStart[L + 1] - walkerStart[L], nt = tileStart[L + 1] - tileStart[L];
+            if (nw > 0)
+                kernels->HessianWalk(dG, dNV, dA, dMatricesOrigin, dRecH, hsStart[L], hsStart[L + 1],
+                                     walkerStart[L], nw, R, Cp, S, m);
+            if (nt > 0)
+                kernels->HessianGemm(dG, dNV, dA, dRecG, tileStart[L], nt, R, m);
+        }
+        kernels->HessianOuter(dgW, dgS, dA, Cp, m);
+    }
+
+    gpu->MemcpyDeviceToHost(flags, dFlags, sizeof(flags));
+    BEAGLE_GPU_RETURN_IF_LOST();
+    if (flags[1])
+        return BEAGLE_ERROR_GENERAL;
+    std::vector<double> hA((size_t) m * m), hDg(2 * (size_t) m);
+    gpu->MemcpyDeviceToHost(hA.data(), dA, sizeof(double) * hA.size());
+    gpu->MemcpyDeviceToHost(hDg.data(), dDg, sizeof(double) * hDg.size());
+    BEAGLE_GPU_RETURN_IF_LOST();
+
+    // H in branch order: H[x][y] = A[min][max] - A[max][min] off the diagonal, D[x] - A[x][x] on it
+    bool floatingPoint = flags[0] != 0;
+    for (int x = 0; x < m; x++) {
+        double* out = outHessian + (size_t) t.branch[x] * m;
+        for (int y = 0; y < m; y++) {
+            const int a = std::min(x, y), b = std::max(x, y);
+            const double v = (x == y) ? hDg[x] - hA[(size_t) x * m + x]
+                                      : hA[(size_t) a * m + b] - hA[(size_t) b * m + a];
+            out[t.branch[y]] = v;
+            if (!std::isfinite(v)) floatingPoint = true;
+        }
+    }
+    if (outSumDerivatives != NULL)
+        for (int x = 0; x < m; x++) {
+            outSumDerivatives[t.branch[x]] = hDg[m + x];
+            if (!std::isfinite(hDg[m + x])) floatingPoint = true;
+        }
+    return floatingPoint ? BEAGLE_ERROR_FLOATING_POINT : BEAGLE_SUCCESS;
 }
 
 BEAGLE_GPU_TEMPLATE

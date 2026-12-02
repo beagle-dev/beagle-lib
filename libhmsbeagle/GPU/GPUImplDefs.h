@@ -791,6 +791,17 @@ enum BeagleDeviceImplementationCodes {
                                                 } \
                                             }
 
+// The edge Hessian's records (BeagleGPUImpl::calcEdgeHessianDevice writes them, kernelsAll.cu reads them): uint fields
+#define HESSIAN_BLOCK 128          // threads of the row and reduction kernels
+#define HESSIAN_TILE  16           // the tile edge of Gemm and Outer
+#define HESSIAN_ROOT  0xFFFFFFFFu  // a node record's slot at the root
+#define HESSIAN_BREC  5   // per slot: post offset (states offset if compact), compact, pre offset, P offset, Q offset
+#define HESSIAN_NREC  6   // per node: k slot (HESSIAN_ROOT at the root), c1, c2, q offset, post offset of k, unused
+#define HESSIAN_HREC  10  // per half-step (k, c): first walker (a running count), lo = begin(c), c, child1 of c,
+                          // node of c, node of k, side of c in k (0 or 1), other child, k slot (HESSIAN_ROOT at the
+                          // root), P_c offset
+#define HESSIAN_GREC  5   // per Gemm tile: i0, ni, j0, nj, node k
+
 typedef struct Dim3Int Dim3Int;
 
 struct Dim3Int
