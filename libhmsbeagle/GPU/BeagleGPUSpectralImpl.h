@@ -99,7 +99,8 @@ private:
 
     /* TEST (BEAGLE_FLAG_PARALLELOPS_FUSED, more than 4 states): a call's operations by level in one launch (kernelsSpectralFused.cu)
      * when they all have the same eigen decomposition and none is of degree 2; else the level-batched launches above.
-     * BEAGLE_FUSED_LEVELS = 0: never; 1: always (by default only with 24 patterns or more, but on OpenCL always). */
+     * BEAGLE_FUSED_LEVELS = 1: always; -1: only with 24 patterns or more, but on OpenCL always; 0 or unset: never, as the
+     * level-batched launches are faster (measured with BEAST on an RX 7900 XT). */
     GPUFunction fProductLevels, fBottomLevels;
     // The launch of a call whose levels scheduleLevels has made: POST, TOP or BOTTOM. False, nothing launched: not such a call.
     enum FusedKind { FUSED_POST, FUSED_TOP, FUSED_BOTTOM };
