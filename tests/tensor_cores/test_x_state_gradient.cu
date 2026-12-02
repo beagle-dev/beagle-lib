@@ -55,7 +55,8 @@ int main() {
     double *out, *partials0, *matrices0, *weightsDevice, *tmpAcc;
     int *instructionsDevice;
     int totalPatterns = NPATTERNS;
-    unsigned int instructions[] = {0, STATE_SIZE * NPATTERNS, 0};
+    unsigned int instructions[] = {0, 1, 0};   // slots of the partials, and the matrix's offset
+    int partialsStride = STATE_SIZE * NPATTERNS;
     int skip = 0;
     int categoryCount = 1;
     double weights[] = {1};
@@ -77,7 +78,7 @@ int main() {
     cudaMemcpy(weightsDevice, weights, sizeof(double) * categoryCount, cudaMemcpyHostToDevice);
 
     void *params[] = {
-            &out, &partials0, &matrices0, &instructionsDevice, &weightsDevice, &tmpAcc, &skip, &totalPatterns, &categoryCount
+            &out, &partials0, &matrices0, &instructionsDevice, &weightsDevice, &tmpAcc, &skip, &totalPatterns, &categoryCount, &partialsStride
     };
 
     res = cuLaunchKernel(cudaFunction, 2, 1, 1, STATE_SIZE, 4, 1, 0, NULL, params, NULL);

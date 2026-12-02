@@ -552,6 +552,47 @@ void KernelLauncher::LoadKernels() {
     fTiledSingleGemmABt = gpu->GetFunction("kernelTiledSingleGemmABt");
     fAccumulateMatrixAdjoints = gpu->GetFunction("kernelAccumulateMatrixAdjoints");
     fAccumulateMatrixAdjointsSlabEigen = gpu->GetFunction("kernelAccumulateMatrixAdjointsSlabEigen");
+#ifdef CUDA
+    if ((kFlags & BEAGLE_FLAG_PRECISION_DOUBLE) && kPaddedStateCount <= MTBD_MAX_PADDED_STATE_COUNT) {
+        fMtbdPartialsGradSeeds = gpu->GetFunction("kernelMtbdPartialsGradSeeds");
+        fMtbdAdjointRows = gpu->GetFunction("kernelMtbdAdjointRows");
+        fMtbdCopy = gpu->GetFunction("kernelMtbdCopy");
+        fMtbdCopyList = gpu->GetFunction("kernelMtbdCopyList");
+        fMtbdRatesRead = gpu->GetFunction("kernelMtbdRatesRead");
+        fMtbdRatesSame = gpu->GetFunction("kernelMtbdRatesSame");
+        fMtbdForwardSteps = gpu->GetFunction("kernelMtbdForwardSteps");
+        fMtbdForwardTips = gpu->GetFunction("kernelMtbdForwardTips");
+        fMtbdReverseTips = gpu->GetFunction("kernelMtbdReverseTips");
+        fMtbdLogNorms = gpu->GetFunction("kernelMtbdLogNorms");
+        fMtbdStems = gpu->GetFunction("kernelMtbdStems");
+        fMtbdReverseSteps = gpu->GetFunction("kernelMtbdReverseSteps");
+        fMtbdTreeGradients = gpu->GetFunction("kernelMtbdTreeGradients");
+        fMtbdTableUpload = gpu->GetFunction("kernelMtbdTableUpload");
+        fMtbdTableReads = gpu->GetFunction("kernelMtbdTableReads");
+        fMtbdCellExponents = gpu->GetFunction("kernelMtbdCellExponents");
+        fMtbdCellExponentials = gpu->GetFunction("kernelMtbdCellExponentials");
+        fMtbdTableChains = gpu->GetFunction("kernelMtbdTableChains");
+        fMtbdTableLevels = gpu->GetFunction("kernelMtbdTableLevels");
+        fMtbdGatheredLevels = gpu->GetFunction("kernelMtbdGatheredLevels");
+        fMtbdTableNodesGrad = gpu->GetFunction("kernelMtbdTableNodesGrad");
+        fMtbdTableChainGrad = gpu->GetFunction("kernelMtbdTableChainGrad");
+        fMtbdTableCellsGrad = gpu->GetFunction("kernelMtbdTableCellsGrad");
+        fMtbdCellExponentialsGrad = gpu->GetFunction("kernelMtbdCellExponentialsGrad");
+        fMtbdMagnusGrad = gpu->GetFunction("kernelMtbdMagnusGrad");
+        fMtbdSinkCalls = gpu->GetFunction("kernelMtbdSinkCalls");
+        fMtbdSinkDeposit = gpu->GetFunction("kernelMtbdSinkDeposit");
+        fMtbdSinkSums = gpu->GetFunction("kernelMtbdSinkSums");
+        fMtbdSinkTotals = gpu->GetFunction("kernelMtbdSinkTotals");
+        fMtbdStepStages = gpu->GetFunction("kernelMtbdStepStages");
+        fMtbdCostateFlush = gpu->GetFunction("kernelMtbdCostateFlush");
+        fMtbdCostateSegments = gpu->GetFunction("kernelMtbdCostateSegments");
+        fMtbdCostateMerge = gpu->GetFunction("kernelMtbdCostateMerge");
+        fMtbdCostateScan = gpu->GetFunction("kernelMtbdCostateScan");
+        fMtbdCostateStages = gpu->GetFunction("kernelMtbdCostateStages");
+        fMtbdCostateRates = gpu->GetFunction("kernelMtbdCostateRates");
+        fMtbdCostateTotals = gpu->GetFunction("kernelMtbdCostateTotals");
+    }
+#endif
 
 
     fProjectPartialsToEigenbasis = gpu->GetFunction("kernelProjectPartialsToEigenbasis");
@@ -682,7 +723,7 @@ void KernelLauncher::LoadKernels() {
 void KernelLauncher::ReorderPatterns(GPUPtr dPartials,
                                      GPUPtr dStates,
                                      GPUPtr dStatesSort,
-                                     GPUPtr dTipOffsets,
+                                     GPUPtr dTipSlots,
                                      GPUPtr dTipTypes,
                                      GPUPtr dPatternsNewOrder,
                                      GPUPtr dPatternWeights,
@@ -697,13 +738,13 @@ void KernelLauncher::ReorderPatterns(GPUPtr dPartials,
     bgReorderPatternsGrid.z = tipCount;
 
     int parameterCountV = 8;
-    int totalParameterCount = 10;
+    int totalParameterCount = 12;
     gpu->LaunchKernel(fReorderPatterns,
                       bgReorderPatternsBlock, bgReorderPatternsGrid,
                       parameterCountV, totalParameterCount,
-                      dPartials, dStates, dStatesSort, dTipOffsets, dTipTypes,
+                      dPartials, dStates, dStatesSort, dTipSlots, dTipTypes,
                       dPatternsNewOrder, dPatternWeights, dPatternWeightsSort,
-                      patternCount, paddedPatternCount);
+                      patternCount, paddedPatternCount, kPartialsStride, kStatesStride);
 
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr, "\t\tLeaving  KernelLauncher::ReorderPatterns\n");
@@ -912,9 +953,9 @@ void KernelLauncher::PartialsStatesEdgeFirstDerivatives(GPUPtr out,
 #endif
     gpu->LaunchKernel(fPartialsStatesEdgeFirstDerivatives,
                       bgDerivativeBlock, bgDerivativeGrid,
-                      6, 9,
+                      6, 11,
                       out, states0, partials0, matrices0, instructions, weights,
-                      instructionOffset, patternCount, categoryCount);
+                      instructionOffset, patternCount, categoryCount, kPartialsStride, kStatesStride);
 #ifdef CUDA_TENSOR_CORES // TODO: Temporary fix. Ideally define new peeling block sizes for tensor cores
     if (kPaddedStateCount > 4 && !kCPUImplementation && ! kAppleCPUImplementation) {
         bgDerivativeBlock.y = tmpBgDerivativeBlocky;
@@ -961,9 +1002,9 @@ void KernelLauncher::PartialsPartialsEdgeFirstDerivatives(GPUPtr out,
 
     gpu->LaunchKernel(fPartialsPartialsEdgeFirstDerivatives,
                       bgDerivativeBlock, bgDerivativeGrid,
-                      5, 8,
+                      5, 9,
                       out, partials0, matrices0, instructions, weights,
-                      instructionOffset, patternCount, categoryCount);
+                      instructionOffset, patternCount, categoryCount, kPartialsStride);
 
 #ifdef CUDA_TENSOR_CORES // TODO: Temporary fix. Ideally define new peeling block sizes for tensor cores
     if (kPaddedStateCount > 4 && !kCPUImplementation && ! kAppleCPUImplementation) {
@@ -1013,11 +1054,11 @@ void KernelLauncher::PartialsStatesCrossProducts(GPUPtr out,
 
     gpu->LaunchKernel(fPartialsStatesCrossProducts,
                       bgCrossProductBlock, grid,
-                      7, 14,
+                      7, 16,
                       out, states0, partials, lengths, instructions,
                       categoryWeights, patternWeights,
                       instructionOffset,
-                      patternCount, nodeCount, categoryCount, rateOffset, accumulate, missingState);
+                      patternCount, nodeCount, categoryCount, rateOffset, accumulate, missingState, kPartialsStride, kStatesStride);
 
     SYNCHRONIZE_FOR_ORDER();
 
@@ -1056,11 +1097,11 @@ void KernelLauncher::PartialsPartialsCrossProducts(GPUPtr out,
 
     gpu->LaunchKernel(fPartialsPartialsCrossProducts,
                       bgCrossProductBlock, grid,
-                      6, 12,
+                      6, 13,
                       out, partials, lengths, instructions,
                       categoryWeights, patternWeights,
                       instructionOffset,
-                      patternCount, nodeCount, categoryCount, rateOffset, accumulate);
+                      patternCount, nodeCount, categoryCount, rateOffset, accumulate, kPartialsStride);
 
     SYNCHRONIZE_FOR_ORDER();
 
@@ -1116,8 +1157,8 @@ void KernelLauncher::HessianBranch(GPUPtr G, GPUPtr Zv, GPUPtr Sv, GPUPtr rowSc,
                                    GPUPtr matrices, GPUPtr rec, unsigned int slots, unsigned int R, unsigned int Cp,
                                    unsigned int p0, unsigned int PP, unsigned int S, unsigned int qLikeP) {
     Dim3Int block(128), grid(hessianBlocks(R, 128), slots);
-    gpu->LaunchKernel(fHessianBranch, block, grid, 8, 14, G, Zv, Sv, rowSc, partials, states, matrices, rec,
-                      R, Cp, p0, PP, S, qLikeP);
+    gpu->LaunchKernel(fHessianBranch, block, grid, 8, 16, G, Zv, Sv, rowSc, partials, states, matrices, rec,
+                      R, Cp, p0, PP, S, qLikeP, kPartialsStride, kStatesStride);
 }
 
 void KernelLauncher::HessianBranchSites(GPUPtr rowSc, GPUPtr gS, GPUPtr gW, GPUPtr hS, GPUPtr catW, GPUPtr patW,
@@ -1137,8 +1178,8 @@ void KernelLauncher::HessianNode(GPUPtr G, GPUPtr Zv, GPUPtr Sv, GPUPtr NV, GPUP
                                  GPUPtr flags, GPUPtr rec, unsigned int nodes, unsigned int R, unsigned int Cp,
                                  unsigned int p0, unsigned int PP, unsigned int S, unsigned int K) {
     Dim3Int block(128), grid(hessianBlocks(Cp, 128), nodes);
-    gpu->LaunchKernel(fHessianNode, block, grid, 9, 15, G, Zv, Sv, NV, partials, catW, patW, flags, rec,
-                      R, Cp, p0, PP, S, K);
+    gpu->LaunchKernel(fHessianNode, block, grid, 9, 16, G, Zv, Sv, NV, partials, catW, patW, flags, rec,
+                      R, Cp, p0, PP, S, K, kPartialsStride);
 }
 
 void KernelLauncher::HessianChildDots(GPUPtr G, GPUPtr NV, GPUPtr A, GPUPtr rec, unsigned int nodes, unsigned int R,
@@ -1544,11 +1585,11 @@ void KernelLauncher::PruningLevelSpectral(GPUPtr partialsOrigin,
         Dim3Int grid(bgSpectralPeelingGrid.x, bgSpectralPeelingGrid.y, ops);
         gpu->LaunchKernel(fPruningLevel,
                           bgSpectralPeelingBlock, grid,
-                          8, 10,
+                          8, 12,
                           partialsOrigin, statesOrigin,
                           ievcOrigin, evecOrigin, evalOrigin, distOrigin,
                           scaleOrigin, levelQueue,
-                          queueStart + first, patternCount);
+                          queueStart + first, patternCount, kPartialsStride, kStatesStride);
     }
     SYNCHRONIZE_FOR_ORDER();
 }
@@ -1569,11 +1610,11 @@ void KernelLauncher::GrowingLevelSpectral(bool isTop, bool isRoot,
         Dim3Int grid(bgSpectralPeelingGrid.x, bgSpectralPeelingGrid.y, ops);
         gpu->LaunchKernel(!isTop ? fGrowingLevel : (isRoot ? fGrowingTopRootLevel : fGrowingTopLevel),
                           bgSpectralPeelingBlock, grid,
-                          10, 12,
+                          10, 14,
                           partialsOrigin, statesOrigin,
                           evecTOrigin, ievcTOrigin, ievcOrigin, evecOrigin, evalOrigin, distOrigin,
                           scaleOrigin, levelQueue,
-                          queueStart + first, patternCount);
+                          queueStart + first, patternCount, kPartialsStride, kStatesStride);
     }
     SYNCHRONIZE_FOR_ORDER();
 }
@@ -1595,11 +1636,12 @@ void KernelLauncher::AdjointCrossProductMergedSpectral4(GPUPtr partialsOrigin,
                                                          int branchCount) {
     Dim3Int block(128);
     Dim3Int grid(categoryCount, branchCount);
-    gpu->LaunchKernel(fAdjointMerged4, block, grid, 11, 13,
+    gpu->LaunchKernel(fAdjointMerged4, block, grid, 11, 15,
         partialsOrigin, statesOrigin, evecTOrigin, ievcOrigin, evalOrigin,
         distOrigin, patternWeights, categoryWeights, perSiteLikelihoods,
         gradientOrigin, adjointQueue,
-        (int)patternCount, (int)kUnpaddedPatternCount); // the row stride, and the patterns summed
+        (int)patternCount, (int)kUnpaddedPatternCount, // the row stride, and the patterns summed
+        kPartialsStride, kStatesStride);
     SYNCHRONIZE_FOR_ORDER();
 }
 
@@ -1619,11 +1661,12 @@ void KernelLauncher::AdjointCrossProductMergedSpectralN(GPUPtr partialsOrigin,
                                                          int branchCount) {
     Dim3Int block(kAdjointBlockSizeN);
     Dim3Int grid(kPaddedStateCount, categoryCount, branchCount);
-    gpu->LaunchKernel(fAdjointMergedN, block, grid, 11, 13,
+    gpu->LaunchKernel(fAdjointMergedN, block, grid, 11, 15,
         partialsOrigin, statesOrigin, evecTOrigin, ievcOrigin, evalOrigin,
         distOrigin, patternWeights, categoryWeights, perSiteLikelihoods,
         gradientOrigin, adjointQueue,
-        (int)patternCount, (int)kUnpaddedPatternCount); // the row stride, and the patterns summed
+        (int)patternCount, (int)kUnpaddedPatternCount, // the row stride, and the patterns summed
+        kPartialsStride, kStatesStride);
     SYNCHRONIZE_FOR_ORDER();
 }
 
@@ -1652,11 +1695,12 @@ void KernelLauncher::AdjointCrossProductLowRankSpectralN(GPUPtr partialsOrigin,
     const int units = stateCount * stateCount;   // at least the kernels' (nr + np)^2, from Prep's unit lists
     const int slabCount = (slotCount + slabSlots - 1) / slabSlots;
     Dim3Int block(B);
-    gpu->LaunchKernel(fAdjointLowRankPrepN, block, Dim3Int(slotCount), 11, 16,
+    gpu->LaunchKernel(fAdjointLowRankPrepN, block, Dim3Int(slotCount), 11, 18,
         partialsOrigin, statesOrigin, evecTOrigin, ievcOrigin, evalOrigin,
         distOrigin, patternWeights, categoryWeights, perSiteLikelihoods,
         scratch, adjointQueue,
-        (int)patternCount, (int)kUnpaddedPatternCount, (int)categoryCount, stateCount, firstSlot); // the row stride, the patterns summed
+        (int)patternCount, (int)kUnpaddedPatternCount, (int)categoryCount, stateCount, firstSlot, // the row stride, the patterns summed
+        kPartialsStride, kStatesStride);
     // Slab's four regions in tiles of B units: at most one tile more each than the units fill
     gpu->LaunchKernel(fAdjointLowRankSlabN, block, Dim3Int((units + B - 1) / B + 4, slabCount), 2, 7,
         scratch, evalOrigin,
@@ -1797,15 +1841,15 @@ void KernelLauncher::PartialsPartialsPruningMulti(GPUPtr partials,
     if (doRescaling != 0) {
         gpu->LaunchKernel(fPartialsPartialsByPatternBlockCoherentMulti,
                           bgPeelingBlock, bgPeelingGrid,
-                          3, 5,
+                          3, 6,
                           partials, matrices, ptrOffsets,
-                          gridStartOp, patternCount);
+                          gridStartOp, patternCount, kPartialsStride);
     } else {
         gpu->LaunchKernel(fPartialsPartialsByPatternBlockFixedScalingMulti,
                           bgPeelingBlock, bgPeelingGrid,
-                          4, 6,
+                          4, 7,
                           partials, matrices, scalingFactors, ptrOffsets,
-                          gridStartOp, patternCount);
+                          gridStartOp, patternCount, kPartialsStride);
     }
 
     bgPeelingGrid.x = tmpGridx;
@@ -1987,15 +2031,15 @@ void KernelLauncher::StatesPartialsPruningMulti(GPUPtr states,
     if (doRescaling != 0) {
         gpu->LaunchKernel(fStatesPartialsByPatternBlockCoherentMulti,
                           bgPeelingBlock, bgPeelingGrid,
-                          4, 6,
+                          4, 8,
                           states, partials, matrices, ptrOffsets,
-                          gridStartOp, patternCount);
+                          gridStartOp, patternCount, kPartialsStride, kStatesStride);
     } else {
         gpu->LaunchKernel(fStatesPartialsByPatternBlockFixedScalingMulti,
                           bgPeelingBlock, bgPeelingGrid,
-                          5, 7,
+                          5, 9,
                           states, partials, matrices, scalingFactors, ptrOffsets,
-                          gridStartOp, patternCount);
+                          gridStartOp, patternCount, kPartialsStride, kStatesStride);
     }
 
     bgPeelingGrid.x = tmpGridx;
@@ -2183,15 +2227,15 @@ void KernelLauncher::StatesStatesPruningMulti(GPUPtr states,
     if (doRescaling != 0) {
         gpu->LaunchKernel(fStatesStatesByPatternBlockCoherentMulti,
                           bgPeelingBlock, bgPeelingGrid,
-                          4, 6,
+                          4, 8,
                           states, partials, matrices, ptrOffsets,
-                          gridStartOp, patternCount);
+                          gridStartOp, patternCount, kPartialsStride, kStatesStride);
     } else {
         gpu->LaunchKernel(fStatesStatesByPatternBlockFixedScalingMulti,
                           bgPeelingBlock, bgPeelingGrid,
-                          5, 7,
+                          5, 9,
                           states, partials, matrices, scalingFactors, ptrOffsets,
-                          gridStartOp, patternCount);
+                          gridStartOp, patternCount, kPartialsStride, kStatesStride);
     }
 
     bgPeelingGrid.x = tmpGridx;
@@ -2584,9 +2628,9 @@ void KernelLauncher::IntegrateLikelihoodsDynamicScalingPartition(GPUPtr dResult,
 
     gpu->LaunchKernel(fIntegrateLikelihoodsDynamicScalingPartition,
                       bgLikelihoodBlock, bgLikelihoodPartitionGrid,
-                      6, 8,
+                      6, 9,
                       dResult, dRootPartials, dWeights, dFrequencies, dRootScalingFactors, dPtrOffsets,
-                      categoryCount, patternCount);
+                      categoryCount, patternCount, kPartialsStride);
 
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr, "\t\tLeaving  KernelLauncher::IntegrateLikelihoodsDynamicScalingPartition\n");
@@ -2658,9 +2702,9 @@ void KernelLauncher::PartialsPartialsEdgeLikelihoodsByPartition(GPUPtr dPartials
 
     gpu->LaunchKernel(fPartialsPartialsEdgeLikelihoodsByPartition,
                       bgPeelingBlock, bgPeelingGrid,
-                      4, 5,
+                      4, 6,
                       dPartialsTmp, dPartialsOrigin, dMatricesOrigin, dPtrOffsets,
-                      patternCount);
+                      patternCount, kPartialsStride);
 
     bgPeelingGrid.x = tmpGridx;
 
@@ -2757,9 +2801,9 @@ void KernelLauncher::StatesPartialsEdgeLikelihoodsByPartition(GPUPtr dPartialsTm
 
     gpu->LaunchKernel(fStatesPartialsEdgeLikelihoodsByPartition,
                       bgPeelingBlock, bgPeelingGrid,
-                      5, 6,
+                      5, 8,
                       dPartialsTmp, dPartialsOrigin, dStatesOrigin, dMatricesOrigin, dPtrOffsets,
-                      patternCount);
+                      patternCount, kPartialsStride, kStatesStride);
 
     bgPeelingGrid.x = tmpGridx;
 
@@ -3189,12 +3233,12 @@ void KernelLauncher::IntegrateLikelihoodsPartition(GPUPtr dResult,
     Dim3Int bgLikelihoodPartitionGrid = Dim3Int(gridSize);
 
     int parameterCountV = 5;
-    int totalParameterCount = 7;
+    int totalParameterCount = 8;
     gpu->LaunchKernel(fIntegrateLikelihoodsPartition,
                       bgLikelihoodBlock, bgLikelihoodPartitionGrid,
                       parameterCountV, totalParameterCount,
                       dResult, dRootPartials, dWeights, dFrequencies, dPtrOffsets,
-                      categoryCount, patternCount);
+                      categoryCount, patternCount, kPartialsStride);
 
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr, "\t\tLeaving  KernelLauncher::IntegrateLikelihoodsPartition\n");
@@ -3629,6 +3673,562 @@ void KernelLauncher::AccumulateMatrixAdjointsSlabEigen(
                       matrixAdj,
                       intervalCount);
 }
+
+#ifdef CUDA
+void KernelLauncher::MtbdPartialsGradSeeds(GPUPtr density, GPUPtr adjoint, GPUPtr forward, GPUPtr inverse,
+                                           GPUPtr trees, GPUPtr priors, GPUPtr priorOffsets, GPUPtr branches, GPUPtr weights,
+                                           GPUPtr entries, GPUPtr blockLast, GPUPtr scratchYBar, GPUPtr scratchX,
+                                           unsigned int start, unsigned int count, unsigned int stateCount,
+                                           unsigned int derivatives, unsigned int levelStride) {
+    Dim3Int block(kPaddedStateCount, 1);
+    Dim3Int grid(count, 1);
+    int parameterCountV = 13;
+    int totalParameterCount = 17;
+    gpu->LaunchKernel(fMtbdPartialsGradSeeds,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      density, adjoint, forward, inverse, trees, priors, priorOffsets, branches, weights, entries,
+                      blockLast, scratchYBar, scratchX,
+                      start, stateCount, derivatives, levelStride);
+}
+
+void KernelLauncher::MtbdAdjointRows(GPUPtr adjoint, GPUPtr partials, GPUPtr rows, unsigned int rowCount,
+                                     unsigned int stateCount) {
+    Dim3Int block(kPaddedStateCount, 1);
+    Dim3Int grid(rowCount, 1);
+    int parameterCountV = 3;
+    int totalParameterCount = 4;
+    gpu->LaunchKernel(fMtbdAdjointRows,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      adjoint, partials, rows, stateCount);
+}
+
+static inline unsigned int mtbdTileCells(unsigned int T) {
+    const unsigned int cells = 256 / (T * T);
+    return cells > 16 ? 16 : (cells > 0 ? cells : 1);
+}
+
+void KernelLauncher::SetupMtbdBlocks(int stateCount) {
+    const int d = stateCount;
+    const int tiles = (d + 31) / 32;
+    const int T = (d + tiles - 1) / tiles;
+    const int nodeTiles = 2 * ((d + 31) / 32);
+    const int nodeT = T > 28 ? (d + nodeTiles - 1) / nodeTiles : T;
+    kMtbdTileEdge = T;
+    kMtbdNodesGradTileEdge = nodeT;
+    bgMtbdTileBlock = Dim3Int(T, T, mtbdTileCells(T));
+    bgMtbdNodesGradBlock = Dim3Int(nodeT, nodeT, mtbdTileCells(nodeT));
+}
+
+void KernelLauncher::MtbdCopy(GPUPtr dst, GPUPtr src, unsigned int count) {
+    if (count == 0) return;
+    Dim3Int block(256, 1);
+    Dim3Int grid((count + 255) / 256, 1);
+    int parameterCountV = 2;
+    int totalParameterCount = 3;
+    gpu->LaunchKernel(fMtbdCopy,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      dst, src, count);
+}
+
+void KernelLauncher::MtbdCopyList(GPUPtr dst, GPUPtr src, GPUPtr srcOffsets, unsigned int rowCount,
+                                  unsigned int rowLength) {
+    if (rowCount == 0) return;
+    Dim3Int block(kPaddedStateCount, 1);
+    Dim3Int grid(rowCount, 1);
+    int parameterCountV = 3;
+    int totalParameterCount = 4;
+    gpu->LaunchKernel(fMtbdCopyList,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      dst, src, srcOffsets, rowLength);
+}
+
+void KernelLauncher::MtbdRatesRead(GPUPtr frequencies, GPUPtr migration, GPUPtr crossBirth, GPUPtr saved,
+                                   GPUPtr mapped, unsigned int frequencyCount, unsigned int matrixCount,
+                                   unsigned int crossCount) {
+    Dim3Int block(256, 1);
+    Dim3Int grid((frequencyCount + matrixCount + crossCount + 255) / 256, 1);
+    int parameterCountV = 5;
+    int totalParameterCount = 8;
+    gpu->LaunchKernel(fMtbdRatesRead,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      frequencies, migration, crossBirth, saved, mapped, frequencyCount, matrixCount, crossCount);
+}
+
+void KernelLauncher::MtbdRatesSame(GPUPtr frequencies, GPUPtr migration, GPUPtr crossBirth, GPUPtr saved, GPUPtr flag,
+                                   unsigned int frequencyCount, unsigned int matrixCount, unsigned int crossCount,
+                                   unsigned int d, unsigned int matrixStride) {
+    Dim3Int block(256, 1);
+    Dim3Int grid((frequencyCount + matrixCount + crossCount + 255) / 256, 1);
+    int parameterCountV = 5;
+    int totalParameterCount = 10;
+    gpu->LaunchKernel(fMtbdRatesSame,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      frequencies, migration, crossBirth, saved, flag, frequencyCount, matrixCount, crossCount, d,
+                      matrixStride);
+}
+
+void KernelLauncher::MtbdForwardSteps(GPUPtr partials, GPUPtr density, GPUPtr top, GPUPtr scale, GPUPtr branchX,
+                                      GPUPtr tableF, GPUPtr tableG, GPUPtr opInts, GPUPtr opReals, GPUPtr opCoef,
+                                      GPUPtr epoch, GPUPtr blockLast, GPUPtr levelOps, GPUPtr chunks, GPUPtr steps,
+                                      unsigned int firstChunk, unsigned int d, unsigned int levelStride,
+                                      unsigned int derivatives, unsigned int cladogenetic, unsigned int storeX,
+                                      unsigned int chunkCount, unsigned int width) {
+    if (chunkCount == 0) return;
+    Dim3Int block(d, 2 * (derivatives + 1), width);
+    Dim3Int grid(chunkCount, 1);
+    int parameterCountV = 15;
+    int totalParameterCount = 21;
+    gpu->LaunchKernel(fMtbdForwardSteps,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      partials, density, top, scale, branchX, tableF, tableG, opInts, opReals, opCoef, epoch,
+                      blockLast, levelOps, chunks, steps, firstChunk, d, levelStride, derivatives, cladogenetic,
+                      storeX);
+}
+
+void KernelLauncher::MtbdLogNorms(GPUPtr scale, GPUPtr logNorm, GPUPtr scaleBuffers, GPUPtr opInts, GPUPtr levelOps,
+                                  unsigned int count) {
+    if (count == 0) return;
+    Dim3Int block(256, 1);
+    Dim3Int grid((count + 255) / 256, 1);
+    int parameterCountV = 5;
+    int totalParameterCount = 6;
+    gpu->LaunchKernel(fMtbdLogNorms,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      scale, logNorm, scaleBuffers, opInts, levelOps, count);
+}
+
+void KernelLauncher::MtbdStems(GPUPtr density, GPUPtr tableF, GPUPtr tableG, GPUPtr branches, GPUPtr weights,
+                               GPUPtr blockLast, GPUPtr top, GPUPtr partials, GPUPtr stemOffsets,
+                               unsigned int stemCount, unsigned int d, unsigned int derivatives,
+                               unsigned int levelStride) {
+    if (stemCount == 0) return;
+    Dim3Int block(kPaddedStateCount, 1);
+    Dim3Int grid(stemCount, 1);
+    int parameterCountV = 9;
+    int totalParameterCount = 13;
+    gpu->LaunchKernel(fMtbdStems,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      density, tableF, tableG, branches, weights, blockLast, top, partials, stemOffsets, stemCount, d,
+                      derivatives, levelStride);
+}
+
+void KernelLauncher::MtbdReverseSteps(GPUPtr density, GPUPtr scales, GPUPtr tops, GPUPtr adjoint, GPUPtr branchX,
+                                      GPUPtr tableF, GPUPtr tableG, GPUPtr opInts, GPUPtr opReals, GPUPtr opValues,
+                                      GPUPtr epoch, GPUPtr blockLast, GPUPtr levelOps, GPUPtr chunks, GPUPtr steps,
+                                      GPUPtr opEntries, GPUPtr entries, GPUPtr terms, GPUPtr sources,
+                                      GPUPtr scratchYBar, GPUPtr scratchX, unsigned int firstChunk, unsigned int d,
+                                      unsigned int levelStride, unsigned int derivatives, unsigned int cladogenetic,
+                                      unsigned int chunkCount, unsigned int width) {
+    if (chunkCount == 0) return;
+    const unsigned int slotThreads = 2 * (derivatives + 1) * d;
+    Dim3Int block(d > 8 && d < 16 ? (slotThreads + 15) / 16 * 16 : slotThreads, 1, width);
+    Dim3Int grid(chunkCount, 1);
+    int parameterCountV = 21;
+    int totalParameterCount = 26;
+    gpu->LaunchKernel(fMtbdReverseSteps,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      density, scales, tops, adjoint, branchX, tableF, tableG, opInts, opReals, opValues, epoch,
+                      blockLast, levelOps, chunks, steps, opEntries, entries, terms, sources, scratchYBar, scratchX,
+                      firstChunk, d, levelStride, derivatives, cladogenetic);
+}
+
+void KernelLauncher::MtbdTreeGradients(GPUPtr segments, GPUPtr segmentOps, GPUPtr terms, GPUPtr gradients,
+                                       unsigned int segmentCount, unsigned int d, unsigned int cladogenetic) {
+    if (segmentCount == 0) return;
+    Dim3Int block(128, 1);
+    Dim3Int grid(segmentCount, ((cladogenetic ? d * (d + 1) : d) + 127) / 128);
+    int parameterCountV = 4;
+    int totalParameterCount = 6;
+    gpu->LaunchKernel(fMtbdTreeGradients,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      segments, segmentOps, terms, gradients, d, cladogenetic);
+}
+
+void KernelLauncher::MtbdForwardTips(GPUPtr partials, GPUPtr density, GPUPtr scale, GPUPtr opInts, GPUPtr opCoef,
+                                     GPUPtr levelOps, unsigned int count, unsigned int d) {
+    if (count == 0) return;
+    Dim3Int block(256, 1);
+    Dim3Int grid((count + 255) / 256, 1);
+    int parameterCountV = 6;
+    int totalParameterCount = 8;
+    gpu->LaunchKernel(fMtbdForwardTips,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      partials, density, scale, opInts, opCoef, levelOps, count, d);
+}
+
+void KernelLauncher::MtbdReverseTips(GPUPtr density, GPUPtr scales, GPUPtr adjoint, GPUPtr opInts, GPUPtr opValues,
+                                     GPUPtr epoch, GPUPtr levelOps, GPUPtr terms, GPUPtr sources, unsigned int count,
+                                     unsigned int d, unsigned int cladogenetic) {
+    if (count == 0) return;
+    Dim3Int block(256, 1);
+    Dim3Int grid((count + 255) / 256, 1);
+    int parameterCountV = 9;
+    int totalParameterCount = 12;
+    gpu->LaunchKernel(fMtbdReverseTips,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      density, scales, adjoint, opInts, opValues, epoch, levelOps, terms, sources, count, d, cladogenetic);
+}
+
+void KernelLauncher::MtbdTableUpload(GPUPtr src, GPUPtr rates, GPUPtr eGrid, GPUPtr pieces, GPUPtr ages, GPUPtr blockH,
+                                     GPUPtr nodeInfo, GPUPtr blocks, GPUPtr cellBlock, GPUPtr blockLast,
+                                     const unsigned int* ends) {
+    Dim3Int block(256, 1);
+    Dim3Int grid((ends[8] + 255) / 256, 1);
+    int parameterCountV = 10;
+    int totalParameterCount = 19;
+    gpu->LaunchKernel(fMtbdTableUpload,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      src, rates, eGrid, pieces, ages, blockH, nodeInfo, blocks, cellBlock, blockLast,
+                      ends[0], ends[1], ends[2], ends[3], ends[4], ends[5], ends[6], ends[7], ends[8]);
+}
+
+void KernelLauncher::MtbdTableReads(GPUPtr eGrid, GPUPtr pieces, GPUPtr ages, GPUPtr readRows, GPUPtr readWeights,
+                                    GPUPtr nodeE, GPUPtr gaussE, unsigned int nodeCount, unsigned int gaussCount,
+                                    unsigned int gridSize, unsigned int pieceCount, unsigned int d) {
+    Dim3Int block(256, 1);
+    Dim3Int grid(((nodeCount + gaussCount) * d + 255) / 256, 1);
+    int parameterCountV = 7;
+    int totalParameterCount = 12;
+    gpu->LaunchKernel(fMtbdTableReads,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      eGrid, pieces, ages, readRows, readWeights, nodeE, gaussE, nodeCount, gaussCount, gridSize,
+                      pieceCount, d);
+}
+
+void KernelLauncher::MtbdCellExponents(GPUPtr epoch, GPUPtr nodeInfo, GPUPtr cellBlock, GPUPtr blockH, GPUPtr nodeE,
+                                       GPUPtr nodeSlope, GPUPtr gaussE, GPUPtr nodeA, GPUPtr nodeASlope,
+                                       GPUPtr gaussA, GPUPtr omega, GPUPtr work, unsigned int nodeCount,
+                                       unsigned int cellCount, unsigned int d, unsigned int points,
+                                       unsigned int derivatives, unsigned int cladogenetic) {
+    const unsigned int Z = bgMtbdTileBlock.z;
+    Dim3Int grid((nodeCount + Z - 1) / Z, 1);
+    int parameterCountV = 12;
+    int totalParameterCount = 19;
+    gpu->LaunchKernel(fMtbdCellExponents,
+                      bgMtbdTileBlock, grid,
+                      parameterCountV, totalParameterCount,
+                      epoch, nodeInfo, cellBlock, blockH, nodeE, nodeSlope, gaussE, nodeA, nodeASlope, gaussA, omega,
+                      work, nodeCount, cellCount, d, points, derivatives, cladogenetic, kMtbdTileEdge);
+}
+
+void KernelLauncher::MtbdCellExponentials(GPUPtr omega, GPUPtr powers, GPUPtr m, GPUPtr mInverse, GPUPtr work,
+                                          GPUPtr cellBlock, unsigned int cellCount, unsigned int d,
+                                          unsigned int squarings) {
+    if (cellCount == 0) return;
+    const unsigned int Z = bgMtbdTileBlock.z;
+    Dim3Int grid((cellCount + Z - 1) / Z, 1);
+    int parameterCountV = 6;
+    int totalParameterCount = 10;
+    gpu->LaunchKernel(fMtbdCellExponentials,
+                      bgMtbdTileBlock, grid,
+                      parameterCountV, totalParameterCount,
+                      omega, powers, m, mInverse, work, cellBlock, cellCount, d, squarings, kMtbdTileEdge);
+}
+
+void KernelLauncher::MtbdTableChains(GPUPtr m, GPUPtr mInverse, GPUPtr f, GPUPtr g, GPUPtr blocks,
+                                     unsigned int blockCount, unsigned int d) {
+    if (blockCount == 0) return;
+    Dim3Int block(kMtbdTileEdge, kMtbdTileEdge, 1);
+    Dim3Int grid(blockCount, 1);
+    int parameterCountV = 5;
+    int totalParameterCount = 7;
+    gpu->LaunchKernel(fMtbdTableChains,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      m, mInverse, f, g, blocks, d, kMtbdTileEdge);
+}
+
+void KernelLauncher::MtbdTableLevels(GPUPtr nodeA, GPUPtr nodeASlope, GPUPtr f, GPUPtr g, GPUPtr work, GPUPtr nodeInfo,
+                                     GPUPtr blockH, unsigned int nodeCount, unsigned int d, unsigned int levelStride,
+                                     unsigned int derivatives, unsigned int slopeDiagonal) {
+    if (nodeCount == 0) return;
+    const unsigned int Z = bgMtbdTileBlock.z;
+    Dim3Int grid((nodeCount + Z - 1) / Z, 1);
+    int parameterCountV = 7;
+    int totalParameterCount = 13;
+    gpu->LaunchKernel(fMtbdTableLevels,
+                      bgMtbdTileBlock, grid,
+                      parameterCountV, totalParameterCount,
+                      nodeA, nodeASlope, f, g, work, nodeInfo, blockH, nodeCount, d, levelStride, derivatives,
+                      slopeDiagonal, kMtbdTileEdge);
+}
+
+void KernelLauncher::MtbdGatheredLevels(GPUPtr gathered, GPUPtr slotList, GPUPtr forwardBar, GPUPtr inverseBar,
+                                        unsigned int nodeCount, unsigned int levels, unsigned int d,
+                                        unsigned int levelStride, unsigned int slotCount) {
+    if (slotCount == 0) return;
+    Dim3Int block(kPaddedStateCount, 1);
+    Dim3Int grid(slotCount, 1);
+    int parameterCountV = 4;
+    int totalParameterCount = 8;
+    gpu->LaunchKernel(fMtbdGatheredLevels,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      gathered, slotList, forwardBar, inverseBar, nodeCount, levels, d, levelStride);
+}
+
+void KernelLauncher::MtbdTableNodesGrad(GPUPtr nodeA, GPUPtr nodeASlope, GPUPtr f, GPUPtr g, GPUPtr fBar, GPUPtr gBar,
+                                        GPUPtr aBar, GPUPtr aSlopeBar, GPUPtr nodeInfo, GPUPtr blockH, GPUPtr work,
+                                        unsigned int nodeCount, unsigned int d, unsigned int derivatives,
+                                        unsigned int slopeDiagonal, unsigned int levelStride) {
+    if (nodeCount == 0) return;
+    const unsigned int Z = bgMtbdNodesGradBlock.z;
+    Dim3Int grid((nodeCount + Z - 1) / Z, 1);
+    int parameterCountV = 11;
+    int totalParameterCount = 17;
+    gpu->LaunchKernel(fMtbdTableNodesGrad,
+                      bgMtbdNodesGradBlock, grid,
+                      parameterCountV, totalParameterCount,
+                      nodeA, nodeASlope, f, g, fBar, gBar, aBar, aSlopeBar, nodeInfo, blockH, work,
+                      nodeCount, d, derivatives, slopeDiagonal, levelStride, kMtbdNodesGradTileEdge);
+}
+
+void KernelLauncher::MtbdTableChainGrad(GPUPtr m, GPUPtr mInverse, GPUPtr work, GPUPtr blocks, unsigned int d,
+                                        unsigned int blockCount) {
+    if (blockCount == 0) return;
+    Dim3Int block(kMtbdTileEdge, kMtbdTileEdge, 1);
+    Dim3Int grid(blockCount, 1);
+    int parameterCountV = 4;
+    int totalParameterCount = 6;
+    gpu->LaunchKernel(fMtbdTableChainGrad,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      m, mInverse, work, blocks, d, kMtbdTileEdge);
+}
+
+void KernelLauncher::MtbdTableCellsGrad(GPUPtr f, GPUPtr g, GPUPtr work, GPUPtr cellBlock, GPUPtr mBar,
+                                        GPUPtr mInverseBar, unsigned int cellCount, unsigned int d) {
+    if (cellCount == 0) return;
+    const unsigned int Z = bgMtbdTileBlock.z;
+    Dim3Int grid((cellCount + Z - 1) / Z, 1);
+    int parameterCountV = 6;
+    int totalParameterCount = 9;
+    gpu->LaunchKernel(fMtbdTableCellsGrad,
+                      bgMtbdTileBlock, grid,
+                      parameterCountV, totalParameterCount,
+                      f, g, work, cellBlock, mBar, mInverseBar, cellCount, d, kMtbdTileEdge);
+}
+
+void KernelLauncher::MtbdCellExponentialsGrad(GPUPtr omega, GPUPtr powers, GPUPtr mBar, GPUPtr mInverseBar,
+                                              GPUPtr omegaBar, GPUPtr work, GPUPtr cellBlock, unsigned int cellCount,
+                                              unsigned int d, unsigned int squarings) {
+    if (cellCount == 0) return;
+    const unsigned int Z = bgMtbdTileBlock.z;
+    Dim3Int grid((cellCount + Z - 1) / Z, 1);
+    int parameterCountV = 7;
+    int totalParameterCount = 11;
+    gpu->LaunchKernel(fMtbdCellExponentialsGrad,
+                      bgMtbdTileBlock, grid,
+                      parameterCountV, totalParameterCount,
+                      omega, powers, mBar, mInverseBar, omegaBar, work, cellBlock, cellCount, d, squarings, kMtbdTileEdge);
+}
+
+void KernelLauncher::MtbdMagnusGrad(GPUPtr gaussA, GPUPtr omegaBar, GPUPtr gaussBar, GPUPtr blockH, GPUPtr cellBlock,
+                                    GPUPtr work, unsigned int cellCount, unsigned int d, unsigned int points) {
+    if (cellCount == 0) return;
+    const unsigned int Z = bgMtbdTileBlock.z;
+    Dim3Int grid((cellCount + Z - 1) / Z, 1);
+    int parameterCountV = 6;
+    int totalParameterCount = 10;
+    gpu->LaunchKernel(fMtbdMagnusGrad,
+                      bgMtbdTileBlock, grid,
+                      parameterCountV, totalParameterCount,
+                      gaussA, omegaBar, gaussBar, blockH, cellBlock, work, cellCount, d, points, kMtbdTileEdge);
+}
+
+void KernelLauncher::MtbdSinkCalls(GPUPtr epoch, GPUPtr sinkInfo, GPUPtr aBar, GPUPtr aSlopeBar, GPUPtr gaussBar,
+                                   GPUPtr nodeE, GPUPtr nodeSlope, GPUPtr gaussE, GPUPtr terms, GPUPtr cotangent,
+                                   GPUPtr source, GPUPtr pointSources, GPUPtr slopeSources, unsigned int clear,
+                                   unsigned int nodeCount, unsigned int d, unsigned int derivatives,
+                                   unsigned int cladogenetic, unsigned int groupCount) {
+    if (groupCount == 0) return;
+    Dim3Int block(d, 256 / d > 0 ? 256 / d : 1);
+    Dim3Int grid(groupCount, 1);
+    int parameterCountV = 13;
+    int totalParameterCount = 18;
+    gpu->LaunchKernel(fMtbdSinkCalls,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      epoch, sinkInfo, aBar, aSlopeBar, gaussBar, nodeE, nodeSlope, gaussE, terms, cotangent, source,
+                      pointSources, slopeSources, clear, nodeCount, d, derivatives, cladogenetic);
+}
+
+void KernelLauncher::MtbdSinkDeposit(GPUPtr source, GPUPtr readRows, GPUPtr readWeights, GPUPtr sinkChunks,
+                                     GPUPtr pointSources, GPUPtr slopeSources, unsigned int color,
+                                     unsigned int chunkCount, unsigned int nodeCount, unsigned int d,
+                                     unsigned int slots) {
+    const unsigned int chunks = (chunkCount + 1 - color) / 2;
+    if (chunks == 0) return;
+    Dim3Int block(d, slots);
+    Dim3Int grid(chunks, 1);
+    int parameterCountV = 6;
+    int totalParameterCount = 10;
+    gpu->LaunchKernel(fMtbdSinkDeposit,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      source, readRows, readWeights, sinkChunks, pointSources, slopeSources, color, chunkCount,
+                      nodeCount, d);
+}
+
+void KernelLauncher::MtbdSinkSums(GPUPtr aBar, GPUPtr aSlopeBar, GPUPtr gaussBar, GPUPtr nodeE, GPUPtr nodeSlope,
+                                  GPUPtr gaussE, GPUPtr terms, GPUPtr cotangent, GPUPtr sinkChunks, GPUPtr sums,
+                                  unsigned int chunkCount, unsigned int threads, unsigned int entries,
+                                  unsigned int nodeCount, unsigned int d, unsigned int derivatives,
+                                  unsigned int cladogenetic) {
+    if (chunkCount == 0) return;
+    Dim3Int block(32, 1);
+    Dim3Int grid((chunkCount * threads + 31) / 32, 1);
+    int parameterCountV = 10;
+    int totalParameterCount = 17;
+    gpu->LaunchKernel(fMtbdSinkSums,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      aBar, aSlopeBar, gaussBar, nodeE, nodeSlope, gaussE, terms, cotangent, sinkChunks, sums,
+                      chunkCount, threads, entries, nodeCount, d, derivatives, cladogenetic);
+}
+
+void KernelLauncher::MtbdSinkTotals(GPUPtr sums, GPUPtr epochSums, GPUPtr epochChunks, unsigned int entries,
+                                    unsigned int epochs) {
+    if (entries == 0 || epochs == 0) return;
+    Dim3Int block(32, 1);
+    Dim3Int grid((epochs * entries + 31) / 32, 1);
+    int parameterCountV = 3;
+    int totalParameterCount = 5;
+    gpu->LaunchKernel(fMtbdSinkTotals,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      sums, epochSums, epochChunks, entries, epochs);
+}
+
+void KernelLauncher::MtbdStepStages(GPUPtr eGrid, GPUPtr epoch, GPUPtr stepInfo, GPUPtr stepH, GPUPtr stepE,
+                                    GPUPtr stepShift, unsigned int stepCount, unsigned int d,
+                                    unsigned int cladogenetic) {
+    if (stepCount == 0) return;
+    const unsigned int rowsPerBlock = 256 / d > 0 ? 256 / d : 1;
+    Dim3Int block(d, rowsPerBlock);
+    Dim3Int grid((3 * stepCount + rowsPerBlock - 1) / rowsPerBlock, 1);
+    int parameterCountV = 6;
+    int totalParameterCount = 9;
+    gpu->LaunchKernel(fMtbdStepStages,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      eGrid, epoch, stepInfo, stepH, stepE, stepShift, stepCount, d, cladogenetic);
+}
+
+void KernelLauncher::MtbdCostateFlush(GPUPtr stepInfo, GPUPtr epoch, GPUPtr eGrid, GPUPtr pointSources,
+                                      GPUPtr slopeSources, unsigned int nodeCount, unsigned int pointActive,
+                                      unsigned int d, unsigned int cladogenetic) {
+    if (nodeCount == 0) return;
+    const unsigned int rowsPerBlock = 256 / d > 0 ? 256 / d : 1;
+    Dim3Int block(d, rowsPerBlock);
+    Dim3Int grid((nodeCount + rowsPerBlock - 1) / rowsPerBlock, 1);
+    int parameterCountV = 5;
+    int totalParameterCount = 9;
+    gpu->LaunchKernel(fMtbdCostateFlush,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      stepInfo, epoch, eGrid, pointSources, slopeSources, nodeCount, pointActive, d, cladogenetic);
+}
+
+void KernelLauncher::MtbdCostateSegments(GPUPtr stepE, GPUPtr stepShift, GPUPtr stepH, GPUPtr epoch,
+                                         GPUPtr pointSources, GPUPtr segments, GPUPtr q, unsigned int segmentCount,
+                                         unsigned int d, unsigned int cladogenetic) {
+    if (segmentCount == 0) return;
+    const unsigned int perBlock = 128 / d > 0 ? 128 / d : 1;
+    const unsigned int C = perBlock < d + 1 ? perBlock : d + 1;
+    Dim3Int block(d, C);
+    Dim3Int grid(segmentCount, (d + C) / C);
+    int parameterCountV = 7;
+    int totalParameterCount = 9;
+    gpu->LaunchKernel(fMtbdCostateSegments,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      stepE, stepShift, stepH, epoch, pointSources, segments, q, d, cladogenetic);
+}
+
+void KernelLauncher::MtbdCostateMerge(GPUPtr q, GPUPtr prefix, unsigned int groupSize, unsigned int groupCount,
+                                      unsigned int segmentCount, unsigned int d) {
+    const unsigned int perBlock = 128 / d > 0 ? 128 / d : 1;
+    const unsigned int C = perBlock < d + 1 ? perBlock : d + 1;
+    Dim3Int block(d, C);
+    Dim3Int grid(groupCount, (d + C) / C);
+    int parameterCountV = 2;
+    int totalParameterCount = 5;
+    gpu->LaunchKernel(fMtbdCostateMerge,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      q, prefix, groupSize, segmentCount, d);
+}
+
+void KernelLauncher::MtbdCostateScan(GPUPtr prefix, GPUPtr y, unsigned int groupSize, unsigned int groupCount,
+                                     unsigned int d) {
+    Dim3Int block(d, 1);
+    Dim3Int grid(1, 1);
+    int parameterCountV = 2;
+    int totalParameterCount = 5;
+    gpu->LaunchKernel(fMtbdCostateScan,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      prefix, y, groupSize, groupCount, d);
+}
+
+void KernelLauncher::MtbdCostateStages(GPUPtr stepE, GPUPtr stepShift, GPUPtr stepH, GPUPtr epoch, GPUPtr pointSources,
+                                       GPUPtr slopeSources, GPUPtr segments, GPUPtr prefix, GPUPtr y, GPUPtr stepY,
+                                       unsigned int groupSize, unsigned int slopeActive, unsigned int segmentCount,
+                                       unsigned int d, unsigned int cladogenetic) {
+    if (segmentCount == 0) return;
+    Dim3Int block(d, 1);
+    Dim3Int grid(segmentCount, 1);
+    int parameterCountV = 10;
+    int totalParameterCount = 14;
+    gpu->LaunchKernel(fMtbdCostateStages,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      stepE, stepShift, stepH, epoch, pointSources, slopeSources, segments, prefix, y, stepY, groupSize,
+                      slopeActive, d, cladogenetic);
+}
+
+void KernelLauncher::MtbdCostateRates(GPUPtr stepE, GPUPtr stepY, GPUPtr segments, GPUPtr sums,
+                                      unsigned int segmentCount, unsigned int entries, unsigned int d) {
+    if (segmentCount == 0) return;
+    Dim3Int block(256, 1);
+    Dim3Int grid((segmentCount * entries + 255) / 256, 1);
+    int parameterCountV = 4;
+    int totalParameterCount = 7;
+    gpu->LaunchKernel(fMtbdCostateRates,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      stepE, stepY, segments, sums, segmentCount, entries, d);
+}
+
+void KernelLauncher::MtbdCostateTotals(GPUPtr sums, GPUPtr segments, GPUPtr totals, unsigned int segmentCount,
+                                       unsigned int entries, unsigned int epochs) {
+    if (entries == 0) return;
+    Dim3Int block(16, 1);
+    Dim3Int grid(epochs * entries, 1);
+    int parameterCountV = 3;
+    int totalParameterCount = 6;
+    gpu->LaunchKernel(fMtbdCostateTotals,
+                      block, grid,
+                      parameterCountV, totalParameterCount,
+                      sums, segments, totals, segmentCount, entries, epochs);
+}
+#endif
 
 void KernelLauncher::TiledBatchGemmABt(GPUPtr A, GPUPtr B, GPUPtr C,
                                        unsigned int matrixCount) {

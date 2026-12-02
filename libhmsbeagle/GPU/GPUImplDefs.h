@@ -61,6 +61,28 @@ enum BeagleDeviceImplementationCodes {
 
 #define BEAGLE_CACHED_MATRICES_COUNT 3 // max number of matrices that can be cached for a single memcpy to device operation
 
+#ifdef CUDA
+#define MTBD_KERNEL_OFFSET_LIMIT ((size_t) 2147483647)
+#define BEAGLE_MTBD_STAGE_FIRST 64
+#define BEAGLE_MTBD_STAGE_KERNEL_LIMIT ((size_t) 4 << 20)
+#define MTBD_MAX_PADDED_STATE_COUNT 80
+#define MTBD_PASS_OP_INTS        20
+#define MTBD_PASS_OP_REALS       24
+#define MTBD_PASS_STEP_INTS      6
+#define MTBD_PASS_SHARED         1900
+#define MTBD_PASS_TIP            0
+#define MTBD_PASS_ANCESTOR       1
+#define MTBD_PASS_BIRTH          2
+#define MTBD_GRAD_BRANCH_INTS    8
+#define MTBD_GRAD_BRANCH_WEIGHTS 12
+#define MTBD_GRAD_TREE_INTS      4
+#define MTBD_SEGMENT_INTS        5
+#define MTBD_SINK_INTS           4
+#define MTBD_EPOCH_LENGTH(d)     (5 * (d) + 4 * (d) * (d))
+#define MTBD_CELL_WORK_SLOTS     18
+#define MTBD_CELL_POWERS(s)      (7 + 2 * (s))
+#endif
+
 /* Definition of REAL can be switched between 'double' and 'float' */
 #ifdef DOUBLE_PRECISION
     #define REAL    double
@@ -89,6 +111,15 @@ enum BeagleDeviceImplementationCodes {
 #define SIZE_REAL   sizeof(REAL)
 #define INT         int
 #define SIZE_INT    sizeof(INT)
+
+/* A pool of partials or states can hold 2^32 elements or more. Queues and tables hold the slots of its buffers, 32 bits, which the
+ * kernels multiply by the elements from one buffer to the next. */
+#if defined(OPENCL_KERNEL_BUILD) && !defined(FW_TINYGPU_AMD)
+    #define POOL_OFFSET ulong
+#else
+    #define POOL_OFFSET unsigned long long
+#endif
+#define POOL_SLOT(SLOT, STRIDE) ((POOL_OFFSET) (SLOT) * (unsigned int) (STRIDE))
 
 /* Define keywords for parallel frameworks */
 #ifdef CUDA
@@ -795,8 +826,8 @@ enum BeagleDeviceImplementationCodes {
 #define HESSIAN_BLOCK 128          // threads of the row and reduction kernels
 #define HESSIAN_TILE  16           // the tile edge of Gemm and Outer
 #define HESSIAN_ROOT  0xFFFFFFFFu  // a node record's slot at the root
-#define HESSIAN_BREC  5   // per slot: post offset (states offset if compact), compact, pre offset, P offset, Q offset
-#define HESSIAN_NREC  6   // per node: k slot (HESSIAN_ROOT at the root), c1, c2, q offset, post offset of k, unused
+#define HESSIAN_BREC  5   // per slot: post pool slot (states slot if compact), compact, pre slot, P offset, Q offset
+#define HESSIAN_NREC  6   // per node: k slot (HESSIAN_ROOT at the root), c1, c2, q slot, post slot of k, unused
 #define HESSIAN_HREC  10  // per half-step (k, c): first walker (a running count), lo = begin(c), c, child1 of c,
                           // node of c, node of k, side of c in k (0 or 1), other child, k slot (HESSIAN_ROOT at the
                           // root), P_c offset

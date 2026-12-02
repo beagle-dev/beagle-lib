@@ -86,7 +86,7 @@ private:
 
     /* Level-batched traversals (more than 4 states): updatePartials and updatePrePartials group a call's operations
      * into levels (scheduleLevels) and launch each level's operations of one kind as one kernel, from one upload per
-     * call of their records (SPECTRAL_LEVEL_QUEUE_STRIDE, GPUImplDefs.h), at the pools' offsets as the adjoint queue.
+     * call of their records (SPECTRAL_LEVEL_QUEUE_STRIDE, GPUImplDefs.h), as the adjoint queue's.
      * Every upload is ordered after the launches before it, so one queue serves both traversals. */
     GPUPtr        dLevelQueue;
     unsigned int* hLevelQueue;
@@ -99,7 +99,8 @@ private:
 
     /* TEST (BEAGLE_FLAG_PARALLELOPS_FUSED, more than 4 states): a call's operations by level in one launch (kernelsSpectralFused.cu)
      * when they all have the same eigen decomposition and none is of degree 2; else the level-batched launches above.
-     * BEAGLE_FUSED_LEVELS = 0: never; 1: always (by default only with 24 patterns or more, but on OpenCL always). */
+     * BEAGLE_FUSED_LEVELS = 1: always; -1: only with 24 patterns or more, but on OpenCL always; 0 or unset: never, as the
+     * level-batched launches are faster (measured with BEAST on an RX 7900 XT). */
     GPUFunction fProductLevels, fBottomLevels;
     // The launch of a call whose levels scheduleLevels has made: POST, TOP or BOTTOM. False, nothing launched: not such a call.
     enum FusedKind { FUSED_POST, FUSED_TOP, FUSED_BOTTOM };

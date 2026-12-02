@@ -37,6 +37,10 @@
 
 #include "libhmsbeagle/beagle.h"
 
+#ifdef _WIN32
+static int setenv(const char* name, const char* value, int) { return _putenv_s(name, value); }
+#endif
+
 namespace {
 
 // Symmetric eigen decomposition by cyclic Jacobi rotations: a = v diag(d) v^T
@@ -259,6 +263,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--fused")) fused = true;
         else { fprintf(stderr, "usage: gpuspectraltest [--states S ...] [--patterns P] [--scale x] [--resource r] [--tolerance t] [--single] [--dense] [--fused]\n"); return 2; }
     }
+    if (fused && !getenv("BEAGLE_FUSED_LEVELS")) setenv("BEAGLE_FUSED_LEVELS", "1", 1);   // the fused spectral kernels are off by default
     // padded 4, 16, 64, 80, 192 and 256: the last two above the adjoint kernel's 128 threads
     if (stateCounts.empty()) stateCounts = {4, 17, 61, 70, 150, 256};
 

@@ -52,7 +52,7 @@
     int deltaPartials = deltaPartialsByMatrix + deltaPartialsByState;
 
 #define DETERMINE_INDICES_4_MULTI_3_CPU()\
-          KW_GLOBAL_VAR REAL* KW_RESTRICT partials3 =  partials + ptrOffsets[opIndexPtr + 4];\
+          KW_GLOBAL_VAR REAL* KW_RESTRICT partials3 =  partials + POOL_SLOT(ptrOffsets[opIndexPtr + 4], partialsStride);\
     const KW_GLOBAL_VAR REAL* KW_RESTRICT matrices1 =  matrices + ptrOffsets[opIndexPtr + 5];\
     const KW_GLOBAL_VAR REAL* KW_RESTRICT matrices2 =  matrices + ptrOffsets[opIndexPtr + 6];
 
@@ -301,7 +301,7 @@
     int opIndexPtr = KW_GROUP_ID_0 * 6;\
     int startPattern = dPtrOffsets[opIndexPtr    ];\
     int endPattern   = dPtrOffsets[opIndexPtr + 1];\
-          KW_GLOBAL_VAR REAL* KW_RESTRICT dRootPartials =  dRootPartialsOrigin + dPtrOffsets[opIndexPtr + 2];\
+          KW_GLOBAL_VAR REAL* KW_RESTRICT dRootPartials =  dRootPartialsOrigin + POOL_SLOT(dPtrOffsets[opIndexPtr + 2], partialsStride);\
     const KW_GLOBAL_VAR REAL* KW_RESTRICT dWeights      =  dWeightsOrigin + dPtrOffsets[opIndexPtr + 3];\
     const KW_GLOBAL_VAR REAL* KW_RESTRICT dFrequencies  =  dFrequenciesOrigin + dPtrOffsets[opIndexPtr + 4];\
     int pat = KW_LOCAL_ID_0;\
@@ -394,7 +394,7 @@
     DETERMINE_INDICES_4_MULTI_1_THREAD_GPU(KW_GROUP_ID_1)
 
 #define DETERMINE_INDICES_4_MULTI_2_GPU()\
-          KW_GLOBAL_VAR REAL* KW_RESTRICT partials3 =  partials + ptrOffsets[opIndexPtr + 4];\
+          KW_GLOBAL_VAR REAL* KW_RESTRICT partials3 =  partials + POOL_SLOT(ptrOffsets[opIndexPtr + 4], partialsStride);\
     const KW_GLOBAL_VAR REAL* KW_RESTRICT matrix1   =  matrices + ptrOffsets[opIndexPtr + 5];\
     const KW_GLOBAL_VAR REAL* KW_RESTRICT matrix2   =  matrices + ptrOffsets[opIndexPtr + 6];
 
@@ -747,7 +747,7 @@
     int opIndexPtr = KW_GROUP_ID_0 * 6;\
     int startPattern = dPtrOffsets[opIndexPtr    ];\
     int endPattern   = dPtrOffsets[opIndexPtr + 1];\
-          KW_GLOBAL_VAR REAL* KW_RESTRICT dRootPartials =  dRootPartialsOrigin + dPtrOffsets[opIndexPtr + 2];\
+          KW_GLOBAL_VAR REAL* KW_RESTRICT dRootPartials =  dRootPartialsOrigin + POOL_SLOT(dPtrOffsets[opIndexPtr + 2], partialsStride);\
     const KW_GLOBAL_VAR REAL* KW_RESTRICT dWeights      =  dWeightsOrigin      + dPtrOffsets[opIndexPtr + 3];\
     const KW_GLOBAL_VAR REAL* KW_RESTRICT dFrequencies  =  dFrequenciesOrigin  + dPtrOffsets[opIndexPtr + 4];\
     int state = KW_LOCAL_ID_0;\
@@ -836,14 +836,15 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsNoScaleMulti(KW_GLOBAL_VAR REAL* KW_
                                                          const KW_GLOBAL_VAR REAL* KW_RESTRICT matrices,
                                                          const KW_GLOBAL_VAR unsigned int* KW_RESTRICT ptrOffsets,
                                                          int gridStartOp,
-                                                         int totalPatterns) {
+                                                         int totalPatterns,
+                 int partialsStride) {
 
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     DETERMINE_INDICES_4_MULTI_1_CPU();
     if (pattern < endPattern) {
         DETERMINE_INDICES_4_MULTI_2_CPU();
-        const KW_GLOBAL_VAR REAL* KW_RESTRICT partials1 =  partials + ptrOffsets[opIndexPtr + 2];
-        const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 =  partials + ptrOffsets[opIndexPtr + 3];
+        const KW_GLOBAL_VAR REAL* KW_RESTRICT partials1 =  partials + POOL_SLOT(ptrOffsets[opIndexPtr + 2], partialsStride);
+        const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 =  partials + POOL_SLOT(ptrOffsets[opIndexPtr + 3], partialsStride);
         DETERMINE_INDICES_4_MULTI_3_CPU();
         SUM_PARTIALS_PARTIALS_4_CPU();
         for(int i = 0; i < PADDED_STATE_COUNT; i++) {
@@ -852,8 +853,8 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsNoScaleMulti(KW_GLOBAL_VAR REAL* KW_
     }
 #else // GPU implementation
     DETERMINE_INDICES_4_MULTI_1_GPU();
-    const KW_GLOBAL_VAR REAL* KW_RESTRICT partials1 =  partials + ptrOffsets[opIndexPtr + 2];
-    const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 =  partials + ptrOffsets[opIndexPtr + 3];
+    const KW_GLOBAL_VAR REAL* KW_RESTRICT partials1 =  partials + POOL_SLOT(ptrOffsets[opIndexPtr + 2], partialsStride);
+    const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 =  partials + POOL_SLOT(ptrOffsets[opIndexPtr + 3], partialsStride);
     DETERMINE_INDICES_4_MULTI_2_GPU();
     LOAD_PARTIALS_PARTIALS_4_MULTI_PART_GPU();
     LOAD_MATRIX_4_MULTI_GPU();
@@ -988,14 +989,15 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsFixedScaleMulti(
                                        const KW_GLOBAL_VAR REAL*         KW_RESTRICT scaleFactors,
                                        const KW_GLOBAL_VAR unsigned int* KW_RESTRICT ptrOffsets,
                                                                                  int gridStartOp,
-                                                                                 int totalPatterns) {
+                                                                                 int totalPatterns,
+                 int partialsStride) {
 
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     DETERMINE_INDICES_4_MULTI_1_CPU();
     if (pattern < endPattern) {
         DETERMINE_INDICES_4_MULTI_2_CPU();
-        const KW_GLOBAL_VAR REAL* KW_RESTRICT partials1 =  partials + ptrOffsets[opIndexPtr + 2];
-        const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 =  partials + ptrOffsets[opIndexPtr + 3];
+        const KW_GLOBAL_VAR REAL* KW_RESTRICT partials1 =  partials + POOL_SLOT(ptrOffsets[opIndexPtr + 2], partialsStride);
+        const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 =  partials + POOL_SLOT(ptrOffsets[opIndexPtr + 3], partialsStride);
         DETERMINE_INDICES_4_MULTI_3_CPU();
         const KW_GLOBAL_VAR REAL* KW_RESTRICT scalingFactors = scaleFactors + ptrOffsets[opIndexPtr + 7];
         SUM_PARTIALS_PARTIALS_4_CPU();
@@ -1006,8 +1008,8 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsFixedScaleMulti(
     }
 #else // GPU implementation
     DETERMINE_INDICES_4_MULTI_1_GPU();
-    const KW_GLOBAL_VAR REAL* KW_RESTRICT partials1 =  partials + ptrOffsets[opIndexPtr + 2];
-    const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 =  partials + ptrOffsets[opIndexPtr + 3];
+    const KW_GLOBAL_VAR REAL* KW_RESTRICT partials1 =  partials + POOL_SLOT(ptrOffsets[opIndexPtr + 2], partialsStride);
+    const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 =  partials + POOL_SLOT(ptrOffsets[opIndexPtr + 3], partialsStride);
     DETERMINE_INDICES_4_MULTI_2_GPU();
     const KW_GLOBAL_VAR REAL* KW_RESTRICT scalingFactors = scaleFactors + ptrOffsets[opIndexPtr + 7];
     LOAD_PARTIALS_PARTIALS_4_MULTI_PART_GPU();
@@ -1084,14 +1086,16 @@ KW_GLOBAL_KERNEL void kernelStatesPartialsNoScaleMulti(KW_GLOBAL_VAR int* KW_RES
                                                        const KW_GLOBAL_VAR REAL* KW_RESTRICT matrices,
                                                        const KW_GLOBAL_VAR unsigned int* KW_RESTRICT ptrOffsets,
                                                        int gridStartOp,
-                                                       int totalPatterns) {
+                                                       int totalPatterns,
+                 int partialsStride,
+                 int statesStride) {
 
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     DETERMINE_INDICES_4_MULTI_1_CPU();
     if (pattern < endPattern) {
         DETERMINE_INDICES_4_MULTI_2_CPU();
-        const KW_GLOBAL_VAR int*  KW_RESTRICT states1   =  states   + ptrOffsets[opIndexPtr + 2];
-        const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 =  partials + ptrOffsets[opIndexPtr + 3];
+        const KW_GLOBAL_VAR int*  KW_RESTRICT states1   =  states   + POOL_SLOT(ptrOffsets[opIndexPtr + 2], statesStride);
+        const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 =  partials + POOL_SLOT(ptrOffsets[opIndexPtr + 3], partialsStride);
         DETERMINE_INDICES_4_MULTI_3_CPU();
         SUM_STATES_PARTIALS_4_CPU();
         for(int i = 0; i < PADDED_STATE_COUNT; i++) {
@@ -1100,8 +1104,8 @@ KW_GLOBAL_KERNEL void kernelStatesPartialsNoScaleMulti(KW_GLOBAL_VAR int* KW_RES
     }
 #else // GPU implementation
     DETERMINE_INDICES_4_MULTI_1_GPU();
-    const KW_GLOBAL_VAR int*  KW_RESTRICT states1   =  states   + ptrOffsets[opIndexPtr + 2];
-    const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 =  partials + ptrOffsets[opIndexPtr + 3];
+    const KW_GLOBAL_VAR int*  KW_RESTRICT states1   =  states   + POOL_SLOT(ptrOffsets[opIndexPtr + 2], statesStride);
+    const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 =  partials + POOL_SLOT(ptrOffsets[opIndexPtr + 3], partialsStride);
     DETERMINE_INDICES_4_MULTI_2_GPU();
     LOAD_PARTIALS_SINGLE_4_MULTI_PART_GPU();
     LOAD_MATRIX_4_MULTI_GPU();
@@ -1171,14 +1175,16 @@ KW_GLOBAL_KERNEL void kernelStatesPartialsFixedScaleMulti(
                                          const KW_GLOBAL_VAR REAL*         KW_RESTRICT scaleFactors,
                                          const KW_GLOBAL_VAR unsigned int* KW_RESTRICT ptrOffsets,
                                                                                    int gridStartOp,
-                                                                                   int totalPatterns) {
+                                                                                   int totalPatterns,
+                 int partialsStride,
+                 int statesStride) {
 
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     DETERMINE_INDICES_4_MULTI_1_CPU();
     if (pattern < endPattern) {
         DETERMINE_INDICES_4_MULTI_2_CPU();
-        const KW_GLOBAL_VAR int*  KW_RESTRICT states1   =  states   + ptrOffsets[opIndexPtr + 2];
-        const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 =  partials + ptrOffsets[opIndexPtr + 3];
+        const KW_GLOBAL_VAR int*  KW_RESTRICT states1   =  states   + POOL_SLOT(ptrOffsets[opIndexPtr + 2], statesStride);
+        const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 =  partials + POOL_SLOT(ptrOffsets[opIndexPtr + 3], partialsStride);
         DETERMINE_INDICES_4_MULTI_3_CPU();
         const KW_GLOBAL_VAR REAL* KW_RESTRICT scalingFactors = scaleFactors + ptrOffsets[opIndexPtr + 7];
         SUM_STATES_PARTIALS_4_CPU();
@@ -1189,8 +1195,8 @@ KW_GLOBAL_KERNEL void kernelStatesPartialsFixedScaleMulti(
     }
 #else // GPU implementation
     DETERMINE_INDICES_4_MULTI_1_GPU();
-    const KW_GLOBAL_VAR int*  KW_RESTRICT states1   =  states   + ptrOffsets[opIndexPtr + 2];
-    const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 =  partials + ptrOffsets[opIndexPtr + 3];
+    const KW_GLOBAL_VAR int*  KW_RESTRICT states1   =  states   + POOL_SLOT(ptrOffsets[opIndexPtr + 2], statesStride);
+    const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 =  partials + POOL_SLOT(ptrOffsets[opIndexPtr + 3], partialsStride);
     DETERMINE_INDICES_4_MULTI_2_GPU();
     const KW_GLOBAL_VAR REAL* KW_RESTRICT scalingFactors = scaleFactors + ptrOffsets[opIndexPtr + 7];
     LOAD_PARTIALS_SINGLE_4_MULTI_PART_GPU();
@@ -1269,21 +1275,23 @@ KW_GLOBAL_KERNEL void kernelStatesStatesNoScaleMulti(KW_GLOBAL_VAR int* KW_RESTR
                                                      const KW_GLOBAL_VAR REAL* KW_RESTRICT matrices,
                                                      const KW_GLOBAL_VAR unsigned int* KW_RESTRICT ptrOffsets,
                                                      int gridStartOp,
-                                                     int totalPatterns) {
+                                                     int totalPatterns,
+                 int partialsStride,
+                 int statesStride) {
 
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     DETERMINE_INDICES_4_MULTI_1_CPU();
     if (pattern < endPattern) {
         DETERMINE_INDICES_4_MULTI_2_CPU();
-        const KW_GLOBAL_VAR int*  KW_RESTRICT states1   =  states   + ptrOffsets[opIndexPtr + 2];
-        const KW_GLOBAL_VAR int*  KW_RESTRICT states2   =  states   + ptrOffsets[opIndexPtr + 3];
+        const KW_GLOBAL_VAR int*  KW_RESTRICT states1   =  states   + POOL_SLOT(ptrOffsets[opIndexPtr + 2], statesStride);
+        const KW_GLOBAL_VAR int*  KW_RESTRICT states2   =  states   + POOL_SLOT(ptrOffsets[opIndexPtr + 3], statesStride);
         DETERMINE_INDICES_4_MULTI_3_CPU();
         SUM_STATES_STATES_4_CPU();
     }
 #else // GPU implementation
     DETERMINE_INDICES_4_MULTI_1_GPU()
-    const KW_GLOBAL_VAR int*  KW_RESTRICT states1   =  states   + ptrOffsets[opIndexPtr + 2];
-    const KW_GLOBAL_VAR int*  KW_RESTRICT states2   =  states   + ptrOffsets[opIndexPtr + 3];
+    const KW_GLOBAL_VAR int*  KW_RESTRICT states1   =  states   + POOL_SLOT(ptrOffsets[opIndexPtr + 2], statesStride);
+    const KW_GLOBAL_VAR int*  KW_RESTRICT states2   =  states   + POOL_SLOT(ptrOffsets[opIndexPtr + 3], statesStride);
     DETERMINE_INDICES_4_MULTI_2_GPU();
     LOAD_MATRIX_4_MULTI_GPU();
     if (pattern < endPattern) { // Remove padded threads!
@@ -1341,22 +1349,24 @@ KW_GLOBAL_KERNEL void kernelStatesStatesFixedScaleMulti(
                                        const KW_GLOBAL_VAR REAL*         KW_RESTRICT scaleFactors,
                                        const KW_GLOBAL_VAR unsigned int* KW_RESTRICT ptrOffsets,
                                                                                  int gridStartOp,
-                                                                                 int totalPatterns) {
+                                                                                 int totalPatterns,
+                 int partialsStride,
+                 int statesStride) {
 
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     DETERMINE_INDICES_4_MULTI_1_CPU();
     if (pattern < endPattern) {
         DETERMINE_INDICES_4_MULTI_2_CPU();
-        const KW_GLOBAL_VAR int*  KW_RESTRICT states1   =  states   + ptrOffsets[opIndexPtr + 2];
-        const KW_GLOBAL_VAR int*  KW_RESTRICT states2   =  states   + ptrOffsets[opIndexPtr + 3];
+        const KW_GLOBAL_VAR int*  KW_RESTRICT states1   =  states   + POOL_SLOT(ptrOffsets[opIndexPtr + 2], statesStride);
+        const KW_GLOBAL_VAR int*  KW_RESTRICT states2   =  states   + POOL_SLOT(ptrOffsets[opIndexPtr + 3], statesStride);
         DETERMINE_INDICES_4_MULTI_3_CPU();
         const KW_GLOBAL_VAR REAL* KW_RESTRICT scalingFactors = scaleFactors + ptrOffsets[opIndexPtr + 7];
         SUM_STATES_STATES_4_SCALE_CPU();
     }
 #else // GPU implementation
     DETERMINE_INDICES_4_MULTI_1_GPU();
-    const KW_GLOBAL_VAR int*  KW_RESTRICT states1   =  states   + ptrOffsets[opIndexPtr + 2];
-    const KW_GLOBAL_VAR int*  KW_RESTRICT states2   =  states   + ptrOffsets[opIndexPtr + 3];
+    const KW_GLOBAL_VAR int*  KW_RESTRICT states1   =  states   + POOL_SLOT(ptrOffsets[opIndexPtr + 2], statesStride);
+    const KW_GLOBAL_VAR int*  KW_RESTRICT states2   =  states   + POOL_SLOT(ptrOffsets[opIndexPtr + 3], statesStride);
     DETERMINE_INDICES_4_MULTI_2_GPU();
     const KW_GLOBAL_VAR REAL* KW_RESTRICT scalingFactors = scaleFactors + ptrOffsets[opIndexPtr + 7];
     LOAD_SCALING_4_MULTI_GPU();
@@ -1727,7 +1737,8 @@ KW_GLOBAL_KERNEL void kernelIntegrateLikelihoodsPartition(
                                         KW_GLOBAL_VAR REAL*         KW_RESTRICT dFrequenciesOrigin,
                                         KW_GLOBAL_VAR unsigned int* KW_RESTRICT dPtrOffsets,
                                                       int                       matrixCount,
-                                                      int                       patternCount) {
+                                                      int                       patternCount,
+                 int partialsStride) {
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     DETERMINE_INTEGRATE_INDICES_4_PARTITION_CPU();
     INTEGRATE_PARTIALS_4_CPU();
@@ -1772,7 +1783,8 @@ KW_GLOBAL_KERNEL void kernelIntegrateLikelihoodsFixedScalePartition(
                                         KW_GLOBAL_VAR REAL* KW_RESTRICT dRootScalingFactorsOrigin,
                                         KW_GLOBAL_VAR unsigned int* KW_RESTRICT dPtrOffsets,
                                                       int                       matrixCount,
-                                                      int                       patternCount) {
+                                                      int                       patternCount,
+                 int partialsStride) {
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     DETERMINE_INTEGRATE_INDICES_4_PARTITION_CPU();
     const KW_GLOBAL_VAR REAL* KW_RESTRICT dRootScalingFactors  =  dRootScalingFactorsOrigin + dPtrOffsets[opIndexPtr + 5];
@@ -1925,13 +1937,14 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsEdgeLikelihoodsByPartition(
                               const KW_GLOBAL_VAR REAL* KW_RESTRICT         partials,
                                     KW_GLOBAL_VAR REAL* KW_RESTRICT         matrices,
                               const KW_GLOBAL_VAR unsigned int* KW_RESTRICT ptrOffsets,
-                                                  int                       totalPatterns) {
+                                                  int                       totalPatterns,
+                 int partialsStride) {
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     DETERMINE_INDICES_4_EDGEPART_1_CPU();
     if (pattern < endPattern) {
         DETERMINE_INDICES_4_MULTI_2_CPU();
-        const KW_GLOBAL_VAR REAL* KW_RESTRICT partials1 =  partials + ptrOffsets[opIndexPtr + 2];
-        const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 =  partials + ptrOffsets[opIndexPtr + 3];
+        const KW_GLOBAL_VAR REAL* KW_RESTRICT partials1 =  partials + POOL_SLOT(ptrOffsets[opIndexPtr + 2], partialsStride);
+        const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 =  partials + POOL_SLOT(ptrOffsets[opIndexPtr + 3], partialsStride);
         const KW_GLOBAL_VAR REAL* KW_RESTRICT matrices1 =  matrices + ptrOffsets[opIndexPtr + 4];
         SUM_PARTIALS_SINGLE_4_CPU();
         for(int i = 0; i < PADDED_STATE_COUNT; i++) {
@@ -1941,8 +1954,8 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsEdgeLikelihoodsByPartition(
 
 #else // GPU implementation
     DETERMINE_INDICES_4_EDGEPART_1_GPU();
-    const KW_GLOBAL_VAR REAL* KW_RESTRICT partials1 =  partials + ptrOffsets[opIndexPtr + 2];
-    const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 =  partials + ptrOffsets[opIndexPtr + 3];
+    const KW_GLOBAL_VAR REAL* KW_RESTRICT partials1 =  partials + POOL_SLOT(ptrOffsets[opIndexPtr + 2], partialsStride);
+    const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 =  partials + POOL_SLOT(ptrOffsets[opIndexPtr + 3], partialsStride);
           KW_GLOBAL_VAR REAL* KW_RESTRICT matrices1 =  matrices + ptrOffsets[opIndexPtr + 4];
     LOAD_PARTIALS_PARTIALS_4_MULTI_PART_GPU();
     LOAD_MATRIX_SINGLE_4_GPU();
@@ -2013,13 +2026,15 @@ KW_GLOBAL_KERNEL void kernelStatesPartialsEdgeLikelihoodsByPartition(
                               const KW_GLOBAL_VAR int*          KW_RESTRICT states,
                                     KW_GLOBAL_VAR REAL*         KW_RESTRICT matrices,
                               const KW_GLOBAL_VAR unsigned int* KW_RESTRICT ptrOffsets,
-                                                  int                       totalPatterns) {
+                                                  int                       totalPatterns,
+                 int partialsStride,
+                 int statesStride) {
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     DETERMINE_INDICES_4_EDGEPART_1_CPU();
     if (pattern < endPattern) {
         DETERMINE_INDICES_4_MULTI_2_CPU();
-        const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 = partials + ptrOffsets[opIndexPtr + 2];
-        const KW_GLOBAL_VAR int*  KW_RESTRICT dChildStates = states + ptrOffsets[opIndexPtr + 3];
+        const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 = partials + POOL_SLOT(ptrOffsets[opIndexPtr + 2], partialsStride);
+        const KW_GLOBAL_VAR int*  KW_RESTRICT dChildStates = states + POOL_SLOT(ptrOffsets[opIndexPtr + 3], statesStride);
         const KW_GLOBAL_VAR REAL* KW_RESTRICT matrices1 = matrices + ptrOffsets[opIndexPtr + 4];
         SUM_STATES_SINGLE_4_CPU();
         for(int i = 0; i < PADDED_STATE_COUNT; i++) {
@@ -2029,8 +2044,8 @@ KW_GLOBAL_KERNEL void kernelStatesPartialsEdgeLikelihoodsByPartition(
 
 #else // GPU implementation
     DETERMINE_INDICES_4_EDGEPART_1_GPU();
-    const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 =  partials + ptrOffsets[opIndexPtr + 2];
-    const KW_GLOBAL_VAR int*  KW_RESTRICT dChildStates = states + ptrOffsets[opIndexPtr + 3];
+    const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 =  partials + POOL_SLOT(ptrOffsets[opIndexPtr + 2], partialsStride);
+    const KW_GLOBAL_VAR int*  KW_RESTRICT dChildStates = states + POOL_SLOT(ptrOffsets[opIndexPtr + 3], statesStride);
           KW_GLOBAL_VAR REAL* KW_RESTRICT matrices1 =  matrices + ptrOffsets[opIndexPtr + 4];
     LOAD_PARTIALS_SINGLE_4_MULTI_PART_GPU();
     LOAD_MATRIX_SINGLE_4_GPU();

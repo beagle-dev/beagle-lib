@@ -32,6 +32,9 @@
 #include "libhmsbeagle/GPU/GPUImplDefs.h"
 #include "libhmsbeagle/GPU/GPUInterface.h"
 #include "libhmsbeagle/GPU/KernelLauncher.h"
+#ifdef CUDA
+#include "libhmsbeagle/MtbdDefinitions.h"
+#endif
 
 #define BEAGLE_GPU_GENERIC	Real
 #define BEAGLE_GPU_TEMPLATE template <typename Real>
@@ -53,6 +56,18 @@ namespace gpu {
 	namespace tinygpu {
 #else
 	namespace opencl {
+#endif
+
+#ifdef CUDA
+struct MtbdKernelRates {
+    int d;
+    int ld;
+    int epochs;
+    bool cladogenetic;
+    const double *death, *total, *birth;
+    const double *mT, *cT;
+    const double *a0, *r, *v;
+};
 #endif
 
 BEAGLE_GPU_TEMPLATE
@@ -186,11 +201,11 @@ private:
     GPUPtr  dPartialsPtrs;
     // GPUPtr  dPartitionOffsets;
     GPUPtr  dPatternsNewOrder;
-    GPUPtr  dTipOffsets;
+    GPUPtr  dTipSlots;
     GPUPtr  dTipTypes;
     GPUPtr  dPartialsOrigin;
     int kPartialsPoolCapacity;  // slots in dPartialsOrigin, which may exceed kPartialsBufferCount (pattern reorder)
-    int kPartialsHandleCount;   // entries in dPartials and hPartialsOffsets, which may exceed kBufferCount
+    int kPartialsHandleCount;   // entries in dPartials and hPartialsSlots, which may exceed kBufferCount
     GPUPtr  dStatesOrigin;
     GPUPtr  dStatesSortOrigin;
     GPUPtr  dPatternWeightsSort;
@@ -198,9 +213,9 @@ private:
     unsigned int* hPartialsPtrs;
     unsigned int* hPartitionOffsets;
     unsigned int* hIntegratePartitionOffsets;
-    unsigned int* hPartialsOffsets;
-    unsigned int* hStatesOffsets;
-    int* hTipOffsets;
+    unsigned int* hPartialsSlots;   // the buffers' places in the pools
+    unsigned int* hStatesSlots;
+    int* hTipSlots;
     BeagleDeviceImplementationCodes kDeviceCode;
     long long kDeviceType;
     int kPartitionCount;
@@ -508,6 +523,281 @@ private:
 	long kForwardGraphRebuildCount;
 	long kForwardGraphFallbackCount;
 
+#ifdef CUDA
+    struct MtbdOperationRecord {
+        int kind = BEAGLE_MTBD_NODE_TIP;
+        int node = -1;
+        int child[2] = {-1, -1};
+        int type = -1;
+        const double* allowed = NULL;
+        int epoch = 0;
+        double age = 0.0;
+        double childAge[2] = {0.0, 0.0};
+        int number = -1;
+    };
+
+    struct MtbdTreeRecord {
+        int rootNode = -1;
+        int nodeBase = 0;
+        int nodeCount = 0;
+        int leafCount = 0;
+        int sampledAncestorCount = 0;
+        int firstOperation = 0;
+        int operationCount = 0;
+        double rootAge = 0.0;
+        double originAge = 0.0;
+        const double* rootPrior = NULL;
+        int rowSpan = 0;
+        int survivalConditioned = 1;
+    };
+
+    struct MtbdTableLayout {
+        int typeCount = 0;
+        int derivatives = 0;
+        int magnusOrder = 0;
+        bool slopeDiagonal = false;
+        double maxAge = 0.0;
+        double sigmaMax = 0.0;
+        double cellLength = 0.0;
+        double blockLength = 0.0;
+        double nodeBound = 0.0;
+
+        int blockCount = 0;
+        std::vector<double> blockStart;
+        std::vector<double> blockEnd;
+        std::vector<double> hMtbdBlockH;
+        std::vector<int> blockCells;
+        std::vector<int> blockFirstNode;
+        std::vector<int> blockEpoch;
+
+        int nodeCount = 0;
+        std::vector<double> nodeAge;
+
+        int cellCount = 0;
+        std::vector<int> cellNode;
+        std::vector<int> cellBlock;
+    };
+
+    struct MtbdRateRead {
+        int typeCount = 0;
+        int epochCount = 0;
+        bool cladogenetic = false;
+        std::vector<double> birth, death, sampling, removal;
+        std::vector<double> rho;
+        std::vector<double> migration, crossBirth;
+        std::vector<double> changeTimes;
+    };
+
+    struct MtbdExtinctionRead {
+        bool interior = false;
+        int node = 0;
+        double step = 0.0;
+        double theta = 0.0;
+        double weights[4] = {0.0, 0.0, 0.0, 0.0};
+        int slopeLow = 0;
+        int slopeHigh = 0;
+    };
+
+    bool kMtbdAllocated;
+    int kMtbdPointCapacity;
+    int kMtbdNodeCapacity;
+    int kMtbdOperationCapacity;
+    double kMtbdCellRateTime;
+    double kMtbdBlockRateTime;
+    int kMtbdReadOrder;
+    int kMtbdMagnusOrder;
+    int kMtbdDerivatives;
+    int kMtbdGaussPoints;
+    double kMtbdGaussNodes[3];
+    MtbdTableIndexPlan kMtbdPlan;
+    int kMtbdArithmetic;
+    int kMtbdParallelMinOperations;
+
+    bool kMtbdExtinctionValid;
+    int kMtbdEpochCount;
+    bool kMtbdCladogenetic;
+    int kMtbdRatesPerEpoch;
+    int kMtbdPaddedLength;
+    std::vector<double> hMtbdBirth, hMtbdDeath, hMtbdSampling, hMtbdRemoval, hMtbdRho, hMtbdMigration, hMtbdCrossBirth;
+    std::vector<double> hMtbdChangeTimes, hMtbdTotalRate, hMtbdA0, hMtbdV, hMtbdR;
+    std::vector<double> hMtbdPaddedDeath, hMtbdPaddedTotal, hMtbdPaddedBirth, hMtbdPaddedMT, hMtbdPaddedCT;
+    std::vector<double> hMtbdPaddedA0, hMtbdPaddedR, hMtbdPaddedV;
+    MtbdKernelRates hMtbdKernelRates;
+    unsigned long long kMtbdGeneration;
+    int kMtbdGridSize;
+    int kMtbdPieceCount;
+    double kMtbdMaxAge;
+    int kMtbdSlopeRowCount;
+    std::vector<double> hMtbdPieceStart, hMtbdPieceStep, hMtbdNodeAge, hMtbdEGrid, hMtbdEGridSlopes;
+    std::vector<double> hMtbdK1, hMtbdK2, hMtbdK3, hMtbdK4, hMtbdKTmp;
+    std::vector<int> hMtbdPieceCells, hMtbdPieceFirstNode, hMtbdPieceEpoch;
+    unsigned long long kMtbdSourcesGeneration;
+    int kMtbdSourcePointRows;
+    int kMtbdSourceSlopeRows;
+    bool kMtbdPointSourcesValid;
+    bool kMtbdSlopeSourcesValid;
+    std::vector<double> hMtbdPointSources;
+    std::vector<double> hMtbdSlopeSources;
+    std::vector<double> hMtbdAdjointWork;
+
+    MtbdTableLayout hMtbdLayout;
+    bool kMtbdLayoutValid;
+    bool kMtbdLowerMonotone;
+    bool kMtbdUpperMonotone;
+    bool kMtbdTableValid;
+    bool kMtbdProductsValid;
+    int kMtbdNeededNodes;
+    int kMtbdNeededBlocks;
+
+    int kMtbdRowCount;
+    std::vector<MtbdOperationRecord> hMtbdOperations, hMtbdIncrementalOperations;
+    std::vector<double> hMtbdAllowed, hMtbdIncrementalAllowed;
+    std::vector<MtbdTreeRecord> hMtbdTrees, hMtbdIncrementalTrees;
+    std::vector<double> hMtbdRootPriors, hMtbdIncrementalPriors;
+    std::vector<int> hMtbdLastRows;
+    std::vector<double> hMtbdTreeLogL, hMtbdRootLogL;
+    bool kMtbdForwardValid;
+    bool kMtbdLogLikelihoodValid;
+    bool kMtbdReverseValid;
+    std::vector<int> hMtbdOpLevel, hMtbdMaker, hMtbdLevelOps, hMtbdMarked;
+    std::vector<unsigned char> hMtbdUsed, hMtbdRowValid, hMtbdRowKind;
+    std::vector<double> hMtbdRowAge, hMtbdRowChildAge;
+    std::vector<double> hMtbdDensity, hMtbdLogNorm, hMtbdLeaves, hMtbdSumWork, hMtbdE, hMtbdStemTop;
+
+    bool kMtbdRateSumsValid;
+    std::vector<double> hMtbdRateSumsOuter, hMtbdRateSumsCombined;
+
+    GPUPtr dMtbdDensity;
+    GPUPtr dMtbdTop;
+    GPUPtr dMtbdAdjoint;
+    GPUPtr dMtbdLogNorm;
+    GPUPtr dMtbdScale;
+    GPUPtr dMtbdTableF;
+    GPUPtr dMtbdTableG;
+    GPUPtr dMtbdTableFBar;
+    GPUPtr dMtbdTableGBar;
+    GPUPtr dMtbdBlockLast;
+    int kMtbdBlockCapacity;
+    std::vector<int> hMtbdOpInts;
+    std::vector<double> hMtbdOpReals, hMtbdOpCoef;
+
+    GPUPtr dMtbdReverseOps, dMtbdReverseWeights, dMtbdReverseValues, dMtbdReverseTerms, dMtbdReverseSources;
+    GPUPtr dMtbdReverseGradients, dMtbdReverseYBar, dMtbdReverseX, dMtbdReverseGathered, dMtbdReverseSlots;
+    GPUPtr dMtbdReverseStems, dMtbdReversePlanInts, dMtbdReversePlanReals;
+    size_t kMtbdReverseOpsBytes, kMtbdReverseWeightsBytes, kMtbdReverseValuesBytes, kMtbdReverseTermsBytes;
+    size_t kMtbdReverseSourcesBytes, kMtbdReverseGradientsBytes, kMtbdReverseYBarBytes, kMtbdReverseXBytes;
+    size_t kMtbdReverseGatheredBytes, kMtbdReverseSlotsBytes, kMtbdReverseStemsBytes, kMtbdReversePlanIntsBytes;
+    size_t kMtbdReversePlanRealsBytes;
+    std::vector<int> hMtbdRevReplay, hMtbdRevReplayTree, hMtbdRevBranches, hMtbdRevSlots, hMtbdRevEntries;
+    std::vector<int> hMtbdRevTrees, hMtbdRevFill, hMtbdRevCopy, hMtbdGatherStarts;
+    std::vector<unsigned char> hMtbdRevRowMark, hMtbdRevCarried, hMtbdRevHasAdjoint;
+    std::vector<double> hMtbdRevWeights, hMtbdRevValues, hMtbdRevCarry, hMtbdRevE, hMtbdRevOut;
+
+    void* hMtbdStage;
+    GPUPtr dMtbdStage;
+    size_t kMtbdStageBytes, kMtbdStageUsed;
+    bool kMtbdStageHeld;
+    std::vector<std::vector<char> > hMtbdStageSpill;
+
+    const Real* hMtbdPriorStaged;
+    double* hMtbdPriorOut;
+    std::vector<int> hMtbdPriorList;
+    const double* hMtbdMirrorStaged;
+    const double* hMtbdRootStaged;
+    int kMtbdMirrorFrom;
+    size_t kMtbdMirrorSpan;
+    std::vector<int> hMtbdMirrorRows, hMtbdRootOffsets;
+
+    GPUPtr dMtbdEpoch;
+    GPUPtr dMtbdRatesSaved;
+    size_t kMtbdEpochBytes, kMtbdRatesSavedBytes;
+    std::vector<Real> hMtbdRatesFresh, hMtbdRatesBlob;
+    std::vector<double> hMtbdEpochBlob;
+    GPUPtr dMtbdCellWork;
+
+    GPUPtr dMtbdBranchX;
+    size_t kMtbdBranchXBytes;
+    std::vector<int> hMtbdPassChunks, hMtbdPassSteps, hMtbdPassLaunches, hMtbdRevPassLaunches, hMtbdRevLaunches;
+    std::vector<int> hMtbdPassList, hMtbdPassSize, hMtbdPassParent, hMtbdPassGroup, hMtbdPassRun, hMtbdPassLevelCount;
+    std::vector<int> hMtbdPassByLevel, hMtbdPassGroupStart, hMtbdPassFill;
+    std::vector<long long> hMtbdPassKeys;
+    std::vector<int> hMtbdRevOpEntries, hMtbdRevSegments, hMtbdRevSegmentOps, hMtbdRevPriorOffsets, hMtbdRevInts;
+    std::vector<int> hMtbdRevBuckets, hMtbdStemPlan, hMtbdStemOf, hMtbdStemRows, hMtbdTreeStatus;
+    std::vector<unsigned char> hMtbdRevInTree;
+    std::vector<double> hMtbdRevReals;
+    const double* hMtbdStemStaged;
+    size_t kMtbdBranchXRows, kMtbdPlanOrderAt, kMtbdPlanChunksAt, kMtbdPlanStepsAt;
+    int kMtbdPassLevels, kMtbdPassTips, kMtbdRevTips;
+    bool kMtbdPassScheduled, kMtbdRevOwnSchedule;
+
+    GPUPtr dMtbdEGrid;
+    GPUPtr dMtbdEPieces;
+    GPUPtr dMtbdAges;
+    GPUPtr dMtbdNodeInfo;
+    GPUPtr dMtbdBlocks;
+    GPUPtr dMtbdBlockH;
+    GPUPtr dMtbdCellBlock;
+    GPUPtr dMtbdNodeE;
+    GPUPtr dMtbdNodeSlope;
+    GPUPtr dMtbdGaussE;
+    GPUPtr dMtbdReadRows;
+    GPUPtr dMtbdReadWeights;
+    GPUPtr dMtbdNodeA;
+    GPUPtr dMtbdNodeASlope;
+    GPUPtr dMtbdGaussA;
+    GPUPtr dMtbdOmega;
+    GPUPtr dMtbdCellPowers;
+    GPUPtr dMtbdCellM;
+    GPUPtr dMtbdCellMInv;
+    size_t kMtbdCellPowersBytes;
+    int kMtbdSquarings;
+    std::vector<double> hMtbdEPieces, hMtbdAges;
+    std::vector<int> hMtbdNodeInfo, hMtbdBlocks, hMtbdBlockLast;
+
+    GPUPtr dMtbdABar;
+    GPUPtr dMtbdASlopeBar;
+    GPUPtr dMtbdCellMBar;
+    GPUPtr dMtbdCellMInvBar;
+    std::vector<int> hMtbdGatherPlan, hMtbdGatherSent;
+    bool kMtbdGatherFirst;
+    GPUPtr dMtbdOmegaBar;
+    GPUPtr dMtbdGaussBar;
+
+    GPUPtr dMtbdSinkInfo;
+    GPUPtr dMtbdSinkTerms;
+    GPUPtr dMtbdSinkSource;
+    GPUPtr dMtbdSinkChunks;
+    GPUPtr dMtbdSinkSums;
+    GPUPtr dMtbdPointSources;
+    GPUPtr dMtbdSlopeSources;
+    size_t kMtbdSinkInfoBytes, kMtbdSinkTermsBytes, kMtbdSinkSourceBytes, kMtbdSinkChunksBytes, kMtbdSinkSumsBytes;
+    std::vector<int> hMtbdSinkInfo, hMtbdSinkChunks, hMtbdSinkEpochChunks;
+    std::vector<double> hMtbdSinkGaussAges;
+    unsigned long long kMtbdSinkPlanGrid, kMtbdSinkRowsGrid;
+    bool kMtbdSinkRowsLive;
+    bool kMtbdBarsValid;
+    int kMtbdSinkReadGroups, kMtbdSinkChunkCount, kMtbdSinkEpochsAt, kMtbdSinkOwnersAt, kMtbdSinkOwnerCount;
+    int kMtbdSinkEntries, kMtbdSinkThreads, kMtbdSinkSlots;
+    size_t kMtbdSinkTermsAt, kMtbdSinkTotalsAt;
+
+    GPUPtr dMtbdStepInfo;
+    GPUPtr dMtbdStepH;
+    GPUPtr dMtbdStepE;
+    GPUPtr dMtbdStepShift;
+    GPUPtr dMtbdStepY;
+    GPUPtr dMtbdCostateQ;
+    GPUPtr dMtbdCostateY;
+    GPUPtr dMtbdCostateSums;
+    GPUPtr dMtbdCostatePrefix;
+    GPUPtr dMtbdCostateSegments;
+    size_t kMtbdCostateSumsBytes, kMtbdCostatePrefixBytes, kMtbdCostateSegmentsBytes;
+    std::vector<double> hMtbdStepH, hMtbdCostateKeyAges;
+    std::vector<int> hMtbdStepInfo, hMtbdCostatePlan, hMtbdCostateKeyInts;
+    int kMtbdCostateSegmentCount, kMtbdCostateGroupSize;
+    bool kMtbdCostateHostPath;
+    unsigned long long kMtbdCostateStagesGeneration;
+#endif
+
     bool kPoolLost; // a pool was lost by a failed restore in growPool: every growth returns BEAGLE_ERROR_OUT_OF_MEMORY
 
     std::vector<char> hWeightsSet; // per category-weights index: written by setCategoryWeights (calculateEdgeHessian)
@@ -607,18 +897,22 @@ protected:
     // its handles with createSubPointer(origin, ...).
     int growPool(GPUPtr& origin, int& capacity, size_t strideBytes, int newCapacity, int usedSlots);
 
-    /* Accessors for the pooled partials/states origins and their per-index
-     * element offsets, and the per-eigen-decomposition matrix/eigenvalue
+    /* Accessors for the pooled partials/states origins, their buffers'
+     * slots and strides, and the per-eigen-decomposition matrix/eigenvalue
      * strides — needed by BeagleGPUSpectralImpl to build a single batched
      * offset-queue kernel argument (mirrors this class's own dPtrQueue
      * idiom) instead of resolving one GPUPtr per branch on the host. The
-     * offset accessors (not a naive index*stride recompute) are required
+     * slot accessors (not a naive index*stride recompute) are required
      * for correctness across tip/pattern resorting, which swaps which
      * physical buffer a logical index maps to. */
     GPUPtr getPartialsOrigin() const { return dPartialsOrigin; }
     GPUPtr getStatesOrigin() const { return dStatesOrigin; }
-    unsigned int getPartialsOffsetElements(int index) const { return hPartialsOffsets[index]; }
-    unsigned int getStatesOffsetElements(int index) const { return hStatesOffsets[index]; }
+    unsigned int getPartialsSlot(int index) const { return hPartialsSlots[index]; }
+    unsigned int getStatesSlot(int index) const { return hStatesSlots[index]; }
+    unsigned int getPartialsStrideElements() const { return kIndexOffsetPat; }
+    unsigned int getStatesStrideElements() const { return kIndexOffsetStates; }
+    // BASTA's and MTBD's queues hold element offsets
+    size_t partialsOffset(int index) const { return (size_t) hPartialsSlots[index] * kIndexOffsetPat; }
     unsigned int getEvecStrideElements() const { return kEvecOffset; }
     unsigned int getEvalStrideElements() const { return kEvalOffset; }
     // For BeagleGPUFusedImpl's op table: the matrix pool and its per-index stride, and the scale pool (0 without scale
@@ -1103,6 +1397,68 @@ public:
                                        double* popSizeGradOut,
                                        double* out);
 
+    int allocateMtbdBuffers(int extinctionPointCapacity,
+                            int tableNodeCapacity,
+                            int operationCapacity,
+                            double cellRateTime,
+                            double blockRateTime,
+                            int tableReadOrder,
+                            int magnusOrder,
+                            const MtbdTableIndexPlan* plan);
+
+    int updateMtbdTable(const MtbdExtinctionGrid* grid,
+                        const double* pieceAges,
+                        const int* pieceSteps,
+                        const int* pieceEpochs,
+                        const double* changeTimes,
+                        const MtbdRateBuffers* rates);
+
+    int updateMtbdPartials(const int* operations,
+                           int operationCount,
+                           const double* opAges,
+                           const MtbdRateBuffers* rates);
+
+    int updateMtbdPartialsIncremental(const int* operations,
+                                      int operationCount,
+                                      const double* opAges,
+                                      const int* trees,
+                                      int treeCount,
+                                      const double* treeAges,
+                                      const int* nodeRows,
+                                      const MtbdRateBuffers* rates,
+                                      double* outTreeLogLikelihoods);
+
+    int accumulateMtbdPartials(const int* operations,
+                               int operationCount,
+                               const int* trees,
+                               int treeCount,
+                               const double* treeAges,
+                               const MtbdRateBuffers* rates,
+                               double* outTreeLogLikelihoods);
+
+    int accumulateMtbdPartialsGrad(const int* operations,
+                                   int operationCount,
+                                   const int* trees,
+                                   int treeCount,
+                                   const double* treeAges,
+                                   const MtbdRateBuffers* rates,
+                                   int partialAdjointBufferBase,
+                                   int matrixAdjointBufferBase,
+                                   double* treeRateGradients);
+
+    int updateMtbdFlowCellsGrad(const MtbdRateBuffers* rates,
+                                int matrixAdjointBufferBase,
+                                double* rateGradient);
+
+    int updateMtbdExtinctionGrad(const MtbdRateBuffers* rates,
+                                 double* rateGradient);
+
+    int getMtbdBuffer(int bufferIndex,
+                      double* out);
+
+    int setMtbdBuffer(int bufferIndex,
+                      const double* in);
+
 private:
 
 #ifdef FW_TINYGPU
@@ -1153,8 +1509,8 @@ private:
      * per branch (see STATUS.md for fields 0-8; 9-12 are the branch's row in
      * dAdjointSiteLogLk, 0 if not rescaled, and its post, pre and root scale
      * buffers' offsets in the scale pool), addressed via
-     * integer offsets into the pooled partials/states/evec/ievc/eigenvalue/
-     * distance/gradient origins — never per-branch device pointers. Grown
+     * slots of the pooled partials and states and integer offsets into the
+     * evec/ievc/eigenvalue/distance/gradient origins — never per-branch device pointers. Grown
      * lazily since branch count varies per calculateAdjointCrossProducts
      * call and isn't known at createInstance time. */
     static const int kAdjointQueueFieldsPerBranch = 13;
@@ -1238,6 +1594,247 @@ private:
 						  const double* edgeLengths,
 						  int totalCount,
 						  double *outCrossProducts);
+
+#ifdef CUDA
+    int updateMtbdExtinction(const MtbdExtinctionGrid* grid,
+                             const double* pieceAges,
+                             const int* pieceSteps,
+                             const int* pieceEpochs,
+                             const double* changeTimes,
+                             const MtbdRateBuffers* rates);
+
+    int updateMtbdFlowCells();
+
+    int updateMtbdFlowTable();
+
+    int reverseMtbdPartials(const int* operations,
+                            int operationCount,
+                            const int* trees,
+                            int treeCount,
+                            const double* treeAges,
+                            const MtbdRateBuffers* rates,
+                            int partialAdjointBufferBase,
+                            double* treeRateGradients);
+
+    int gatherMtbdDeposits(int matrixAdjointBufferBase);
+
+    int updateMtbdFlowTableGrad(int matrixAdjointBufferBase);
+#endif
+
+    void freeBastaGradBuffers();
+
+    void freeMtbdBuffers();
+
+#ifdef CUDA
+    void dropMtbdPasses();
+
+    void dropMtbdTable();
+
+    void dropMtbdGrid();
+
+    int prepareMtbdExtinction(const MtbdExtinctionGrid* grid,
+                              const double* pieceAges,
+                              const int* pieceSteps,
+                              const int* pieceEpochs,
+                              const double* changeTimes,
+                              const MtbdRateRead& read);
+
+    void setMtbdExtinctionGeometry(const int* pieceSteps, int pieceCount, double maxAge, int readOrder);
+
+    void integrateMtbdExtinction();
+
+    void integrateMtbdExtinctionStep(double* state, double from, double to);
+
+    void setMtbdExtinctionRow(int node, const double* state);
+
+    bool integrateMtbdExtinctionFast();
+
+    void updateMtbdExtinctionSlopes();
+
+    void getMtbdExtinction(double age, double* out) const;
+
+    bool locateMtbdExtinction(double age, MtbdExtinctionRead& out) const;
+
+    int findMtbdExtinctionPiece(double age) const;
+
+    int findMtbdNodePiece(int n) const;
+
+    int getMtbdSlopeNode(int row) const;
+
+    int getMtbdSlopeEpoch(int row) const;
+
+    int growMtbdBuffer(GPUPtr& buffer, size_t& held, size_t bytes);
+
+    bool ensureMtbdStage(size_t bytes);
+
+    void prepareMtbdStageDownload();
+
+    void uploadMtbdStaged(GPUPtr dst, const void* src, size_t bytes);
+
+    void* downloadMtbdStaged(GPUPtr src, size_t bytes);
+
+    void* downloadMtbdStagedRows(GPUPtr src, const int* offsets, int rowCount, int rowLength);
+
+    void synchronizeMtbdStage();
+
+    int checkMtbdRateBuffers(const MtbdRateBuffers* rates);
+
+    int readMtbdRates(const MtbdRateBuffers* rates, MtbdRateRead* out);
+
+    void setMtbdRates(const MtbdRateRead& read);
+
+    const MtbdKernelRates& getMtbdKernelRates() const;
+
+    void calcMtbdExtinctionDerivative(const double* e, int epoch, double* out) const;
+
+    void calcMtbdGeneratorShift(int epoch, const double* e, double* shift) const;
+
+    void multiplyMtbdGeneratorTransposed(int epoch, const double* e, const double* shift, const double* u,
+                                         double* out) const;
+
+    void accumulateMtbdRateDerivatives(int epoch, const double* e, const double* adjointE, double weight,
+                                       double* gradient) const;
+
+    int checkMtbdRates(const MtbdRateBuffers* rates, bool onDevice);
+
+    int readMtbdRateFlag();
+
+    void uploadMtbdEpochs();
+
+    void downloadMtbdFrequencies(const std::vector<int>& indices, double* out);
+
+    void getMtbdFrequencies();
+
+    void copyMtbdPartials(const std::vector<int>& rows, double* values);
+
+    int prepareMtbdOperations(const int* operations,
+                              int count,
+                              const double* opAges,
+                              std::vector<MtbdOperationRecord>& passOps,
+                              std::vector<double>& allowedRows);
+
+    int prepareMtbdTrees(const int* operations,
+                         int opCount,
+                         const int* trees,
+                         int treeCount,
+                         const double* treeAges);
+
+    static bool scheduleMtbdLevels(const MtbdOperationRecord* operations,
+                                   int count,
+                                   int rows,
+                                   std::vector<int>& maker,
+                                   std::vector<unsigned char>& used,
+                                   int* level,
+                                   int* levelCount);
+
+    static int getMtbdTreeSpan(const MtbdTreeRecord& tree);
+
+    int calcMtbdTableLayout(MtbdTableLayout& out) const;
+
+    int findMtbdLowerBlock(double age) const;
+
+    int findMtbdUpperBlock(double age) const;
+
+    int locateMtbdCell(int block, double age, double weights[2][3]) const;
+
+    bool hasMtbdFiniteTableInputs(const MtbdTableLayout& layout);
+
+    void prepareMtbdTableInputs(const MtbdTableLayout& layout);
+
+    void uploadMtbdTableInputs(const MtbdTableLayout& layout);
+
+    int prepareMtbdOperationPlan(const int* operations,
+                                 const std::vector<MtbdOperationRecord>& passOps,
+                                 int* failedOperation);
+
+    int dispatchMtbdForward(const std::vector<MtbdOperationRecord>& passOps, bool storeX);
+
+    void addMtbdPassStep(const int* operations, int count);
+
+    void scheduleMtbdPassLevel(int* operations, int count);
+
+    void addMtbdPassLevel(int* operations, int count, int width);
+
+    int getMtbdPassWidth();
+
+    void scheduleMtbdPasses(const int* list, int count, bool scheduled, std::vector<int>& launches, int* tipCount);
+
+    int checkMtbdTree(const MtbdTreeRecord& tree,
+                      const MtbdOperationRecord* operations,
+                      const int* nodeRows);
+
+    int dispatchMtbdStems(const int* treeOperations,
+                          const std::vector<MtbdTreeRecord>& trees,
+                          const MtbdOperationRecord* operations,
+                          const int* nodeRows);
+
+    void updateMtbdRowFlags(const std::vector<MtbdOperationRecord>& passOps);
+
+    void downloadMtbdRows(const std::vector<MtbdTreeRecord>& trees);
+
+    void updateMtbdRowMirrors(int treeCount);
+
+    double calcMtbdTreeLogLikelihood(const MtbdTreeRecord& tree,
+                                     const MtbdOperationRecord* operations,
+                                     const int* nodeRows,
+                                     int index);
+
+    int checkMtbdOperations(const int* operations, int operationCount) const;
+
+    int countMtbdSinkCells(int node, int& block) const;
+
+    void addMtbdSinkChunk(int from, int to, int& block, int& below, int points);
+
+    int findMtbdSinkAbove(const double* ages, int from, int count, int row) const;
+
+    int prepareMtbdSink();
+
+    bool isMtbdSinkRowsLive() const;
+
+    int uploadMtbdSourceRows();
+
+    void downloadMtbdSourceRows();
+
+    int accumulateMtbdSinkCalls(double* rateGradient);
+
+    void flushMtbdRateSums(double* gradient);
+
+    bool isMtbdSourcesBound() const;
+
+    int bindMtbdExtinctionSources();
+
+    int addMtbdExtinctionSource(double age, int type, double value);
+
+    void addMtbdPointSource(int node, int type, double value);
+
+    void ensureMtbdPointSources();
+
+    void ensureMtbdSlopeSources();
+
+    int flushMtbdDerivativeSources(double* gradient);
+
+    int accumulateMtbdExtinctionAdjoint(double* gradient);
+
+    void reverseMtbdExtinctionStep(double upper, double h, double* gradient);
+
+    void calcMtbdAdjointDerivatives(const double* y, const double* e, int epoch, double* out);
+
+    int uploadMtbdReverse(GPUPtr& buffer, size_t& held, const void* values, size_t bytes);
+
+    static size_t calcMtbdAlignedBytes(size_t bytes);
+
+    static int getMtbdCostateSegments(int d);
+
+    int addMtbdReverseBranch(int row, double lower, double upper, bool deposits);
+
+    int prepareMtbdReversePlan(int operationCount, int treeCount);
+
+    int addMtbdSeedTerms(const MtbdTreeRecord& tree, double* gradient);
+
+    int prepareMtbdCostate();
+
+    int sweepMtbdCostate(double* rateGradient);
+#endif
 };
 
 BEAGLE_GPU_TEMPLATE

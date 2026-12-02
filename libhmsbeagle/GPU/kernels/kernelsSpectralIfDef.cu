@@ -1006,8 +1006,8 @@ KW_GLOBAL_KERNEL void kernelPartialsDivideSpectral(
  * operations reads or writes a buffer another of them writes, and launches a
  * level's operations of one kind as one grid, grid.z = its operations: the
  * blocks at KW_GROUP_ID_2 take record queueStart + KW_GROUP_ID_2 of levelQueue
- * (SPECTRAL_LEVEL_QUEUE_STRIDE, GPUImplDefs.h), offsets from the pools'
- * origins. Each kernel takes, block by block, the steps of the per-operation
+ * (SPECTRAL_LEVEL_QUEUE_STRIDE, GPUImplDefs.h): the buffers' slots and the
+ * other pools' offsets. Each kernel takes, block by block, the steps of the per-operation
  * kernels named above it, chosen by the record's flags (the same in a block):
  * so it computes what they compute, in the same order.
  * ═══════════════════════════════════════════════════════════════════════════*/
@@ -1038,16 +1038,18 @@ KW_GLOBAL_KERNEL void kernelPruningLevel(
         KW_GLOBAL_VAR REAL* KW_RESTRICT scaleOrigin,
         KW_GLOBAL_VAR unsigned int* KW_RESTRICT levelQueue,
         int queueStart,
-        int totalPatterns) {
+        int totalPatterns,
+        int partialsStride,
+        int statesStride) {
     SPECTRAL_LEVEL_RECORD_GPU()
     const bool child1States = (flags & SPECTRAL_LEVEL_CHILD1_STATES) != 0u;
     const bool child2States = (flags & SPECTRAL_LEVEL_CHILD2_STATES) != 0u;
     const bool fixedScale   = (flags & SPECTRAL_LEVEL_FIXED_SCALE) != 0u;
-    KW_GLOBAL_VAR REAL* partials1      = partialsOrigin + rec[0];
-    KW_GLOBAL_VAR int*  states1        = statesOrigin   + rec[0];
-    KW_GLOBAL_VAR REAL* partials2      = partialsOrigin + rec[1];
-    KW_GLOBAL_VAR int*  states2        = statesOrigin   + rec[1];
-    KW_GLOBAL_VAR REAL* partials3      = partialsOrigin + rec[2];
+    KW_GLOBAL_VAR REAL* partials1      = partialsOrigin + POOL_SLOT(rec[0], partialsStride);
+    KW_GLOBAL_VAR int*  states1        = statesOrigin   + POOL_SLOT(rec[0], statesStride);
+    KW_GLOBAL_VAR REAL* partials2      = partialsOrigin + POOL_SLOT(rec[1], partialsStride);
+    KW_GLOBAL_VAR int*  states2        = statesOrigin   + POOL_SLOT(rec[1], statesStride);
+    KW_GLOBAL_VAR REAL* partials3      = partialsOrigin + POOL_SLOT(rec[2], partialsStride);
     KW_GLOBAL_VAR REAL* ievc1          = ievcOrigin     + rec[3];
     KW_GLOBAL_VAR REAL* evec1          = evecOrigin     + rec[3];
     KW_GLOBAL_VAR REAL* eigenValues1   = evalOrigin     + rec[4];
@@ -1103,14 +1105,16 @@ KW_GLOBAL_KERNEL void kernelGrowingLevel(
         KW_GLOBAL_VAR REAL* KW_RESTRICT scaleOrigin,
         KW_GLOBAL_VAR unsigned int* KW_RESTRICT levelQueue,
         int queueStart,
-        int totalPatterns) {
+        int totalPatterns,
+        int partialsStride,
+        int statesStride) {
     SPECTRAL_LEVEL_RECORD_GPU()
     const bool siblingStates = (flags & SPECTRAL_LEVEL_CHILD2_STATES) != 0u;
     const bool fixedScale    = (flags & SPECTRAL_LEVEL_FIXED_SCALE) != 0u;
-    KW_GLOBAL_VAR REAL* partials1    = partialsOrigin + rec[0];
-    KW_GLOBAL_VAR REAL* partials2    = partialsOrigin + rec[1];
-    KW_GLOBAL_VAR int*  states2      = statesOrigin   + rec[1];
-    KW_GLOBAL_VAR REAL* partials3    = partialsOrigin + rec[2];
+    KW_GLOBAL_VAR REAL* partials1    = partialsOrigin + POOL_SLOT(rec[0], partialsStride);
+    KW_GLOBAL_VAR REAL* partials2    = partialsOrigin + POOL_SLOT(rec[1], partialsStride);
+    KW_GLOBAL_VAR int*  states2      = statesOrigin   + POOL_SLOT(rec[1], statesStride);
+    KW_GLOBAL_VAR REAL* partials3    = partialsOrigin + POOL_SLOT(rec[2], partialsStride);
     KW_GLOBAL_VAR REAL* evecT1       = evecTOrigin    + rec[3];
     KW_GLOBAL_VAR REAL* ievcT1       = ievcTOrigin    + rec[3];
     KW_GLOBAL_VAR REAL* eigenValues1 = evalOrigin     + rec[4];
@@ -1163,14 +1167,16 @@ KW_GLOBAL_KERNEL void kernelGrowingTopLevel(
         KW_GLOBAL_VAR REAL* KW_RESTRICT scaleOrigin,
         KW_GLOBAL_VAR unsigned int* KW_RESTRICT levelQueue,
         int queueStart,
-        int totalPatterns) {
+        int totalPatterns,
+        int partialsStride,
+        int statesStride) {
     SPECTRAL_LEVEL_RECORD_GPU()
     const bool siblingStates = (flags & SPECTRAL_LEVEL_CHILD2_STATES) != 0u;
     const bool fixedScale    = (flags & SPECTRAL_LEVEL_FIXED_SCALE) != 0u;
-    KW_GLOBAL_VAR REAL* partials1    = partialsOrigin + rec[0];
-    KW_GLOBAL_VAR REAL* partials2    = partialsOrigin + rec[1];
-    KW_GLOBAL_VAR int*  states2      = statesOrigin   + rec[1];
-    KW_GLOBAL_VAR REAL* partials3    = partialsOrigin + rec[2];
+    KW_GLOBAL_VAR REAL* partials1    = partialsOrigin + POOL_SLOT(rec[0], partialsStride);
+    KW_GLOBAL_VAR REAL* partials2    = partialsOrigin + POOL_SLOT(rec[1], partialsStride);
+    KW_GLOBAL_VAR int*  states2      = statesOrigin   + POOL_SLOT(rec[1], statesStride);
+    KW_GLOBAL_VAR REAL* partials3    = partialsOrigin + POOL_SLOT(rec[2], partialsStride);
     KW_GLOBAL_VAR REAL* evecT1       = evecTOrigin    + rec[3];
     KW_GLOBAL_VAR REAL* ievcT1       = ievcTOrigin    + rec[3];
     KW_GLOBAL_VAR REAL* eigenValues1 = evalOrigin     + rec[4];
@@ -1217,14 +1223,16 @@ KW_GLOBAL_KERNEL void kernelGrowingTopRootLevel(
         KW_GLOBAL_VAR REAL* KW_RESTRICT scaleOrigin,
         KW_GLOBAL_VAR unsigned int* KW_RESTRICT levelQueue,
         int queueStart,
-        int totalPatterns) {
+        int totalPatterns,
+        int partialsStride,
+        int statesStride) {
     SPECTRAL_LEVEL_RECORD_GPU()
     const bool siblingStates = (flags & SPECTRAL_LEVEL_CHILD2_STATES) != 0u;
     const bool fixedScale    = (flags & SPECTRAL_LEVEL_FIXED_SCALE) != 0u;
-    KW_GLOBAL_VAR REAL* partials1    = partialsOrigin + rec[0];
-    KW_GLOBAL_VAR REAL* partials2    = partialsOrigin + rec[1];
-    KW_GLOBAL_VAR int*  states2      = statesOrigin   + rec[1];
-    KW_GLOBAL_VAR REAL* partials3    = partialsOrigin + rec[2];
+    KW_GLOBAL_VAR REAL* partials1    = partialsOrigin + POOL_SLOT(rec[0], partialsStride);
+    KW_GLOBAL_VAR REAL* partials2    = partialsOrigin + POOL_SLOT(rec[1], partialsStride);
+    KW_GLOBAL_VAR int*  states2      = statesOrigin   + POOL_SLOT(rec[1], statesStride);
+    KW_GLOBAL_VAR REAL* partials3    = partialsOrigin + POOL_SLOT(rec[2], partialsStride);
     KW_GLOBAL_VAR REAL* ievc2        = ievcOrigin     + rec[6];
     KW_GLOBAL_VAR REAL* evec2        = evecOrigin     + rec[6];
     KW_GLOBAL_VAR REAL* eigenValues2 = evalOrigin     + rec[7];

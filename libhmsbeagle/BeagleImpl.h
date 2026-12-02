@@ -426,6 +426,68 @@ public:
         return BEAGLE_ERROR_NO_IMPLEMENTATION;
     }
 
+    virtual int allocateMtbdBuffers(int extinctionPointCapacity,
+                                    int tableNodeCapacity,
+                                    int operationCapacity,
+                                    double cellRateTime,
+                                    double blockRateTime,
+                                    int tableReadOrder,
+                                    int magnusOrder,
+                                    const MtbdTableIndexPlan* plan) = 0;
+
+    virtual int updateMtbdTable(const MtbdExtinctionGrid* grid,
+                                const double* pieceAges,
+                                const int* pieceSteps,
+                                const int* pieceEpochs,
+                                const double* changeTimes,
+                                const MtbdRateBuffers* rates) = 0;
+
+    virtual int updateMtbdPartials(const int* operations,
+                                   int operationCount,
+                                   const double* opAges,
+                                   const MtbdRateBuffers* rates) = 0;
+
+    virtual int updateMtbdPartialsIncremental(const int* operations,
+                                              int operationCount,
+                                              const double* opAges,
+                                              const int* trees,
+                                              int treeCount,
+                                              const double* treeAges,
+                                              const int* nodeRows,
+                                              const MtbdRateBuffers* rates,
+                                              double* outTreeLogLikelihoods) = 0;
+
+    virtual int accumulateMtbdPartials(const int* operations,
+                                       int operationCount,
+                                       const int* trees,
+                                       int treeCount,
+                                       const double* treeAges,
+                                       const MtbdRateBuffers* rates,
+                                       double* outTreeLogLikelihoods) = 0;
+
+    virtual int accumulateMtbdPartialsGrad(const int* operations,
+                                           int operationCount,
+                                           const int* trees,
+                                           int treeCount,
+                                           const double* treeAges,
+                                           const MtbdRateBuffers* rates,
+                                           int partialAdjointBufferBase,
+                                           int matrixAdjointBufferBase,
+                                           double* treeRateGradients) = 0;
+
+    virtual int updateMtbdFlowCellsGrad(const MtbdRateBuffers* rates,
+                                        int matrixAdjointBufferBase,
+                                        double* rateGradient) = 0;
+
+    virtual int updateMtbdExtinctionGrad(const MtbdRateBuffers* rates,
+                                         double* rateGradient) = 0;
+
+    virtual int getMtbdBuffer(int bufferIndex,
+                              double* out) = 0;
+
+    virtual int setMtbdBuffer(int bufferIndex,
+                              const double* in) = 0;
+
 //protected:
     int resourceNumber;
 };

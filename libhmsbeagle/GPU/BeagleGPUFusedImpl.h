@@ -35,7 +35,7 @@ namespace gpu {
 #endif
 
 /* updatePartials encodes the operations into an op table (8 unsigned ints per operation: kind | mode << 2, 0, child 1,
- * child 2, parent, child-1 matrix, child-2 matrix and scale offsets) and makes one launch of kernelUpPartialsFused
+ * child 2 and parent slots, child-1 matrix, child-2 matrix and scale offsets) and makes one launch of kernelUpPartialsFused
  * (kernels/kernelsFused.cu), which loops over the operations. No scaling and BEAGLE_FLAG_SCALING_MANUAL only. */
 BEAGLE_GPU_TEMPLATE
 class BeagleGPUFusedImpl : public BeagleGPUImpl<Real> {
@@ -43,9 +43,9 @@ private:
     static const int kOpTableWords = 8;   // unsigned ints per operation
 
     GPUFunction    fFused;
-    /* kernelUpPartialsFusedLevels, which runs the operations of a call by level of their forest in one launch;
-     * a call takes it when the list is wide or the patterns many (takesLevels), and otherwise the fused kernel above.
-     * BEAGLE_FUSED_LEVELS = 0 never, 1 whenever the call allows it, unset (auto) by takesLevels. */
+    /* kernelUpPartialsFusedLevels, which runs the operations of a call by level of their forest in one launch; a call takes
+     * it whenever it can, and otherwise the fused kernel above.
+     * BEAGLE_FUSED_LEVELS = 0 never, -1 when the list is wide or the patterns many (takesLevels), otherwise 1 (the default). */
     GPUFunction    fFusedLevels;
     GPUFunction    fPreLevels;          // kernelPrePartialsFusedLevels: updatePrePartials, one launch (BEAGLE_FUSED_LEVELS = 0: off)
     /* kernelEdgeDerivativesFused: calculateEdgeDerivatives' sums over the patterns, one launch for all branches

@@ -2779,3 +2779,298 @@ int beagleAccumulateBastaPartialsGrad_v5(const int instance,
         return BEAGLE_ERROR_UNIDENTIFIED_EXCEPTION;
     }
 }
+
+int beagleAllocateMtbdBuffers(const int instance,
+                              const int extinctionPointCapacity,
+                              const int tableNodeCapacity,
+                              const int operationCapacity,
+                              const double cellRateTime,
+                              const double blockRateTime,
+                              const int tableReadOrder,
+                              const int magnusOrder,
+                              const MtbdTableIndexPlan* plan) {
+    DEBUG_START_TIME();
+    DEBUG_START_ENERGY();
+    try {
+        beagle::BeagleImpl* beagleInstance = beagle::getBeagleInstance(instance);
+        if (beagleInstance == NULL)
+            return BEAGLE_ERROR_UNINITIALIZED_INSTANCE;
+        int returnValue = beagleInstance->allocateMtbdBuffers(extinctionPointCapacity, tableNodeCapacity,
+                                                              operationCapacity, cellRateTime, blockRateTime,
+                                                              tableReadOrder, magnusOrder, plan);
+        DEBUG_END_TIME();
+        DEBUG_END_ENERGY();
+        return returnValue;
+    }
+    catch (std::bad_alloc &) {
+        return BEAGLE_ERROR_OUT_OF_MEMORY;
+    }
+    catch (std::out_of_range &) {
+        return BEAGLE_ERROR_OUT_OF_RANGE;
+    }
+    catch (...) {
+        return BEAGLE_ERROR_UNIDENTIFIED_EXCEPTION;
+    }
+}
+
+int beagleUpdateMtbdTable(const int instance,
+                          const MtbdExtinctionGrid* grid,
+                          const double* pieceAges,
+                          const int* pieceSteps,
+                          const int* pieceEpochs,
+                          const double* changeTimes,
+                          const MtbdRateBuffers* rates) {
+    DEBUG_START_TIME();
+    DEBUG_START_ENERGY();
+    try {
+        beagle::BeagleImpl* beagleInstance = beagle::getBeagleInstance(instance);
+        if (beagleInstance == NULL)
+            return BEAGLE_ERROR_UNINITIALIZED_INSTANCE;
+        int returnValue = beagleInstance->updateMtbdTable(grid, pieceAges, pieceSteps, pieceEpochs, changeTimes,
+                                                          rates);
+        DEBUG_END_TIME();
+        DEBUG_END_ENERGY();
+        return returnValue;
+    }
+    catch (std::bad_alloc &) {
+        return BEAGLE_ERROR_OUT_OF_MEMORY;
+    }
+    catch (std::out_of_range &) {
+        return BEAGLE_ERROR_OUT_OF_RANGE;
+    }
+    catch (...) {
+        return BEAGLE_ERROR_UNIDENTIFIED_EXCEPTION;
+    }
+}
+
+int beagleUpdateMtbdPartials(const int instance,
+                             const MtbdOperation* operations,
+                             int operationCount,
+                             const double* opAges,
+                             const MtbdRateBuffers* rates) {
+    DEBUG_START_TIME();
+    DEBUG_START_ENERGY();
+    try {
+        beagle::BeagleImpl* beagleInstance = beagle::getBeagleInstance(instance);
+        if (beagleInstance == NULL)
+            return BEAGLE_ERROR_UNINITIALIZED_INSTANCE;
+        int returnValue = beagleInstance->updateMtbdPartials((const int*) operations, operationCount, opAges,
+                                                             rates);
+        DEBUG_END_TIME();
+        DEBUG_END_ENERGY();
+        return returnValue;
+    }
+    catch (std::bad_alloc &) {
+        return BEAGLE_ERROR_OUT_OF_MEMORY;
+    }
+    catch (std::out_of_range &) {
+        return BEAGLE_ERROR_OUT_OF_RANGE;
+    }
+    catch (...) {
+        return BEAGLE_ERROR_UNIDENTIFIED_EXCEPTION;
+    }
+}
+
+int beagleUpdateMtbdPartialsIncremental(const int instance,
+                                        const MtbdOperation* operations,
+                                        int operationCount,
+                                        const double* opAges,
+                                        const MtbdTreeOperation* trees,
+                                        int treeCount,
+                                        const double* treeAges,
+                                        const int* nodeRows,
+                                        const MtbdRateBuffers* rates,
+                                        double* outTreeLogLikelihoods) {
+    DEBUG_START_TIME();
+    DEBUG_START_ENERGY();
+    try {
+        beagle::BeagleImpl* beagleInstance = beagle::getBeagleInstance(instance);
+        if (beagleInstance == NULL)
+            return BEAGLE_ERROR_UNINITIALIZED_INSTANCE;
+        int returnValue = beagleInstance->updateMtbdPartialsIncremental((const int*) operations, operationCount,
+                                                                        opAges, (const int*) trees, treeCount,
+                                                                        treeAges, nodeRows, rates,
+                                                                        outTreeLogLikelihoods);
+        DEBUG_END_TIME();
+        DEBUG_END_ENERGY();
+        return returnValue;
+    }
+    catch (std::bad_alloc &) {
+        return BEAGLE_ERROR_OUT_OF_MEMORY;
+    }
+    catch (std::out_of_range &) {
+        return BEAGLE_ERROR_OUT_OF_RANGE;
+    }
+    catch (...) {
+        return BEAGLE_ERROR_UNIDENTIFIED_EXCEPTION;
+    }
+}
+
+int beagleAccumulateMtbdPartials(const int instance,
+                                 const MtbdOperation* operations,
+                                 int operationCount,
+                                 const MtbdTreeOperation* trees,
+                                 int treeCount,
+                                 const double* treeAges,
+                                 const MtbdRateBuffers* rates,
+                                 double* outTreeLogLikelihoods) {
+    DEBUG_START_TIME();
+    DEBUG_START_ENERGY();
+    try {
+        beagle::BeagleImpl* beagleInstance = beagle::getBeagleInstance(instance);
+        if (beagleInstance == NULL)
+            return BEAGLE_ERROR_UNINITIALIZED_INSTANCE;
+        int returnValue = beagleInstance->accumulateMtbdPartials((const int*) operations, operationCount,
+                                                                 (const int*) trees, treeCount, treeAges, rates,
+                                                                 outTreeLogLikelihoods);
+        DEBUG_END_TIME();
+        DEBUG_END_ENERGY();
+        return returnValue;
+    }
+    catch (std::bad_alloc &) {
+        return BEAGLE_ERROR_OUT_OF_MEMORY;
+    }
+    catch (std::out_of_range &) {
+        return BEAGLE_ERROR_OUT_OF_RANGE;
+    }
+    catch (...) {
+        return BEAGLE_ERROR_UNIDENTIFIED_EXCEPTION;
+    }
+}
+
+int beagleAccumulateMtbdPartialsGrad(const int instance,
+                                     const MtbdOperation* operations,
+                                     int operationCount,
+                                     const MtbdTreeOperation* trees,
+                                     int treeCount,
+                                     const double* treeAges,
+                                     const MtbdRateBuffers* rates,
+                                     int partialAdjointBufferBase,
+                                     int matrixAdjointBufferBase,
+                                     double* treeRateGradients) {
+    DEBUG_START_TIME();
+    DEBUG_START_ENERGY();
+    try {
+        beagle::BeagleImpl* beagleInstance = beagle::getBeagleInstance(instance);
+        if (beagleInstance == NULL)
+            return BEAGLE_ERROR_UNINITIALIZED_INSTANCE;
+        int returnValue = beagleInstance->accumulateMtbdPartialsGrad((const int*) operations, operationCount,
+                                                                     (const int*) trees, treeCount, treeAges, rates,
+                                                                     partialAdjointBufferBase,
+                                                                     matrixAdjointBufferBase,
+                                                                     treeRateGradients);
+        DEBUG_END_TIME();
+        DEBUG_END_ENERGY();
+        return returnValue;
+    }
+    catch (std::bad_alloc &) {
+        return BEAGLE_ERROR_OUT_OF_MEMORY;
+    }
+    catch (std::out_of_range &) {
+        return BEAGLE_ERROR_OUT_OF_RANGE;
+    }
+    catch (...) {
+        return BEAGLE_ERROR_UNIDENTIFIED_EXCEPTION;
+    }
+}
+
+int beagleUpdateMtbdFlowCellsGrad(const int instance,
+                                  const MtbdRateBuffers* rates,
+                                  int matrixAdjointBufferBase,
+                                  double* rateGradient) {
+    DEBUG_START_TIME();
+    DEBUG_START_ENERGY();
+    try {
+        beagle::BeagleImpl* beagleInstance = beagle::getBeagleInstance(instance);
+        if (beagleInstance == NULL)
+            return BEAGLE_ERROR_UNINITIALIZED_INSTANCE;
+        int returnValue = beagleInstance->updateMtbdFlowCellsGrad(rates, matrixAdjointBufferBase, rateGradient);
+        DEBUG_END_TIME();
+        DEBUG_END_ENERGY();
+        return returnValue;
+    }
+    catch (std::bad_alloc &) {
+        return BEAGLE_ERROR_OUT_OF_MEMORY;
+    }
+    catch (std::out_of_range &) {
+        return BEAGLE_ERROR_OUT_OF_RANGE;
+    }
+    catch (...) {
+        return BEAGLE_ERROR_UNIDENTIFIED_EXCEPTION;
+    }
+}
+
+int beagleUpdateMtbdExtinctionGrad(const int instance,
+                                   const MtbdRateBuffers* rates,
+                                   double* rateGradient) {
+    DEBUG_START_TIME();
+    DEBUG_START_ENERGY();
+    try {
+        beagle::BeagleImpl* beagleInstance = beagle::getBeagleInstance(instance);
+        if (beagleInstance == NULL)
+            return BEAGLE_ERROR_UNINITIALIZED_INSTANCE;
+        int returnValue = beagleInstance->updateMtbdExtinctionGrad(rates, rateGradient);
+        DEBUG_END_TIME();
+        DEBUG_END_ENERGY();
+        return returnValue;
+    }
+    catch (std::bad_alloc &) {
+        return BEAGLE_ERROR_OUT_OF_MEMORY;
+    }
+    catch (std::out_of_range &) {
+        return BEAGLE_ERROR_OUT_OF_RANGE;
+    }
+    catch (...) {
+        return BEAGLE_ERROR_UNIDENTIFIED_EXCEPTION;
+    }
+}
+
+int beagleGetMtbdBuffer(const int instance,
+                        const int bufferIndex,
+                        double* out) {
+    DEBUG_START_TIME();
+    DEBUG_START_ENERGY();
+    try {
+        beagle::BeagleImpl* beagleInstance = beagle::getBeagleInstance(instance);
+        if (beagleInstance == NULL)
+            return BEAGLE_ERROR_UNINITIALIZED_INSTANCE;
+        int returnValue = beagleInstance->getMtbdBuffer(bufferIndex, out);
+        DEBUG_END_TIME();
+        DEBUG_END_ENERGY();
+        return returnValue;
+    }
+    catch (std::bad_alloc &) {
+        return BEAGLE_ERROR_OUT_OF_MEMORY;
+    }
+    catch (std::out_of_range &) {
+        return BEAGLE_ERROR_OUT_OF_RANGE;
+    }
+    catch (...) {
+        return BEAGLE_ERROR_UNIDENTIFIED_EXCEPTION;
+    }
+}
+
+int beagleSetMtbdBuffer(const int instance,
+                        const int bufferIndex,
+                        const double* in) {
+    DEBUG_START_TIME();
+    DEBUG_START_ENERGY();
+    try {
+        beagle::BeagleImpl* beagleInstance = beagle::getBeagleInstance(instance);
+        if (beagleInstance == NULL)
+            return BEAGLE_ERROR_UNINITIALIZED_INSTANCE;
+        int returnValue = beagleInstance->setMtbdBuffer(bufferIndex, in);
+        DEBUG_END_TIME();
+        DEBUG_END_ENERGY();
+        return returnValue;
+    }
+    catch (std::bad_alloc &) {
+        return BEAGLE_ERROR_OUT_OF_MEMORY;
+    }
+    catch (std::out_of_range &) {
+        return BEAGLE_ERROR_OUT_OF_RANGE;
+    }
+    catch (...) {
+        return BEAGLE_ERROR_UNIDENTIFIED_EXCEPTION;
+    }
+}

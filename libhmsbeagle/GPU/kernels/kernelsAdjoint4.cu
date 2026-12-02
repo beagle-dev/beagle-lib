@@ -367,7 +367,9 @@ kernelAdjointMerged4(
         KW_GLOBAL_VAR REAL* KW_RESTRICT gradientOrigin,
         KW_GLOBAL_VAR unsigned int* KW_RESTRICT adjointQueue,
         int totalPatterns,
-        int patternCount) { /* the padded rows' stride; the patterns summed (the padding has no weights) */
+        int patternCount,
+        int partialsStride,
+        int statesStride) { /* the padded rows' stride; the patterns summed (the padding has no weights) */
 
     const int tid    = KW_LOCAL_ID_0;
     const int cat    = KW_GROUP_ID_0;
@@ -379,9 +381,9 @@ kernelAdjointMerged4(
 
     KW_GLOBAL_VAR REAL* perSiteLikelihoods = siteLogLkOrigin + rec[9];   // this branch's row (rescaled or not)
 
-    KW_GLOBAL_VAR REAL* prePartials  = partialsOrigin + rec[0];
-    KW_GLOBAL_VAR REAL* postPartials = partialsOrigin + rec[1];
-    KW_GLOBAL_VAR int*  tipStates    = statesOrigin    + rec[1];
+    KW_GLOBAL_VAR REAL* prePartials  = partialsOrigin + POOL_SLOT(rec[0], partialsStride);
+    KW_GLOBAL_VAR REAL* postPartials = partialsOrigin + POOL_SLOT(rec[1], partialsStride);
+    KW_GLOBAL_VAR int*  tipStates    = statesOrigin    + POOL_SLOT(rec[1], statesStride);
     KW_GLOBAL_VAR REAL* evecT        = evecTOrigin     + rec[3];
     KW_GLOBAL_VAR REAL* ievc         = ievcOrigin      + rec[4];
     KW_GLOBAL_VAR REAL* eigenValues  = evalOrigin      + rec[5];
