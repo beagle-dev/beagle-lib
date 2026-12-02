@@ -1626,7 +1626,9 @@ BEAGLE_DLLEXPORT int beagleCalculateAdjointDerivative(
  *         BEAGLE_ERROR_NO_IMPLEMENTATION     spectral instances; GPU instances (see above)
  *         BEAGLE_ERROR_OUT_OF_MEMORY
  *         BEAGLE_ERROR_FLOATING_POINT        a local likelihood underflowed or an output is not finite (outputs written)
- *         Outputs are written only on BEAGLE_SUCCESS or BEAGLE_ERROR_FLOATING_POINT.
+ *         Outputs are written only on BEAGLE_SUCCESS or BEAGLE_ERROR_FLOATING_POINT. Exception: a GPU device lost
+ *         while H is copied out may leave outHessian partly written (the call then returns
+ *         BEAGLE_ERROR_OUT_OF_MEMORY or BEAGLE_ERROR_GENERAL).
  */
 BEAGLE_DLLEXPORT int beagleCalculateEdgeHessian(int instance,
                                                 const int* postBufferIndices,

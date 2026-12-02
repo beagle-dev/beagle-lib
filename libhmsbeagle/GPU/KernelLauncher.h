@@ -93,8 +93,9 @@ private:
     GPUFunction fAdjointMerged4;
     // the edge Hessian (kernelsAll.cu; double-precision CUDA modules), 0 where the module lacks them
     GPUFunction fHessianZero, fHessianBranch, fHessianBranchSites, fHessianSlotSums, fHessianNode,
-                fHessianChildDots, fHessianWalk, fHessianGemm, fHessianOuter, fHessianBeta;
-    GPUFunction fHessianChain4, fHessianChainReduce; // the 4-state module only; 0 elsewhere
+                fHessianChildDots, fHessianWalk, fHessianGemm, fHessianOuter, fHessianBeta, fHessianAssemble;
+    GPUFunction fHessianChain, fHessianChainReduce; // modules of 4, 16 and 32 padded states only; 0 elsewhere
+    bool kHessianChainX;                            // fHessianChain is kernelHessianChainX
     /* the rescaled branches' site log likelihoods for either merged adjoint kernel */
     GPUFunction fAdjointScaledSiteLogLk;
     GPUFunction fStatesPartialsByPatternBlockCoherentMulti;
@@ -790,16 +791,19 @@ public:
     void HessianWalk(GPUPtr G, GPUPtr NV, GPUPtr A, GPUPtr matrices, GPUPtr rec, unsigned int hs0, unsigned int hs1,
                      unsigned int first, unsigned int walkers, unsigned int R, unsigned int Cp, unsigned int S,
                      unsigned int m);
-    // the chained walk; only when hasHessianChain4()
-    bool hasHessianChain4() const { return fHessianChain4 != 0 && fHessianChainReduce != 0; }
-    void HessianChain4(GPUPtr G, GPUPtr NV, GPUPtr A, GPUPtr matrices, GPUPtr tiles, GPUPtr steps, GPUPtr table,
-                       unsigned int first, unsigned int count, unsigned int Z, unsigned int R, unsigned int Cp,
-                       unsigned int m);
-    void HessianChainReduce(GPUPtr A, GPUPtr tiles, GPUPtr steps, GPUPtr table, unsigned int first,
-                            unsigned int count, unsigned int Z, unsigned int m);
+    // the chained walk (kernelHessianChain4, or kernelHessianChainX at 16 and 32 padded states); only when
+    // hasHessianChain(). hessianChainChunks: the row chunks of a pass of Cp patterns, which bound its split count Z
+    bool hasHessianChain() const { return fHessianChain != 0 && fHessianChainReduce != 0; }
+    unsigned int hessianChainChunks(unsigned int K, unsigned int Cp) const;
+    void HessianChain(GPUPtr G, GPUPtr NV, GPUPtr A, GPUPtr matrices, GPUPtr tiles, GPUPtr steps, GPUPtr table,
+                      GPUPtr lightTable, unsigned int first, unsigned int count, unsigned int Z, unsigned int R,
+                      unsigned int Cp, unsigned int S, unsigned int m);
+    void HessianChainReduce(GPUPtr A, GPUPtr tiles, GPUPtr steps, GPUPtr table, GPUPtr lightTable,
+                            unsigned int first, unsigned int count, unsigned int Z, unsigned int m);
     void HessianGemm(GPUPtr G, GPUPtr NV, GPUPtr A, GPUPtr rec, unsigned int first, unsigned int tiles,
                      unsigned int R, unsigned int m);
     void HessianOuter(GPUPtr gW, GPUPtr gS, GPUPtr A, unsigned int Cp, unsigned int m);
+    void HessianAssemble(GPUPtr H, GPUPtr A, GPUPtr Dg, GPUPtr slotOf, GPUPtr flags, unsigned int m);
 
 	void MultipleNodeSiteReduction(GPUPtr outSiteValues,
 								   GPUPtr inSiteValues,

@@ -839,12 +839,17 @@ enum BeagleDeviceImplementationCodes {
                           // root), P_c offset
 #define HESSIAN_GREC  5   // per Gemm tile: i0, ni, j0, nj, node k
 #define HESSIAN_NV    7   // vectors per node: f1, f2, w, eta1, eta2, xi1, xi2 (kernelsAll.cu)
-#define HESSIAN_CHAIN_WALKERS 8  // walkers per block of the chained walk (kernelHessianChain4)
-#define HESSIAN_SREC  8   // per step of a chain segment: c, node of c, child1 of c, P_c offset, node of k = parent(c),
-                          // side of c in k, other child of k, k slot (HESSIAN_ROOT at the root)
-#define HESSIAN_TREC  (5 + HESSIAN_CHAIN_WALKERS) // per chain tile: first step record, deepest start, first walker,
-                          // walker count, its first row of the launch's split table, then each walker's first step
-                          // (index into the segment, counted from its top)
+#define HESSIAN_CHAIN_WALKERS 8  // walkers per block of the chained walk (kernelHessianChain4, kernelHessianChainX)
+#define HESSIAN_CHAINX_ROWS (HESSIAN_BLOCK / HESSIAN_CHAIN_WALKERS) // rows per chunk of kernelHessianChainX
+#define HESSIAN_SREC  10  // per step of a chain segment: c, node of c, child1 of c, P_c offset, node of k = parent(c),
+                          // side of c in k, other child of k, k slot (HESSIAN_ROOT at the root), then the first light
+                          // walker and the light walker count (0: none; the heavy step of a light-wide k only)
+#define HESSIAN_TSTART 6  // the chain tile record's field of its first walker's first step
+#define HESSIAN_TREC  (HESSIAN_TSTART + HESSIAN_CHAIN_WALKERS) // per chain tile: first step record, deepest start,
+                          // first walker, walker count, its first row of the launch's split table, its index in the
+                          // launch's light table (HESSIAN_NONE: no light sides), then each walker's first step (index
+                          // into the segment, counted from its top)
+#define HESSIAN_LIGHT 8   // light sides: a wide node whose smaller child has at most this many walkers
 #define HESSIAN_CHAIN_TABLE_BYTES ((size_t) 256 << 20) // the chained walk's split tables, at most
 
 typedef struct Dim3Int Dim3Int;
