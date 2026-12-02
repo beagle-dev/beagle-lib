@@ -164,6 +164,8 @@ private:
     GPUPtr dScalingFactorsOrigin; // the pool behind dScalingFactors; 0 with CUDA dynamic scaling (one buffer each)
     int kScalePoolCapacity;          // slots in that pool, with the zero buffer of raw scalers; 0 while there is none
     unsigned int kScaleBufferStride; // elements between consecutive scale buffers in that pool
+    // AUTO scaling's stored exponents: AUTO_SCALE_EXPONENT of the kernels (GPUImplDefs.h), 16 bits in double precision
+    static size_t autoScaleExponentSize() { return sizeof(Real) == sizeof(double) ? sizeof(short) : sizeof(signed char); }
     GPUPtr scalingFactorsOrigin() const { // what kernels offset by scale index
         return dScalingFactorsOrigin != (GPUPtr)NULL ? dScalingFactorsOrigin : dScalingFactors[0];
     }

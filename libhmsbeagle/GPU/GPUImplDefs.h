@@ -93,6 +93,9 @@ enum BeagleDeviceImplementationCodes {
     #define SCALING_EXPONENT_THRESHOLD 200 // TODO: find optimal value for SCALING_EXPONENT_THRESHOLD
     #define SCALING_THRESHOLD_LOWER 6.22301528e-61 // TODO: find optimal value for SCALING_THRESHOLD
     #define SCALING_THRESHOLD_UPPER 1.60693804e60 // TODO: find optimal value for SCALING_THRESHOLD
+    // AUTO scaling's stored exponents (one per pattern and category): a row is rescaled only past
+    // SCALING_EXPONENT_THRESHOLD, so its exponent is at least 200 in magnitude and needs 16 bits (as on the CPU)
+    #define AUTO_SCALE_EXPONENT short
     #define BASTA_ANCHOR_TRIGGER ((REAL) 700.0)
     #define BASTA_ANCHOR_RELEASE ((REAL) 560.0)
 #else
@@ -104,6 +107,7 @@ enum BeagleDeviceImplementationCodes {
     #define SCALING_EXPONENT_THRESHOLD 20 // TODO: find optimal value for SCALING_EXPONENT_THRESHOLD
     #define SCALING_THRESHOLD_LOWER 9.53674316e-7 // TODO: find optimal value for SCALING_THRESHOLD
     #define SCALING_THRESHOLD_UPPER 1048576 // TODO: find optimal value for SCALING_THRESHOLD
+    #define AUTO_SCALE_EXPONENT signed char // AUTO scaling's stored exponents, within -149..128
     #define BASTA_ANCHOR_TRIGGER ((REAL) 80.0)
     #define BASTA_ANCHOR_RELEASE ((REAL) 64.0)
 #endif
@@ -827,7 +831,9 @@ enum BeagleDeviceImplementationCodes {
 #define HESSIAN_TILE  16           // the tile edge of Gemm and Outer
 #define HESSIAN_ROOT  0xFFFFFFFFu  // a node record's slot at the root
 #define HESSIAN_BREC  5   // per slot: post pool slot (states slot if compact), compact, pre slot, P offset, Q offset
-#define HESSIAN_NREC  6   // per node: k slot (HESSIAN_ROOT at the root), c1, c2, q slot, post slot of k, unused
+#define HESSIAN_NREC  6   // per node: k slot (HESSIAN_ROOT at the root), c1, c2, q slot, post slot of k, AUTO scale
+                          // buffer of k (HESSIAN_NONE: none)
+#define HESSIAN_NONE  0xFFFFFFFFu
 #define HESSIAN_HREC  10  // per half-step (k, c): first walker (a running count), lo = begin(c), c, child1 of c,
                           // node of c, node of k, side of c in k (0 or 1), other child, k slot (HESSIAN_ROOT at the
                           // root), P_c offset

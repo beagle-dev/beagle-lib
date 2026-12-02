@@ -1351,7 +1351,7 @@ void contractTests(const std::vector<ImplSpec>& impls) {
 // hessiantest --gpu N: the GPU edge Hessian on resource N (GPU_HESSIAN_PROPOSAL.md). Where the GPU computes it (the
 // double-precision CUDA modules), every contract case expects the CPU's code; elsewhere every call refuses with
 // NO_IMPLEMENTATION before reading an argument. Outputs must be untouched after an error. Also: unset
-// BEAGLE_HESSIAN_GPU, single precision, AUTO scaling with K > 1 and degree-2 nodes refuse; an unset category-weights
+// BEAGLE_HESSIAN_GPU, single precision and degree-2 nodes refuse; an unset category-weights
 // index is OUT_OF_RANGE; at padded S > 4 the MANUAL transpose convention (each operation names the transposed copy of
 // its own branch's P) is accepted under MANUAL and refused under AUTO. gpuAccuracyTests then compares H and the
 // gradient with the CPU's on the same problems. gpuContractTests returns false if no double-precision GPU instance can
@@ -1414,18 +1414,16 @@ bool gpuContractTests(int resource) {
         setBudget("BEAGLE_HESSIAN_GPU_PASS_BYTES", 0);
         beagleFinalizeInstance(x.inst);
     }
-    // instance-level refusals: single precision; AUTO scaling with K > 1 (P4 makes it exact). Not evaluated: the
-    // refusal comes before any argument is read
+    // instance-level refusal: single precision. Not evaluated: the refusal comes before any argument is read
     {
         const ProblemSpec ps{4, 8, 9, 2, false, false, false, 1.0, 8810u, 0, false};
         const Problem pr = makeProblem(ps);
         ImplSpec single = gpuDouble; single.single = true;
-        for (int c = 0; c < 2; ++c) {
-            Run x; RunSpec rs; rs.mode = c == 0 ? M_NONE : M_AUTO;
-            if (setup(x, pr, c == 0 ? single : gpuDouble, rs, ps.seed).empty()) {
-                ++gRuns; ++gFailures; printf("gpu contract: no %s instance\n", c == 0 ? "single-precision" : "AUTO"); continue; }
-            hessian(x, preOps(x, false), 0, c == 0 ? "single precision refuses" : "AUTO scaling with K = 2 refuses",
-                    BEAGLE_ERROR_NO_IMPLEMENTATION);
+        Run x; RunSpec rs; rs.mode = M_NONE;
+        if (setup(x, pr, single, rs, ps.seed).empty()) {
+            ++gRuns; ++gFailures; printf("gpu contract: no single-precision instance\n");
+        } else {
+            hessian(x, preOps(x, false), 0, "single precision refuses", BEAGLE_ERROR_NO_IMPLEMENTATION);
             beagleFinalizeInstance(x.inst);
         }
     }
@@ -1479,13 +1477,15 @@ bool gpuContractTests(int resource) {
 // and scaling modes: relative differences of at most 1e-11 (H, scaled by max |H|) and 1e-12 (gradient, scaled by
 // max |g|); bitwise symmetric; a second identical call bitwise equal; forced passes (BEAGLE_HESSIAN_GPU_PASS_BYTES)
 // within 1e-12 of one pass. S > 4 runs use PREORDER_TRANSPOSE_AUTO, as BEAST does, plus MANUAL runs with transposed
-// copies. Known GPU bugs are avoided (GPU_HESSIAN_PROPOSAL decision 3): no ALWAYS or AUTO scaling, no LOG reuse
+// copies. AUTO runs (P4) also compare the log likelihood, which needs the GPU's 16-bit AUTO exponents. Known GPU
+// bugs are avoided (GPU_HESSIAN_PROPOSAL decision 3): no ALWAYS scaling, no LOG reuse
 // BeagleGPUImpl::calcEdgeHessianDevice's bytes per pattern, for a pass budget of a given number of patterns
 size_t gpuBytesPerPattern(int S, int N, int K) {
     int SP = 4;
     if (S > 4) for (int p : {16, 32, 48, 64, 80, 128, 192, 256}) if (p >= S) { SP = p; break; }
     const size_t m = 2 * (size_t) N - 2, nodes = N;
-    return sizeof(double) * (size_t) K * SP * (3 * m + 7 * nodes) + sizeof(double) * (3 * m * K + 3 * m);
+    return sizeof(double) * (size_t) K * SP * (3 * m + 7 * nodes) + sizeof(double) * (3 * m * K + 3 * m) +
+           sizeof(int) * m * K;
 }
 
 void gpuAccuracyTests(int resource) {
@@ -1512,6 +1512,15 @@ void gpuAccuracyTests(int resource) {
         {"lad600 S=4 K=1 RAW+pre",  4, 600,   2, 1, true,  false, false, 0.25, M_RAW,  true,  0},
         {"rnd300 S=4 K=4 C=17",     4, 300,  17, 4, false, false, false, 1.0,  M_RAW,  true,  0},
         {"rnd300 S=4 K=1 C=17",     4, 300,  17, 1, false, false, false, 1.0,  M_RAW,  true,  0},
+        // AUTO scaling (P4): each (pattern, category) keeps its own exponents, which the Hessian aligns. Random trees:
+        // AUTO rescales only nodes whose children both hold partials, which a ladder of compact tips never has
+        {"rnd200 S=4 K=4 AUTO",     4, 200, 300, 4, false, false, false, 1.0,  M_AUTO, false, 0},
+        {"rnd200 S=4 K=1 AUTO",     4, 200, 300, 1, false, false, false, 1.0,  M_AUTO, false, 0},
+        {"rnd200 S=4 K=3 AUTO cplx",4, 200,  57, 3, false, true,  false, 1.0,  M_AUTO, false, 0},
+        {"rnd400 S=4 K=2 AUTO long",4, 400,  64, 2, false, false, false, 2.0,  M_AUTO, false, 0},
+        {"rnd60 S=4 K=4 AUTO tiny", 4,  60,  29, 4, false, false, true,  1.0,  M_AUTO, false, 0},
+        {"rnd150 S=20 K=2 AUTO",   20, 150,  45, 2, false, false, false, 1.0,  M_AUTO, false, AUTO_T},
+        {"rnd100 S=61 K=4 AUTO",   61, 100,  17, 4, false, false, false, 1.0,  M_AUTO, false, AUTO_T},
     };
     const ImplSpec cpuDouble{"CPU-Double", 4, BEAGLE_FLAG_VECTOR_NONE, false};
     setHessianGpu(true);
@@ -1531,8 +1540,19 @@ void gpuAccuracyTests(int resource) {
         if (xg.inst < 0 || setup(xc, pr, cs, rs, ps.seed).empty()) {
             ++gFailures; printf("gpu accuracy %-26s no instance  FAIL\n", c.name); continue;
         }
-        fullEvaluate(xc, pr.tree.length);
-        fullEvaluate(xg, pr.tree.length);
+        const double lc = fullEvaluate(xc, pr.tree.length).logL;
+        const int errorsBeforeGpu = gBeagleErrors;
+        const double lg = fullEvaluate(xg, pr.tree.length).logL;
+        const double eL = std::fabs(lg - lc) / std::max(1.0, std::fabs(lc));
+        if (c.mode == M_AUTO && c.S > 4 && !std::isfinite(lg) && xg.impl.compare(0, 4, "CUDA") == 0) {
+            // a known GPU bug (decision 3): CUDA's AUTO partials above 4 states are NaN once a node's children both
+            // hold partials; the Hessian refuses them (GENERAL, from its residual check). Runs again once fixed
+            --gRuns;
+            gBeagleErrors = errorsBeforeGpu; // the GPU evaluation's own (its root likelihood is not finite)
+            printf("gpu accuracy %-26s skipped: CUDA AUTO log likelihood is %g (known bug above 4 states)\n", c.name, lg);
+            beagleFinalizeInstance(xc.inst); beagleFinalizeInstance(xg.inst);
+            continue;
+        }
         const int B = (int) xc.branches.size(), w0 = 0;
         auto call = [&](Run& x, Vec& H, Vec& G) {
             std::vector<int> posts, pres, qs(B, x.kQ);
@@ -1556,11 +1576,12 @@ void gpuAccuracyTests(int resource) {
         const bool repeat = Hg == Hg2 && Gg == Gg2;
         const double eH = relDiff(Hg, Hc), eG = relDiff(Gg, Gc), eP = std::max(relDiff(Hp, Hg), relDiff(Gp, Gg));
         const bool ok = rcC == BEAGLE_SUCCESS && rcG == BEAGLE_SUCCESS && rcG2 == BEAGLE_SUCCESS && rcP == BEAGLE_SUCCESS &&
-                        rcR == BEAGLE_SUCCESS && eH <= 1e-11 && eG <= 1e-12 && eP <= 1e-12 && eR <= 1e-13 && sym && repeat;
+                        rcR == BEAGLE_SUCCESS && eH <= 1e-11 && eG <= 1e-12 && eP <= 1e-12 && eR <= 1e-13 && sym && repeat &&
+                        eL <= 1e-12;
         if (!ok) ++gFailures;
         if (!ok || gVerbose)
-            printf("gpu accuracy %-26s m=%3d rc %d/%d/%d/%d/%d  H %.2g  grad %.2g  passes %.2g  reference %.2g  %s%s%s\n",
-                   c.name, B, rcC, rcG, rcG2, rcP, rcR, eH, eG, eP, eR, sym ? "symmetric" : "NOT symmetric",
+            printf("gpu accuracy %-26s m=%3d rc %d/%d/%d/%d/%d  logL %.2g  H %.2g  grad %.2g  passes %.2g  reference %.2g  %s%s%s\n",
+                   c.name, B, rcC, rcG, rcG2, rcP, rcR, eL, eH, eG, eP, eR, sym ? "symmetric" : "NOT symmetric",
                    repeat ? "" : ", repeat differs", ok ? "" : "  FAIL");
         beagleFinalizeInstance(xc.inst);
         beagleFinalizeInstance(xg.inst);

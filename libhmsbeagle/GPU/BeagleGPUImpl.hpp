@@ -1312,8 +1312,8 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::createInstance(int tipCount,
     if (kScaleBufferCount > 0) {
         if (kFlags & BEAGLE_FLAG_SCALING_AUTO) {
             dScalingFactors = (GPUPtr*) malloc(sizeof(GPUPtr) * kScaleBufferCount);
-            ptrIncrement = gpu->AlignMemOffset(kScaleBufferSize * sizeof(signed char)); // TODO: char won't work for double-precision
-            kScaleBufferStride = ptrIncrement / sizeof(signed char);
+            ptrIncrement = gpu->AlignMemOffset(kScaleBufferSize * autoScaleExponentSize());
+            kScaleBufferStride = ptrIncrement / autoScaleExponentSize();
             dScalingFactorsOrigin =  gpu->AllocateMemory(ptrIncrement * kScaleBufferCount);
             kScalePoolCapacity = kScaleBufferCount;
             for (int i=0; i < kScaleBufferCount; i++)
@@ -1729,7 +1729,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::growBufferCounts(int partialsBufferCount,
     const size_t matrixStride = kIndexOffsetMat * sizeof(Real);
     const long long matrixSlots = (long long) newMatrix + kExtraMatrixCount; // 64 bits until checked below
     const int oldMatrixLength = std::max(kMatrixCount + kExtraMatrixCount, kMatrixPoolCapacity);
-    const size_t scaleElementSize = autoScaling ? sizeof(signed char) : sizeof(Real); // as at creation
+    const size_t scaleElementSize = autoScaling ? autoScaleExponentSize() : sizeof(Real); // as at creation
     const size_t scaleStride = (kScaleBufferStride != 0 ? kScaleBufferStride * scaleElementSize :
                                 gpu->AlignMemOffset(kScaleBufferSize * scaleElementSize));
     const long long scaleSlots = autoScaling ? (long long) newScale :
@@ -10585,7 +10585,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calculateEdgeHessian(const int* postBuffe
     const char* enabled = getenv("BEAGLE_HESSIAN_GPU"); // read on every call; unset or "0" refuses
     // supportsHessian last: it loads the kernels at the first call (on OpenCL, by building their program)
     if (enabled == NULL || enabled[0] == '\0' || strcmp(enabled, "0") == 0 || denseMatricesOnDemand() ||
-        sizeof(Real) != sizeof(double) || ((kFlags & BEAGLE_FLAG_SCALING_AUTO) && kCategoryCount > 1) ||
+        sizeof(Real) != sizeof(double) ||
         !kernels->supportsHessian())
         return BEAGLE_ERROR_NO_IMPLEMENTATION;
 
@@ -10662,6 +10662,9 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calcEdgeHessianDevice(const HessianTopolo
     const int rootHt = 1 + std::max(ht[rc1], ht[rc2]);
 
     // records: slots, nodes, and per height of k its half-steps (k, c) with walkers and its Gemm tiles
+    // AUTO scaling (P4 of GPU_HESSIAN_PROPOSAL): each (pattern, category) has its own exponents, so the sums over
+    // categories are aligned per slot (kernelHessianBeta); AUTO instances always have scale buffers
+    const bool useBeta = (kFlags & BEAGLE_FLAG_SCALING_AUTO) && kScaleBufferCount > 0;
     std::vector<uint> recB((size_t) m * HESSIAN_BREC), recN((size_t) nNodes * HESSIAN_NREC, 0);
     for (int x = 0; x < m; x++) {
         uint* r = &recB[(size_t) x * HESSIAN_BREC];
@@ -10680,6 +10683,10 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calcEdgeHessianDevice(const HessianTopolo
         r[2] = root ? rc2 : t.child2[k];
         r[3] = hPartialsSlots[root ? t.rootPre : t.pre[k]];
         r[4] = root ? 0 : hPartialsSlots[t.post[k]];
+        // AUTO: the scale buffer holding k's stored exponents, when k's last post-order operation wrote them
+        const int sIndex = root ? -1 : t.post[k] - kTipCount;
+        r[5] = (useBeta && sIndex >= 0 && sIndex < (int) hActiveScalingFactors.size() && hActiveScalingFactors[sIndex])
+               ? (uint) sIndex : HESSIAN_NONE;
     }
     std::vector<std::vector<uint> > levelHs(rootHt + 1), levelTiles(rootHt + 1);
     auto addNode = [&](int kNode, int kSlot, int c1, int c2, int level) {
@@ -10810,7 +10817,8 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calcEdgeHessianDevice(const HessianTopolo
     // the pass size: depends only on the problem; BEAGLE_HESSIAN_GPU_PASS_BYTES overrides the budget
     const size_t vecBytes = sizeof(double) * (size_t) K * SP;
     const size_t bytesPerPattern = vecBytes * (3 * (size_t) m + HESSIAN_NV * (size_t) nNodes) +
-                                   sizeof(double) * (3 * (size_t) m * K + 3 * (size_t) m);
+                                   sizeof(double) * (3 * (size_t) m * K + 3 * (size_t) m) +
+                                   sizeof(int) * (size_t) m * K; // beta (allocated under AUTO only)
     size_t budget = std::max((size_t) 1 << 30, 16 * bytesPerPattern);
     if (const char* env = getenv("BEAGLE_HESSIAN_GPU_PASS_BYTES")) {
         const unsigned long long v = strtoull(env, NULL, 10);
@@ -10847,6 +10855,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calcEdgeHessianDevice(const HessianTopolo
     const GPUPtr dgS = alloc(sizeof(double) * (size_t) m * Cb), dgW = alloc(sizeof(double) * (size_t) m * Cb);
     const GPUPtr dhS = alloc(sizeof(double) * (size_t) m * Cb);
     const GPUPtr dNV = alloc(vec * HESSIAN_NV * nNodes);
+    const GPUPtr dBeta = useBeta ? alloc(sizeof(int) * (size_t) m * K * Cb) : (GPUPtr) 0;
     const GPUPtr dRecB = alloc(sizeof(uint) * recB.size()), dRecN = alloc(sizeof(uint) * recN.size());
     const GPUPtr dRecH = alloc(sizeof(uint) * recH.size()), dRecG = alloc(sizeof(uint) * recG.size());
     const GPUPtr dRecS = alloc(sizeof(uint) * recS.size()), dRecT = alloc(sizeof(uint) * recT.size());
@@ -10887,10 +10896,14 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calcEdgeHessianDevice(const HessianTopolo
         const uint Cp = (uint) std::min<size_t>(Cb, (size_t) (C - p0)), R = (uint) K * Cp;
         kernels->HessianBranch(dG, dZ, dS, dRowSc, dPartialsOrigin, dStatesOrigin, dMatricesOrigin, dRecB, m, R, Cp,
                                p0, kPaddedPatternCount, S, qLikeP);
-        kernels->HessianBranchSites(dRowSc, dgS, dgW, dhS, catW, dPatternWeights, dFlags, m, R, Cp, p0, K);
+        const GPUPtr beta = useBeta ? dBeta : dFlags, scales = useBeta ? scalingFactorsOrigin() : dFlags; // or unread
+        if (useBeta)
+            kernels->HessianBeta(dBeta, scales, dRecN, nNodes, R, Cp, p0, kPaddedPatternCount, kScaleBufferStride);
+        kernels->HessianBranchSites(dRowSc, dgS, dgW, dhS, catW, dPatternWeights, dFlags, beta, m, R, Cp, p0, K,
+                                    useBeta ? 1 : 0);
         kernels->HessianSlotSums(dDg, dgW, dhS, m, Cp, m);
-        kernels->HessianNode(dG, dZ, dS, dNV, dPartialsOrigin, catW, dPatternWeights, dFlags, dRecN, nNodes, R, Cp, p0,
-                             kPaddedPatternCount, S, K);
+        kernels->HessianNode(dG, dZ, dS, dNV, dPartialsOrigin, catW, dPatternWeights, dFlags, dRecN, beta, scales,
+                             nNodes, R, Cp, p0, kPaddedPatternCount, S, K, useBeta ? 1 : 0, kScaleBufferStride);
         if (p0 == 0) { // stale post-order partials stop the call before the sweep
             gpu->MemcpyDeviceToHost(flags, dFlags, sizeof(flags));
             BEAGLE_GPU_RETURN_IF_LOST();

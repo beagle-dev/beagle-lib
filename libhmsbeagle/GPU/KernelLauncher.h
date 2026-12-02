@@ -93,7 +93,7 @@ private:
     GPUFunction fAdjointMerged4;
     // the edge Hessian (kernelsAll.cu; double-precision CUDA modules), 0 where the module lacks them
     GPUFunction fHessianZero, fHessianBranch, fHessianBranchSites, fHessianSlotSums, fHessianNode,
-                fHessianChildDots, fHessianWalk, fHessianGemm, fHessianOuter;
+                fHessianChildDots, fHessianWalk, fHessianGemm, fHessianOuter, fHessianBeta;
     GPUFunction fHessianChain4, fHessianChainReduce; // the 4-state module only; 0 elsewhere
     /* the rescaled branches' site log likelihoods for either merged adjoint kernel */
     GPUFunction fAdjointScaledSiteLogLk;
@@ -775,12 +775,16 @@ public:
     void HessianBranch(GPUPtr G, GPUPtr Zv, GPUPtr Sv, GPUPtr rowSc, GPUPtr partials, GPUPtr states,
                        GPUPtr matrices, GPUPtr rec, unsigned int slots, unsigned int R, unsigned int Cp,
                        unsigned int p0, unsigned int PP, unsigned int S, unsigned int qLikeP);
+    void HessianBeta(GPUPtr beta, GPUPtr scales, GPUPtr rec, unsigned int nodes, unsigned int R, unsigned int Cp,
+                     unsigned int p0, unsigned int PP, unsigned int scaleStride);
     void HessianBranchSites(GPUPtr rowSc, GPUPtr gS, GPUPtr gW, GPUPtr hS, GPUPtr catW, GPUPtr patW, GPUPtr flags,
-                            unsigned int slots, unsigned int R, unsigned int Cp, unsigned int p0, unsigned int K);
+                            GPUPtr beta, unsigned int slots, unsigned int R, unsigned int Cp, unsigned int p0,
+                            unsigned int K, unsigned int useBeta);
     void HessianSlotSums(GPUPtr Dg, GPUPtr gW, GPUPtr hS, unsigned int slots, unsigned int Cp, unsigned int m);
     void HessianNode(GPUPtr G, GPUPtr Zv, GPUPtr Sv, GPUPtr NV, GPUPtr partials, GPUPtr catW, GPUPtr patW, GPUPtr flags,
-                     GPUPtr rec, unsigned int nodes, unsigned int R, unsigned int Cp, unsigned int p0,
-                     unsigned int PP, unsigned int S, unsigned int K);
+                     GPUPtr rec, GPUPtr beta, GPUPtr scales, unsigned int nodes, unsigned int R, unsigned int Cp,
+                     unsigned int p0, unsigned int PP, unsigned int S, unsigned int K, unsigned int useBeta,
+                     unsigned int scaleStride);
     void HessianChildDots(GPUPtr G, GPUPtr NV, GPUPtr A, GPUPtr rec, unsigned int nodes, unsigned int R,
                           unsigned int m);
     void HessianWalk(GPUPtr G, GPUPtr NV, GPUPtr A, GPUPtr matrices, GPUPtr rec, unsigned int hs0, unsigned int hs1,

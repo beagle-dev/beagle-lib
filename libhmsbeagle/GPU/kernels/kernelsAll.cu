@@ -2133,7 +2133,7 @@ KW_GLOBAL_KERNEL void kernelMultipleNodeSiteSquaredReduction(KW_GLOBAL_VAR REAL*
 ////////////////////////////////////////////////////////////////////////////////////////////////
 // scaling experiments kernels
 
-KW_GLOBAL_KERNEL void kernelAccumulateFactorsAutoScaling(KW_GLOBAL_VAR signed char* dScalingFactors,
+KW_GLOBAL_KERNEL void kernelAccumulateFactorsAutoScaling(KW_GLOBAL_VAR AUTO_SCALE_EXPONENT* dScalingFactors,
                                                    KW_GLOBAL_VAR unsigned int* dNodePtrQueue,
                                                    KW_GLOBAL_VAR int* rootScaling,
                                                    int nodeCount,
@@ -2143,7 +2143,7 @@ KW_GLOBAL_KERNEL void kernelAccumulateFactorsAutoScaling(KW_GLOBAL_VAR signed ch
     int index = pattern + KW_GROUP_ID_1 * patternCount;
 
     int total = 0;
-    KW_GLOBAL_VAR signed char* nodeScales;
+    KW_GLOBAL_VAR AUTO_SCALE_EXPONENT* nodeScales;
 
     int n;
     for(n = 0; n < nodeCount; n++) {
@@ -4970,9 +4970,12 @@ KW_GLOBAL_KERNEL void kernelForwardCoalescentSlab(
 // order (HessianTopology.h); nodes are the internal slots, then the root.
 //   G   per slot: the seed zdot_{x,x} = P_x u_x, then zdot_{c,x} as the sweep lifts x through its ancestors c
 //   Zv  per slot: z_x = P_x p_x;  Sv per slot: s_x = Q_x^T q_x
-//   NV  per node k, HESSIAN_NV vectors: f_{k,1} = rho_k z_c2, f_{k,2} = rho_k z_c1, w_k = omega w_cat q_k / l'_k,
+//   NV  per node k, HESSIAN_NV vectors: f_{k,1} = rho_k z_c2, f_{k,2} = rho_k z_c1, w_k = omega w_cat q_k / l'_k
+//       (under AUTO: rho_k = 2^-kappa_k per row, w_k = omega w_cat q_k rho_k / l_k, all aligned by beta),
 //       eta_{k,s} = f_{k,s} o omega w_cat s_k / l_k (case 1) and xi_{k,1} = w_k o seed_c2, xi_{k,2} = w_k o seed_c1
 //       (case 2 against the other child); f and eta at non-root nodes only
+//   beta per slot (AUTO scaling only, kernelHessianBeta): the int exponent with stored p_x . q_x = 2^-beta_x times the
+//       unscaled one in each row; the sums over a pattern's categories weight each by 2^(beta - its largest beta)
 //   A   m x m: case sums a_ij (i < j) above the diagonal, sum omega g_i g_j on and below it;  Dg: sum omega h_x, then
 //       sum omega g_x;  flags: [0] a local likelihood underflowed (FLOATING_POINT), [1] stale post-order partials
 //       (GENERAL)
@@ -4990,6 +4993,7 @@ KW_GLOBAL_KERNEL void kernelForwardCoalescentSlab(
 #define HESS_GREC HESSIAN_GREC
 #define HESS_NV HESSIAN_NV
 #define HESS_NVEC(n, v) (((size_t) (n) * HESS_NV + (v)) * R * HESS_SP) // vector v of node n
+#define HESS_NONE HESSIAN_NONE // a node record's AUTO scale buffer: none (a node whose factors AUTO did not write)
 
 KW_DEVICE_FUNC int hessBad(double x) { return !(x >= HESS_MIN_NORMAL) || isinf(x); }
 
@@ -5069,16 +5073,49 @@ KW_GLOBAL_KERNEL void kernelHessianBranch(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR R
     #undef HESS_Q
 }
 
+// AUTO scaling, per row: kappa_k of every internal node (its stored exponent, scale buffer rn[5] of the node record,
+// 0 if none) and beta of every slot. The root's children get the sum of kappa over the non-root nodes, a child c of k
+// gets beta_k - kappa_k: the nodes run from the last record before the root down, parents before their children
+KW_GLOBAL_KERNEL void kernelHessianBeta(KW_GLOBAL_VAR int* beta, KW_GLOBAL_VAR AUTO_SCALE_EXPONENT* scales, KW_GLOBAL_VAR unsigned int* rec,
+                                        int nodes, int R, int Cp, int p0, int PP, unsigned int scaleStride) {
+    const int r = KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0;
+    if (r >= R) return;
+    const size_t e = (size_t) (r / Cp) * PP + p0 + r % Cp; // the row's entry of a scale buffer
+    #define HESS_KAPPA(rn) ((rn)[5] == HESS_NONE ? 0 : (int) scales[(size_t) (rn)[5] * scaleStride + e])
+    int total = 0;
+    for (int n = 0; n < nodes - 1; n++) total += HESS_KAPPA(rec + (size_t) n * HESS_NREC);
+    KW_GLOBAL_VAR const unsigned int* rr = rec + (size_t) (nodes - 1) * HESS_NREC; // the root
+    beta[(size_t) rr[1] * R + r] = total;
+    beta[(size_t) rr[2] * R + r] = total;
+    for (int n = nodes - 2; n >= 0; n--) {
+        KW_GLOBAL_VAR const unsigned int* rn = rec + (size_t) n * HESS_NREC;
+        const int b = beta[(size_t) rn[0] * R + r] - HESS_KAPPA(rn);
+        beta[(size_t) rn[1] * R + r] = b;
+        beta[(size_t) rn[2] * R + r] = b;
+    }
+    #undef HESS_KAPPA
+}
+
+// the largest beta of slot x over a pattern's K categories (row l of the first)
+KW_DEVICE_FUNC int hessBetaMax(KW_GLOBAL_VAR const int* beta, int x, int l, int R, int Cp, int K) {
+    int b = beta[(size_t) x * R + l];
+    for (int cat = 1; cat < K; cat++) b = max(b, beta[(size_t) x * R + cat * Cp + l]);
+    return b;
+}
+
 // per (pattern, slot): l_x = sum_cat w <p, q>, g_x = <u, q> / l_x and h_x = <u, s> / l_x pooled over categories:
-// gS = g, gW = omega g, hS = omega h (each slot's Cp values)
+// gS = g, gW = omega g, hS = omega h (each slot's Cp values). useBeta (AUTO): the categories aligned by beta_x
 KW_GLOBAL_KERNEL void kernelHessianBranchSites(KW_GLOBAL_VAR REAL* rowSc, KW_GLOBAL_VAR REAL* gS, KW_GLOBAL_VAR REAL* gW, KW_GLOBAL_VAR REAL* hS, KW_GLOBAL_VAR REAL* catW, KW_GLOBAL_VAR REAL* patW,
-                                               KW_GLOBAL_VAR unsigned int* flags, int R, int Cp, int p0, int K) {
+                                               KW_GLOBAL_VAR unsigned int* flags, KW_GLOBAL_VAR int* beta, int R, int Cp, int p0, int K,
+                                               int useBeta) {
     const int l = KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0, x = KW_GROUP_ID_1;
     if (l >= Cp) return;
+    const int bmax = useBeta ? hessBetaMax(beta, x, l, R, Cp, K) : 0;
     REAL lc = 0.0, num = 0.0, num2 = 0.0;
     for (int cat = 0; cat < K; cat++) {
         KW_GLOBAL_VAR const REAL* sc = rowSc + ((size_t) x * R + cat * Cp + l) * 3;
-        lc += catW[cat] * sc[0]; num += catW[cat] * sc[1]; num2 += catW[cat] * sc[2];
+        const REAL wc = useBeta ? ldexp(catW[cat], beta[(size_t) x * R + cat * Cp + l] - bmax) : catW[cat];
+        lc += wc * sc[0]; num += wc * sc[1]; num2 += wc * sc[2];
     }
     if (hessBad(lc)) flags[0] = 1;
     const REAL omega = patW[p0 + l], g = num / lc;
@@ -5102,13 +5139,78 @@ KW_GLOBAL_KERNEL void kernelHessianSlotSums(KW_GLOBAL_VAR REAL* Dg, KW_GLOBAL_VA
 // per (pattern, node): l'_k, l_k, rho_k, the residual check of the stored p_k, and the node's vectors
 KW_GLOBAL_KERNEL void kernelHessianNode(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REAL* Zv, KW_GLOBAL_VAR REAL* Sv, KW_GLOBAL_VAR REAL* NV, KW_GLOBAL_VAR REAL* partials, KW_GLOBAL_VAR REAL* catW, KW_GLOBAL_VAR REAL* patW,
                                         KW_GLOBAL_VAR unsigned int* flags, KW_GLOBAL_VAR unsigned int* rec,
-                                        int R, int Cp, int p0, int PP, int S, int K, unsigned int partialsStride) {
+                                        KW_GLOBAL_VAR int* beta, KW_GLOBAL_VAR AUTO_SCALE_EXPONENT* scales,
+                                        int R, int Cp, int p0, int PP, int S, int K, unsigned int partialsStride,
+                                        int useBeta, unsigned int scaleStride) {
     const int l = KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0, n = KW_GROUP_ID_1;
     if (l >= Cp) return;
     KW_GLOBAL_VAR const unsigned int* rn = rec + (size_t) n * HESS_NREC;
     const bool root = rn[0] == HESS_ROOT;
     const int c1 = rn[1], c2 = rn[2], pat = p0 + l;
     const REAL omega = patW[pat];
+    if (useBeta) {
+        // AUTO scaling: in each row the stored p_k is 2^-kappa_k (z_c1 o z_c2), so rho_k = 2^-kappa_k; the sums over
+        // categories are aligned by beta_k (at the root, by beta of its children, without the root's own exponent)
+        const int bs = root ? c1 : (int) rn[0];
+        const int bmax = hessBetaMax(beta, bs, l, R, Cp, K);
+        REAL L = 0.0; // l_k (l'_root at the root), aligned
+        for (int cat = 0; cat < K; cat++) {
+            const size_t r = (size_t) cat * Cp + l;
+            KW_GLOBAL_VAR const REAL* q = partials + POOL_SLOT(rn[3], partialsStride) + ((size_t) cat * PP + pat) * HESS_SP;
+            REAL v = 0.0;
+            if (root) {
+                KW_GLOBAL_VAR const REAL* z1 = Zv + ((size_t) c1 * R + r) * HESS_SP;
+                KW_GLOBAL_VAR const REAL* z2 = Zv + ((size_t) c2 * R + r) * HESS_SP;
+                for (int a = 0; a < S; a++) v += z1[a] * z2[a] * q[a];
+            } else {
+                KW_GLOBAL_VAR const REAL* pk = partials + POOL_SLOT(rn[4], partialsStride) + ((size_t) cat * PP + pat) * HESS_SP;
+                for (int a = 0; a < S; a++) v += pk[a] * q[a];
+            }
+            L += ldexp(catW[cat] * v, beta[(size_t) bs * R + r] - bmax);
+        }
+        if (hessBad(L)) flags[0] = 1;
+        for (int cat = 0; cat < K; cat++) {
+            const size_t r = (size_t) cat * Cp + l;
+            KW_GLOBAL_VAR const REAL* z1 = Zv + ((size_t) c1 * R + r) * HESS_SP;
+            KW_GLOBAL_VAR const REAL* z2 = Zv + ((size_t) c2 * R + r) * HESS_SP;
+            KW_GLOBAL_VAR const REAL* q = partials + POOL_SLOT(rn[3], partialsStride) + ((size_t) cat * PP + pat) * HESS_SP;
+            KW_GLOBAL_VAR const REAL* s1 = G + ((size_t) c1 * R + r) * HESS_SP;
+            KW_GLOBAL_VAR const REAL* s2 = G + ((size_t) c2 * R + r) * HESS_SP;
+            KW_GLOBAL_VAR REAL* wv = NV + HESS_NVEC(n, 2) + r * HESS_SP;
+            KW_GLOBAL_VAR REAL* x1 = NV + HESS_NVEC(n, 5) + r * HESS_SP;
+            KW_GLOBAL_VAR REAL* x2 = NV + HESS_NVEC(n, 6) + r * HESS_SP;
+            const int kappa = (root || rn[5] == HESS_NONE) ? 0
+                              : (int) scales[(size_t) rn[5] * scaleStride + (size_t) cat * PP + pat];
+            const int d = beta[(size_t) bs * R + r] - bmax;
+            const REAL ww = omega * catW[cat];
+            for (int a = 0; a < S; a++) {
+                const REAL w = ldexp(ww * q[a], d - kappa) / L; // rho_k 2^d omega w_cat q / l_k
+                wv[a] = w; x1[a] = w * s2[a]; x2[a] = w * s1[a];
+            }
+            for (int a = S; a < HESS_SP; a++) { wv[a] = 0.0; x1[a] = 0.0; x2[a] = 0.0; }
+            if (!root) {
+                KW_GLOBAL_VAR const REAL* pk = partials + POOL_SLOT(rn[4], partialsStride) + ((size_t) cat * PP + pat) * HESS_SP;
+                KW_GLOBAL_VAR const REAL* sk = Sv + ((size_t) rn[0] * R + r) * HESS_SP;
+                KW_GLOBAL_VAR REAL* f1 = NV + HESS_NVEC(n, 0) + r * HESS_SP;
+                KW_GLOBAL_VAR REAL* f2 = NV + HESS_NVEC(n, 1) + r * HESS_SP;
+                KW_GLOBAL_VAR REAL* e1 = NV + HESS_NVEC(n, 3) + r * HESS_SP;
+                KW_GLOBAL_VAR REAL* e2 = NV + HESS_NVEC(n, 4) + r * HESS_SP;
+                const REAL rho = ldexp(1.0, -kappa), scale = ldexp(ww, d) / L;
+                REAL maxPz = 0.0, residual = 0.0; // the stored p_k must be rho_k (z_c1 o z_c2), row by row
+                for (int a = 0; a < S; a++) {
+                    const REAL pz = z1[a] * z2[a];
+                    maxPz = fmax(maxPz, fabs(pz));
+                    residual = fmax(residual, fabs(pk[a] - rho * pz));
+                    f1[a] = rho * z2[a]; f2[a] = rho * z1[a];
+                    const REAL sv = sk[a] * scale;
+                    e1[a] = f1[a] * sv; e2[a] = f2[a] * sv;
+                }
+                if (!(residual <= 1e-8 * rho * maxPz)) flags[1] = 1;
+                for (int a = S; a < HESS_SP; a++) { f1[a] = 0.0; f2[a] = 0.0; e1[a] = 0.0; e2[a] = 0.0; }
+            }
+        }
+        return;
+    }
     REAL lp = 0.0, lk = 0.0;
     for (int cat = 0; cat < K; cat++) {
         const size_t r = (size_t) cat * Cp + l;
