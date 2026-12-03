@@ -161,7 +161,12 @@ KW_DEVICE_FUNC void contractStepAt(KW_GLOBAL_VAR REAL* partials,
     }
 }
 
-KW_GLOBAL_KERNEL void kernelContractPhase(KW_GLOBAL_VAR REAL* KW_RESTRICT partials,
+KW_GLOBAL_KERNEL void
+#ifdef FW_TINYGPU_AMD
+// the launch's block size: comgr otherwise assumes 1024 work-items and caps the registers at 96
+__attribute__((amdgpu_flat_work_group_size(1, CONTRACT_BLOCK_SIZE)))
+#endif
+kernelContractPhase(KW_GLOBAL_VAR REAL* KW_RESTRICT partials,
                                           const KW_GLOBAL_VAR int* KW_RESTRICT tipStates,
                                           const KW_GLOBAL_VAR REAL* KW_RESTRICT matrices,
                                           KW_GLOBAL_VAR REAL* KW_RESTRICT composites,
@@ -180,7 +185,7 @@ KW_GLOBAL_KERNEL void kernelContractPhase(KW_GLOBAL_VAR REAL* KW_RESTRICT partia
                    records + (firstStep + step) * CONTRACT_RECORD_SIZE, k, patternCount, categoryCount);
 }
 
-#if defined(FW_OPENCL)
+#if defined(FW_OPENCL) && !defined(FW_TINYGPU_AMD)   /* TinyGPU's AMD HIP defines FW_OPENCL too, but has no barrier() */
 #define CONTRACT_GROUP_FENCE barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE)
 #else
 #define CONTRACT_GROUP_FENCE KW_LOCAL_FENCE   /* __syncthreads(): orders global and shared memory within the block */
@@ -192,7 +197,12 @@ KW_GLOBAL_KERNEL void kernelContractPhase(KW_GLOBAL_VAR REAL* KW_RESTRICT partia
    passed as an argument: the kernel reads no block dimension) spread over its (step, pattern) pairs with no barrier
    between steps; a group fence closes each phase. Patterns never interact, so no group waits for another. phases[p]
    is the first step of phase p (phaseCount + 1 entries). */
-KW_GLOBAL_KERNEL void kernelContractFused(KW_GLOBAL_VAR REAL* partials,
+KW_GLOBAL_KERNEL void
+#ifdef FW_TINYGPU_AMD
+// the largest block BEAGLE_CONTRACT_FUSED_BLOCK allows (BeagleGPUContractImpl.hpp): comgr otherwise assumes 1024 work-items
+__attribute__((amdgpu_flat_work_group_size(1, 512)))
+#endif
+kernelContractFused(KW_GLOBAL_VAR REAL* partials,
                                           const KW_GLOBAL_VAR int* KW_RESTRICT tipStates,
                                           const KW_GLOBAL_VAR REAL* KW_RESTRICT matrices,
                                           KW_GLOBAL_VAR REAL* composites,

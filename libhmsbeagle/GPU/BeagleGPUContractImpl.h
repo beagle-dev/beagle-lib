@@ -22,6 +22,7 @@
 #include "libhmsbeagle/config.h"
 #endif
 
+#include <string>
 #include <vector>
 
 #include "libhmsbeagle/GPU/BeagleGPUImpl.h"
@@ -43,7 +44,10 @@ namespace gpu {
  * launch of kernelContractPhase per phase. Composite edges live in a pool grown on demand. 4 states, no scaling or
  * manual scaling with raw scalers; any list the schedule does not take runs through the standard implementation.
  * BEAGLE_CONTRACT_MIN_CHAIN (read at creation, default 8; 0 = levels by height only). BEAGLE_CONTRACT_FUSED=1 runs the
- * whole schedule in one launch of kernelContractFused instead of one launch per phase. */
+ * whole schedule in one launch of kernelContractFused instead of one launch per phase. BEAGLE_CONTRACT_KERNEL (read at
+ * creation; unset or "old": kernelContractPhase) runs a variant of kernels/kernelsContractionThreads.cu instead, named by its
+ * suffix s<tps>c<tpc>k<cats>i<scaleIn>[w] (TinyGPU AMD's CONTRACT_ HSACOs: kernels/contract_threads_variants.txt), with
+ * BEAGLE_CONTRACT_LAUNCH one|split, BEAGLE_CONTRACT_BLOCK 64|128|256 and BEAGLE_CONTRACT_NOSCALE 1|0 (below). */
 BEAGLE_GPU_TEMPLATE
 class BeagleGPUContractImpl : public BeagleGPUImpl<Real> {
 private:
@@ -70,6 +74,20 @@ private:
     int         kPatternsPerGroup;
     int         kGroupSize;       // BEAGLE_CONTRACT_FUSED_BLOCK: work-items per group (default 128, 32..512)
     GPUFunction fContractFused;
+
+    // BEAGLE_CONTRACT_KERNEL=<suffix>: per phase the variant's compute launch over its [COMPRESS][NODE][HALF] steps
+    // (BEAGLE_CONTRACT_LAUNCH=one, the default: kernelContractSteps, or the one kind's kernel for a phase of one kind; split:
+    // kernelContractCompress, then kernelContractNodes) in groups of BEAGLE_CONTRACT_BLOCK work-items (default 128; CT_CATS 2:
+    // X x C, X = the block / C down to a multiple of max(tps, tpc)), on a grid of C rows for CT_CATS 1; then, if the phase writes
+    // scale factors and the variant leaves them to it (CT_SCALE_IN 0, or CT_CATS 1), kernelContractRescale.
+    // BEAGLE_CONTRACT_NOSCALE (default 1): a call whose every step is SCALE_NONE runs the variant's NoScale kernels.
+    std::string kVariant;          // the suffix; empty: kernelContractPhase
+    int         kTps, kTpc, kCats, kScaleIn;
+    bool        kSplit;
+    int         kBlock;
+    bool        kNoScaleCalls;
+    GPUFunction fSteps[2], fCompress[2], fNodes[2];   // [1]: the NoScale kernels
+    GPUFunction fRescale;
 
 public:
     BeagleGPUContractImpl();

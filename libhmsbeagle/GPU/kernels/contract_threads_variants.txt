@@ -1,0 +1,84 @@
+# The kernelsContractionThreads.cu variants of TinyGPU's CONTRACT_SP_4 and CONTRACT_DP_4 HSACOs (TEST, BUILD_CONTRACT;
+# make_opencl_contract_kernels.sh reads this file). One variant per line, as key=value pairs; '#' starts a comment.
+#   tps, tpc, cats, scale_in   the variant's parameters (CT_TPS, CT_TPC, CT_CATS, CT_SCALE_IN), which name it: kernel suffix
+#                              _s<tps>c<tpc>k<cats>i<scale_in>, the suffix BEAGLE_CONTRACT_KERNEL takes (without the '_')
+#   wshare                     (optional) 1 appends 'w' to the suffix
+# Every key=value becomes #define CT_<KEY> <value> (KEY upper-cased) before the file's text. Each variant is compiled
+# twice, as contractionthreads.cpp --compile-all does: the regular kernels (CT_NOSCALE 0) and the NoScale ones (CT_NOSCALE 1).
+# Here: every CT_TPS {1, 2, 4} x CT_TPC {1, 4, 16} x CT_CATS {0, 1, 2} x CT_SCALE_IN {0, 1} but CT_SCALE_IN 1 with CT_CATS 1.
+tps=1 tpc=1 cats=0 scale_in=0
+tps=1 tpc=1 cats=0 scale_in=1
+tps=1 tpc=1 cats=1 scale_in=0
+tps=1 tpc=1 cats=2 scale_in=0
+tps=1 tpc=1 cats=2 scale_in=1
+tps=1 tpc=4 cats=0 scale_in=0
+tps=1 tpc=4 cats=0 scale_in=1
+tps=1 tpc=4 cats=1 scale_in=0
+tps=1 tpc=4 cats=2 scale_in=0
+tps=1 tpc=4 cats=2 scale_in=1
+tps=1 tpc=16 cats=0 scale_in=0
+tps=1 tpc=16 cats=0 scale_in=1
+tps=1 tpc=16 cats=1 scale_in=0
+tps=1 tpc=16 cats=2 scale_in=0
+tps=1 tpc=16 cats=2 scale_in=1
+tps=2 tpc=1 cats=0 scale_in=0
+tps=2 tpc=1 cats=0 scale_in=1
+tps=2 tpc=1 cats=1 scale_in=0
+tps=2 tpc=1 cats=2 scale_in=0
+tps=2 tpc=1 cats=2 scale_in=1
+tps=2 tpc=4 cats=0 scale_in=0
+tps=2 tpc=4 cats=0 scale_in=1
+tps=2 tpc=4 cats=1 scale_in=0
+tps=2 tpc=4 cats=2 scale_in=0
+tps=2 tpc=4 cats=2 scale_in=1
+tps=2 tpc=16 cats=0 scale_in=0
+tps=2 tpc=16 cats=0 scale_in=1
+tps=2 tpc=16 cats=1 scale_in=0
+tps=2 tpc=16 cats=2 scale_in=0
+tps=2 tpc=16 cats=2 scale_in=1
+tps=4 tpc=1 cats=0 scale_in=0
+tps=4 tpc=1 cats=0 scale_in=1
+tps=4 tpc=1 cats=1 scale_in=0
+tps=4 tpc=1 cats=2 scale_in=0
+tps=4 tpc=1 cats=2 scale_in=1
+tps=4 tpc=4 cats=0 scale_in=0
+tps=4 tpc=4 cats=0 scale_in=1
+tps=4 tpc=4 cats=1 scale_in=0
+tps=4 tpc=4 cats=2 scale_in=0
+tps=4 tpc=4 cats=2 scale_in=1
+tps=4 tpc=16 cats=0 scale_in=0
+tps=4 tpc=16 cats=0 scale_in=1
+tps=4 tpc=16 cats=1 scale_in=0
+tps=4 tpc=16 cats=2 scale_in=0
+tps=4 tpc=16 cats=2 scale_in=1
+# shared w (CT_WSHARE 1): every variant above with tpc 4 or 16
+tps=1 tpc=4 cats=0 scale_in=0 wshare=1
+tps=1 tpc=4 cats=0 scale_in=1 wshare=1
+tps=1 tpc=4 cats=1 scale_in=0 wshare=1
+tps=1 tpc=4 cats=2 scale_in=0 wshare=1
+tps=1 tpc=4 cats=2 scale_in=1 wshare=1
+tps=1 tpc=16 cats=0 scale_in=0 wshare=1
+tps=1 tpc=16 cats=0 scale_in=1 wshare=1
+tps=1 tpc=16 cats=1 scale_in=0 wshare=1
+tps=1 tpc=16 cats=2 scale_in=0 wshare=1
+tps=1 tpc=16 cats=2 scale_in=1 wshare=1
+tps=2 tpc=4 cats=0 scale_in=0 wshare=1
+tps=2 tpc=4 cats=0 scale_in=1 wshare=1
+tps=2 tpc=4 cats=1 scale_in=0 wshare=1
+tps=2 tpc=4 cats=2 scale_in=0 wshare=1
+tps=2 tpc=4 cats=2 scale_in=1 wshare=1
+tps=2 tpc=16 cats=0 scale_in=0 wshare=1
+tps=2 tpc=16 cats=0 scale_in=1 wshare=1
+tps=2 tpc=16 cats=1 scale_in=0 wshare=1
+tps=2 tpc=16 cats=2 scale_in=0 wshare=1
+tps=2 tpc=16 cats=2 scale_in=1 wshare=1
+tps=4 tpc=4 cats=0 scale_in=0 wshare=1
+tps=4 tpc=4 cats=0 scale_in=1 wshare=1
+tps=4 tpc=4 cats=1 scale_in=0 wshare=1
+tps=4 tpc=4 cats=2 scale_in=0 wshare=1
+tps=4 tpc=4 cats=2 scale_in=1 wshare=1
+tps=4 tpc=16 cats=0 scale_in=0 wshare=1
+tps=4 tpc=16 cats=0 scale_in=1 wshare=1
+tps=4 tpc=16 cats=1 scale_in=0 wshare=1
+tps=4 tpc=16 cats=2 scale_in=0 wshare=1
+tps=4 tpc=16 cats=2 scale_in=1 wshare=1

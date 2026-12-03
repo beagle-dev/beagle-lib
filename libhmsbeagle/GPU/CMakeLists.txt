@@ -73,6 +73,23 @@ if(BUILD_FUSED AND (BUILD_OPENCL OR BUILD_TINYGPU) AND NOT WIN32)
 	add_custom_target(_BeagleOpenCLFusedKernelsFile DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/BeagleOpenCLFused_kernels.h")
 endif()
 
+if(BUILD_CONTRACT AND BUILD_TINYGPU AND NOT WIN32)
+	# BeagleOpenCLContract_kernels.h (TEST: the contraction implementation on TinyGPU's AMD cards): the standard 4-state text
+	# with kernelsContraction.cu and every kernelsContractionThreads.cu variant of kernels/contract_threads_variants.txt
+	# appended, which tinygpu_amd_compile_contract compiles into CONTRACT_SP_4 and CONTRACT_DP_4; wrapped in a
+	# same-directory target for the reason given above
+	add_custom_command(
+			OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/kernels/BeagleOpenCLContract_kernels.h"
+			COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/kernels/make_opencl_contract_kernels.sh"
+			WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/kernels"
+			DEPENDS "kernels/kernels4.cu" "kernels/kernels4Derivatives.cu" "kernels/kernelsAdjoint4.cu" "kernels/kernelsAll.cu"
+			        "kernels/kernelsContraction.cu" "kernels/kernelsContractionThreads.cu" "kernels/contract_threads_variants.txt"
+			        "GPUImplDefs.h" "kernels/make_opencl_contract_kernels.sh"
+			COMMENT "Building OpenCL contraction kernels"
+			VERBATIM)
+	add_custom_target(_BeagleOpenCLContractKernelsFile DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/BeagleOpenCLContract_kernels.h")
+endif()
+
 if(BUILD_OPENCL)
 	find_package(OpenCL)
 	if(OpenCL_FOUND)
@@ -259,11 +276,23 @@ if(BUILD_TINYGPU)
 				endforeach()
 			endforeach()
 		endforeach()
+		if(BUILD_CONTRACT)   # the contraction variants' compiler (4 states only, so not in TINYGPU_HSACO_PREFIXES), with the same gate
+			add_executable(tinygpu_amd_compile_contract tinygpu_amd_compile.cpp)
+			target_include_directories(tinygpu_amd_compile_contract PRIVATE "${CMAKE_SOURCE_DIR}")
+			target_compile_definitions(tinygpu_amd_compile_contract PRIVATE TINYGPU_AMD_CONTRACT)
+			add_dependencies(tinygpu_amd_compile_contract _BeagleOpenCLContractKernelsFile)
+			set(TINYGPU_AMD_CONTRACT_COMPILER "$<TARGET_FILE:tinygpu_amd_compile_contract>")
+			set(TINYGPU_AMD_CONTRACT_DEPENDS tinygpu_amd_compile_contract "${CMAKE_CURRENT_SOURCE_DIR}/kernels/BeagleOpenCLContract_kernels.h")
+			foreach(a gfx1100 gfx1201)
+				list(APPEND TINYGPU_HSACOS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/tinygpu_hsaco/CONTRACT_SP_4_${a}.hsaco"
+				                           "${CMAKE_CURRENT_SOURCE_DIR}/kernels/tinygpu_hsaco/CONTRACT_DP_4_${a}.hsaco")
+			endforeach()
+		endif()
 		add_custom_command(
 				OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/kernels/BeagleTinyGPU_hsaco.S" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/TinyGPUAMDHsaco.h" ${TINYGPU_HSACOS}
-				COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/kernels/make_tinygpu_hsaco.sh" "$<TARGET_FILE:tinygpu_amd_compile>" "${TINYGPU_COMGR}" ${TINYGPU_AMD_SPECTRAL_COMPILER} ${TINYGPU_AMD_FUSED_COMPILER}
+				COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/kernels/make_tinygpu_hsaco.sh" "$<TARGET_FILE:tinygpu_amd_compile>" "${TINYGPU_COMGR}" ${TINYGPU_AMD_SPECTRAL_COMPILER} ${TINYGPU_AMD_FUSED_COMPILER} ${TINYGPU_AMD_CONTRACT_COMPILER}
 				WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/kernels"
-				DEPENDS tinygpu_amd_compile "${CMAKE_CURRENT_SOURCE_DIR}/kernels/BeagleOpenCL_kernels.h" "kernels/make_tinygpu_hsaco.sh" ${TINYGPU_AMD_SPECTRAL_DEPENDS} ${TINYGPU_AMD_FUSED_DEPENDS}
+				DEPENDS tinygpu_amd_compile "${CMAKE_CURRENT_SOURCE_DIR}/kernels/BeagleOpenCL_kernels.h" "kernels/make_tinygpu_hsaco.sh" ${TINYGPU_AMD_SPECTRAL_DEPENDS} ${TINYGPU_AMD_FUSED_DEPENDS} ${TINYGPU_AMD_CONTRACT_DEPENDS}
 				COMMENT "Building TinyGPU ahead-of-time AMD HSACOs (comgr: SP and DP x gfx1100, gfx1201)"
 				VERBATIM)
 		add_custom_target(TinyGPUHsaco DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/kernels/BeagleTinyGPU_hsaco.S" "${CMAKE_CURRENT_SOURCE_DIR}/kernels/TinyGPUAMDHsaco.h")

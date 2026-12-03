@@ -56,6 +56,24 @@
  *             then finalized, so that a value read before it is written shows. Without --replay: synthetic trees of --n
  *             tips (default 40), every shape, a third of the tips as partials.
  *
+ *   --tinygpu --ct-variants LIST: after each row pair, one "ct" row per kernelsContractionThreads.cu variant (TinyGPU AMD's
+ *             CONTRACT_ HSACOs; BeagleGPUContractImpl's BEAGLE_CONTRACT_KERNEL), on the same calls and data, checked and
+ *             timed as the other kinds: LIST is variant suffixes (s<tps>c<tpc>k<cats>i<scaleIn>[w], comma-separated) or all
+ *             (the 45 of kernels/contract_threads_variants.txt without shared w). --ct-launch one,split (default one), --ct-block 64,128,256
+ *             (default 128), --ct-noscale 1,0 (--scaling none only; default 1: the NoScale kernels), --ct-sched
+ *             levels,contract (default both: minimum chain 0 and --min-chain) each take a list, and a run covers their
+ *             product. --ct-poison 0 skips filling each ct instance's partials with a sentinel and zeroing its scale factors
+ *             before its first call (default 1, so a kernel that writes nothing fails instead of passing on what an earlier
+ *             instance left in the same GPU memory). --skip LIST leaves kinds out (nan in their columns): standard, levels,
+ *             contract, cpu1, cpuT, fused, levels1L, contr1L, ctlevels, ctcontract, each optionally kind@N (only at n >= N).
+ *             --scaling none: no scale factors (every call SCALE_NONE; the priming traversal too); single precision
+ *             underflows from about 35 tips on (serial: 20), so a (buffer, pattern) whose largest partial is below 1e-30 in a
+ *             CPU double reference without factors is not compared, and the log likelihood only when none was (ct rows:
+ *             ok(uf=K), K the pairs not compared; at P 1000 none is below it up to n 28, serial 16); a partial that is not
+ *             finite fails, compared or not.
+ *             ct row: ct scal shape n P what ops sched kernel launch block noscale phases lat pipe t_sync old_lat old/lat check
+ *             (old_lat: the old kernel's lat on the same schedule in this row's group; check without spaces).
+ *
  * Options: --n N, --patterns P, --categories C, --states S, --threads T, --reps R, --min-chain K (bench, tinygpu),
  * --seed X. --expand (tinygpu, replay): contraction instances fill in the nodes compression removed
  * (BEAGLE_FLAG_CONTRACT_EXPAND); without it their buffers are not checked where they are not filled in (path updates,
@@ -88,7 +106,7 @@ struct Options {
     int patterns = 0;
     std::vector<int> nList, patternList;   // --n and --patterns, each time they are given (--tinygpu)
     std::vector<std::string> shapes;       // --shape, each time it is given (--tinygpu; default all four)
-    std::string scaling = "write";         // --scaling write|read (--tinygpu)
+    std::string scaling = "write";         // --scaling write|read|none (--tinygpu)
     std::string order = "postorder";       // --order postorder|level (--tinygpu: level = BEAST's GPU order)
     bool cpu = false, cpuOnly = false;     // --cpu, --cpu-only (--tinygpu)
     bool fused = false;                    // --fused (--tinygpu: TinyGPU-Single-Fused, a BUILD_FUSED build)
@@ -109,6 +127,10 @@ struct Options {
     bool dbl = false;                      // --double (--gradient)
     bool poison = false;                   // --poison (--gradient)
     bool expand = false;                   // --expand (tinygpu, replay): BEAGLE_FLAG_CONTRACT_EXPAND
+    std::vector<std::string> ctVariants;   // --ct-variants (tinygpu): BEAGLE_CONTRACT_KERNEL values
+    std::vector<std::string> ctLaunch{"one"}, ctBlock{"128"}, ctNoScale{"1"}, ctSched{"levels", "contract"};
+    bool ctPoison = true;                  // --ct-poison 0|1
+    std::map<std::string, int> skip;       // --skip: kind -> the smallest n it is skipped at
 } gOpt;
 
 struct Instance {
@@ -181,13 +203,17 @@ double logL(const Instance& in, const Tree& t, int scaling, int root = -1, bool 
 }
 
 // the largest relative difference between the per-pattern normalized partials of the two instances; buffersA and
-// buffersB: the buffer of each node in a and in b (empty: node v's is v)
+// buffersB: the buffer of each node in a and in b (empty: node v's is v). Infinite if any partial of either is not
+// finite (std::max below would drop a NaN).
 double partialsDifference(const Instance& a, const Instance& b, const Tree& t, int patterns, int states,
                           int categories, const std::vector<int>& buffersA = std::vector<int>(),
                           const std::vector<int>& buffersB = std::vector<int>(),
-                          const std::vector<char>* skipB = nullptr) {   // skipB: b's buffers not to compare
+                          const std::vector<char>* skipB = nullptr,   // skipB: b's buffers not to compare
+                          const Instance* unscaled = nullptr, double floor = 0,   // the (buffer, pattern)s whose largest
+                          long* underflowed = nullptr) {   // partial in unscaled (on a's buffers) is below floor: not
+                                                           // compared, counted
     const size_t size = (size_t) patterns * states * categories;
-    std::vector<double> pa(size), pb(size);
+    std::vector<double> pa(size), pb(size), pu(unscaled != nullptr ? size : 0);
     double worst = 0;
     for (int v = t.n; v < 2 * t.n - 1; v++) {
         const int bufferB = buffersB.empty() ? v : buffersB[v];
@@ -195,14 +221,25 @@ double partialsDifference(const Instance& a, const Instance& b, const Tree& t, i
             continue;
         beagleGetPartials(a.id, buffersA.empty() ? v : buffersA[v], BEAGLE_OP_NONE, pa.data());
         beagleGetPartials(b.id, bufferB, BEAGLE_OP_NONE, pb.data());
+        if (unscaled != nullptr)
+            beagleGetPartials(unscaled->id, buffersA.empty() ? v : buffersA[v], BEAGLE_OP_NONE, pu.data());
         for (int k = 0; k < patterns; k++) {
-            double ma = 0, mb = 0;
+            double ma = 0, mb = 0, mu = 0;
             for (int c = 0; c < categories; c++)
                 for (int s = 0; s < states; s++) {
                     const size_t x = ((size_t) c * patterns + k) * states + s;
+                    if (!std::isfinite(pa[x]) || !std::isfinite(pb[x]))
+                        return INFINITY;
                     ma = std::max(ma, pa[x]);
                     mb = std::max(mb, pb[x]);
+                    if (unscaled != nullptr)
+                        mu = std::max(mu, pu[x]);
                 }
+            if (unscaled != nullptr && mu < floor) {
+                if (underflowed != nullptr)
+                    (*underflowed)++;
+                continue;
+            }
             for (int c = 0; c < categories; c++)
                 for (int s = 0; s < states; s++) {
                     const size_t x = ((size_t) c * patterns + k) * states + s;
@@ -674,6 +711,57 @@ int findTinyGPUResource() {
 
 double rootLogL(const Instance& in, const Tree& t) {
     return logL(in, t, 1);
+}
+
+// --skip: whether kind is left out at n tips
+bool skipped(const std::string& kind, int n) {
+    auto it = gOpt.skip.find(kind);
+    return it != gOpt.skip.end() && n >= it->second;
+}
+
+// --ct-variants all: the kernelsContractionThreads.cu variants of kernels/contract_threads_variants.txt without shared w
+// ('w'), in its order
+std::vector<std::string> allThreadVariants() {
+    std::vector<std::string> list;
+    for (int tps : {1, 2, 4})
+        for (int tpc : {1, 4, 16})
+            for (int cats : {0, 1, 2})
+                for (int scaleIn : {0, 1})
+                    if (!(scaleIn && cats == 1))
+                        list.push_back("s" + std::to_string(tps) + "c" + std::to_string(tpc) + "k" + std::to_string(cats) +
+                                       "i" + std::to_string(scaleIn));
+    return list;
+}
+
+// runs f with the environment variables set (a null value unsets one), then restores what the environment had
+void withEnv(const std::vector<std::pair<const char*, const char*> >& vars, const std::function<void()>& f) {
+    std::vector<std::pair<bool, std::string> > saved;
+    for (const auto& v : vars) {
+        const char* old = getenv(v.first);
+        saved.push_back({old != NULL, old != NULL ? old : ""});
+        if (v.second != NULL)
+            setenv(v.first, v.second, 1);
+        else
+            unsetenv(v.first);
+    }
+    f();
+    for (size_t i = 0; i < vars.size(); i++) {
+        if (saved[i].first)
+            setenv(vars[i].first, saved[i].second.c_str(), 1);
+        else
+            unsetenv(vars[i].first);
+    }
+}
+
+// --ct-poison: before an instance's first call, every internal partials buffer (both of each node's) holds a sentinel and
+// every scale buffer zeros, so that a kernel that writes nothing, or writes elsewhere, fails the checks instead of passing
+// on the values an earlier instance left in the same GPU memory (composites are the implementation's own, not reached)
+void poison(const Instance& in, const Tree& t, int patterns, int states, int categories) {
+    const std::vector<double> sentinel((size_t) patterns * states * categories, 0.125);
+    for (int b = t.n; b < 3 * t.n - 2; b++)
+        beagleSetPartials(in.id, b, sentinel.data());
+    for (int x = 0; x < t.n; x++)
+        beagleResetScaleFactors(in.id, x);
 }
 
 double elapsedUs(const std::chrono::steady_clock::time_point& start) {
@@ -1479,6 +1567,7 @@ int tinygpu() {
     const int C = gOpt.categories, S = 4;
     const std::string chain = gOpt.minChain;
     const bool read = (gOpt.scaling == "read");
+    const int scaling = gOpt.scaling == "none" ? 0 : read ? 2 : 1;   // as operationsFor's
     const bool levelOrder = (gOpt.order == "level");
     const long long pref = BEAGLE_FLAG_PRECISION_SINGLE | BEAGLE_FLAG_SCALING_MANUAL | BEAGLE_FLAG_SCALERS_RAW;
     const long long req = BEAGLE_FLAG_FRAMEWORK_TINYGPU;
@@ -1495,6 +1584,7 @@ int tinygpu() {
            cpuOnly ? "CPU only" : (std::string("TinyGPU resource ") + std::to_string(resource) + " (" +
                                    beagleGetResourceList()->list[resource].name + ")").c_str(),
            S, C, read ? "written by a full traversal, then read (as between BEAST's rescalings)" :
+                 scaling == 0 ? "none (a (buffer, pattern) below 1e-30 in an unscaled double reference is not compared, nor then log L)" :
                         "written at every node", levelOrder ? "BEAST's GPU order (reverse level order)" : "post-order",
            gOpt.repeat ? "one unchanging list per row" : "every call writes the other buffer of each node it recomputes",
            gOpt.reps, chain.c_str(), gOpt.threads);
@@ -1506,6 +1596,19 @@ int tinygpu() {
     printf("%-4s %-9s %6s %6s %-4s %7s | %9s %9s | %9s %9s | %6s %9s | %6s %6s %9s | %7s %7s %7s %7s | %7s %7s | %7s %s\n",
            "", "shape", "n", "P", "what", "ops", "cpu1", "cpuT", "standard", "fused", "levels", "us", "phases", "compr",
            "us", "c/std", "c/fus", "c/lvl", "c/cpu", "std/cpu", "fus/cpu", "t_sync", "check");
+    // --ct-variants: the kernelsContractionThreads.cu runs after each row pair, one row each
+    struct CtRun { std::string sched, variant, launch, block, noscale; };
+    std::vector<CtRun> ctRuns;
+    for (const std::string& sched : gOpt.ctSched)
+        for (const std::string& variant : gOpt.ctVariants)
+            for (const std::string& launch : gOpt.ctLaunch)
+                for (const std::string& block : gOpt.ctBlock)
+                    for (const std::string& noscale : scaling == 0 ? gOpt.ctNoScale : std::vector<std::string>{"-"})
+                        ctRuns.push_back({sched, variant, launch, block, noscale});
+    if (!ctRuns.empty() && !cpuOnly)
+        printf("#ct %-5s %-9s %6s %6s %-4s %7s %-8s %-11s %-6s %5s %7s %6s %9s %9s %7s %9s %7s %s\n", "scal", "shape", "n",
+               "P", "what", "ops", "sched", "kernel", "launch", "block", "noscale", "phases", "lat", "pipe", "t_sync",
+               "old_lat", "old/lat", "check");
     fflush(stdout);
     int failures = 0;
     for (int P : pList) {
@@ -1537,16 +1640,36 @@ int tinygpu() {
                 }
                 const std::vector<int> path = pathToRoot(t, deepest);
                 const std::vector<int> allOps = operationsFor(t, all, 1);
+                const std::vector<int> primeOps = scaling == 0 ? operationsFor(t, all, 0) : allOps;
 
                 Instance ref = create(t, P, m, cpuPref, 0);
                 setData(ref, tipStates);
                 setMatrices(ref, t, m, nodes);
                 beagleUpdatePartials(ref.id, (const BeagleOperation*) allOps.data(), (int) all.size(), BEAGLE_OP_NONE);
                 const double refLogL = rootLogL(ref, t);
+                // scaling none: the reference without factors (double), whose own partials decide what underflows,
+                // checked against ref (its log likelihood where nothing is below the floor)
+                Instance refU;
+                if (scaling == 0) {
+                    refU = create(t, P, m, cpuPref, 0);
+                    setData(refU, tipStates);
+                    setMatrices(refU, t, m, nodes);
+                    beagleUpdatePartials(refU.id, (const BeagleOperation*) primeOps.data(), (int) all.size(),
+                                         BEAGLE_OP_NONE);
+                    long uf = 0;
+                    const double dp = partialsDifference(ref, refU, t, P, S, C, std::vector<int>(), std::vector<int>(),
+                                                         nullptr, &refU, 1e-30, &uf);
+                    const double l = logL(refU, t, 0);
+                    if (!(dp <= 1e-9) || (uf == 0 && !(std::fabs(l - refLogL) <= 1e-9 * std::fabs(refLogL)))) {
+                        printf("FAIL the unscaled reference of %s n %d P %d: logL %.6f vs %.6f, partials %.2e (uf=%ld)\n",
+                               shape, n, P, l, refLogL, dp, uf);
+                        failures++;
+                    }
+                }
 
                 for (int which = 0; which < 2; which++) {
                     const std::vector<int>& list = which == 0 ? all : path;
-                    const Calls calls = makeCalls(t, list, which == 1, read ? 2 : 1, 8);
+                    const Calls calls = makeCalls(t, list, which == 1, scaling, 8);
                     const int nCalls = (int) calls.ops.size();
                     // the schedules' sizes, the mean over the calls of the first half
                     double levelPhases = 0, contractPhases = 0, compressSteps = 0;
@@ -1560,49 +1683,16 @@ int tinygpu() {
                         contractPhases += (double) contract.phaseCount() / calls.half;
                         compressSteps += (double) contract.compressCount / calls.half;
                     }
-                    // 0 standard, 1 levels, 2 contract, 3 cpu1, 4 cpuT, 5 fused, 6 levels in one launch,
-                    // 7 contract in one launch
-                    double latency[8] = {NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN};
-                    double pipelined[8] = {NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN};
-                    double tSyncAll = 0;
-                    std::string verdict = "ok";
-                    for (int v = 0; v < 8; v++) {
-                        const bool gpu = (v < 3 || v >= 5);
-                        if ((gpu && cpuOnly) || (v == 3 || v == 4 ? !withCpu : false) || (v == 5 && !gOpt.fused) ||
-                            (v >= 6 && !gOpt.phased))
-                            continue;
-                        Instance in;
-                        if (gpu) {
-                            const bool contraction = (v == 1 || v == 2 || v >= 6);
-                            const char* minChain = (v == 1 || v == 6) ? "0" : chain.c_str();
-                            const long long extra = v == 5 ? BEAGLE_FLAG_PARALLELOPS_FUSED :
-                                                    (contraction ? BEAGLE_FLAG_PARALLELOPS_CONTRACT |
-                                                     (gOpt.expand ? BEAGLE_FLAG_CONTRACT_EXPAND : 0) : 0);
-                            if (v >= 6)
-                                setenv("BEAGLE_CONTRACT_FUSED", "1", 1);
-                            else
-                                unsetenv("BEAGLE_CONTRACT_FUSED");
-                            in = create(t, P, m, pref, req | extra, nullptr, contraction ? minChain : nullptr,
-                                        resource);
-                            unsetenv("BEAGLE_CONTRACT_FUSED");
-                            const char* expected = v == 0 ? "TinyGPU-Single" :
-                                                   (v == 5 ? "TinyGPU-Single-Fused" : "TinyGPU-Single-Contract");
-                            if (in.id < 0 || in.impl != expected) {
-                                verdict = "unavailable(" + std::to_string(v) + ":" + std::to_string(in.id) + ")";
-                                if (in.id >= 0)
-                                    beagleFinalizeInstance(in.id);
-                                failures++;
-                                continue;
-                            }
-                        } else {
-                            in = create(t, P, m, cpuPref | (v == 4 ? BEAGLE_FLAG_THREADING_CPP : 0), 0);
-                            if (in.id >= 0 && v == 4)
-                                beagleSetCPUThreadCount(in.id, gOpt.threads);
-                        }
+                    // one instance on this row's calls: primed (setData, matrices, a full traversal), the first half of
+                    // the cycle and then the whole of it checked against the reference (onFail(end, logL, partials) for
+                    // each failed check), then timed; uf: (buffer, pattern)s the last check did not compare (scaling none)
+                    struct Measured { double lat, pipe, tSync; long uf; };
+                    auto measure = [&](const Instance& in, bool gpu, bool removes,
+                                       const std::function<void(bool, double, double)>& onFail) {
                         setData(in, tipStates);
                         setMatrices(in, t, m, nodes);
                         // the factors written, then (read) read by the timed calls from here on
-                        beagleUpdatePartials(in.id, (const BeagleOperation*) allOps.data(), (int) all.size(),
+                        beagleUpdatePartials(in.id, (const BeagleOperation*) primeOps.data(), (int) all.size(),
                                              BEAGLE_OP_NONE);
                         if (read)
                             logL(in, t, 1); // builds the cumulative buffer, which the read calls never change
@@ -1610,12 +1700,8 @@ int tinygpu() {
                             beagleUpdatePartials(in.id, (const BeagleOperation*) calls.ops[i].data(),
                                                  callOps(calls.ops[i]), BEAGLE_OP_NONE);
                         };
-                        auto logLOf = [&](int i) { return logL(in, t, 1, calls.roots[i], !read); };
-                        // without expansion the removed nodes hold no partials: path updates read them, so they are not
-                        // checked, and full traversals are checked without them
-                        const bool removes = (v == 2 || v == 7) && !gOpt.expand && atoi(chain.c_str()) > 0;
-                        if (removes && which == 1 && verdict == "ok")
-                            verdict = "unchecked (no expansion)";
+                        auto logLOf = [&](int i) { return logL(in, t, scaling == 0 ? 0 : 1, calls.roots[i], scaling == 1); };
+                        Measured out{NAN, NAN, 0, 0};
                         // the first half of the cycle, then the whole of it, against the reference
                         for (int i = 0; i < nCalls; i++) {
                             call(i);
@@ -1626,18 +1712,22 @@ int tinygpu() {
                             const bool end = (i + 1 == nCalls);
                             const double l = logLOf(i);
                             double dp = 0;
+                            long uf = 0;
                             const std::vector<char> skip = removes ? removedBuffers(calls.ops[i], atoi(chain.c_str()),
                                                                                     partialRake()) : std::vector<char>();
-                            if (end || (long) n * P <= 2000000)
+                            const bool compared = end || (long) n * P <= 2000000;
+                            if (compared)
                                 dp = partialsDifference(ref, in, t, P, S, C, std::vector<int>(),
-                                                        end ? std::vector<int>() : calls.midBuffers, &skip);
-                            if (!(std::fabs(l - refLogL) <= 2e-5 * std::fabs(refLogL) + 1e-2 && dp < 1e-3)) {
-                                char why[160];
-                                snprintf(why, sizeof(why), "FAIL(%d%s: logL %.4f vs %.4f, partials %.2e)", v,
-                                         end ? "" : " mid", l, refLogL, dp);
-                                verdict = why;
-                                failures++;
-                            }
+                                                        end ? std::vector<int>() : calls.midBuffers, &skip,
+                                                        scaling == 0 ? &refU : nullptr, 1e-30, &uf);
+                            if (end)
+                                out.uf = uf;
+                            // unscaled, log L is compared only where no reference partial is below the floor (the root's
+                            // would be first)
+                            const bool logLCompared = scaling != 0 || (compared && uf == 0);
+                            if (!((!logLCompared || std::fabs(l - refLogL) <= 2e-5 * std::fabs(refLogL) + 1e-2) &&
+                                  dp < 1e-3))
+                                onFail(end, l, dp);
                         }
                         double tSync = 1e300, bestLatency = 1e300, bestPipelined = 1e300;
                         for (int r = 0; r < gOpt.reps; r++) {
@@ -1663,10 +1753,68 @@ int tinygpu() {
                             bestPipelined = std::min(bestPipelined, elapsedUs(s0));
                         }
                         // the CPU returns when it is done: its calls are timed without a log likelihood to subtract
-                        latency[v] = gpu ? bestLatency / nCalls - tSync : bestPipelined / nCalls;
-                        pipelined[v] = gpu ? (bestPipelined - tSync) / nCalls : bestPipelined / nCalls;
+                        out.lat = gpu ? bestLatency / nCalls - tSync : bestPipelined / nCalls;
+                        out.pipe = gpu ? (bestPipelined - tSync) / nCalls : bestPipelined / nCalls;
+                        out.tSync = tSync;
+                        return out;
+                    };
+                    // 0 standard, 1 levels, 2 contract, 3 cpu1, 4 cpuT, 5 fused, 6 levels in one launch,
+                    // 7 contract in one launch
+                    static const char* kindNames[8] = {"standard", "levels", "contract", "cpu1", "cpuT", "fused",
+                                                       "levels1L", "contr1L"};
+                    double latency[8] = {NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN};
+                    double pipelined[8] = {NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN};
+                    double tSyncAll = 0;
+                    std::string verdict = "ok";
+                    for (int v = 0; v < 8; v++) {
+                        const bool gpu = (v < 3 || v >= 5);
+                        if ((gpu && cpuOnly) || (v == 3 || v == 4 ? !withCpu : false) || (v == 5 && !gOpt.fused) ||
+                            (v >= 6 && !gOpt.phased) || skipped(kindNames[v], n))
+                            continue;
+                        Instance in;
+                        if (gpu) {
+                            const bool contraction = (v == 1 || v == 2 || v >= 6);
+                            const char* minChain = (v == 1 || v == 6) ? "0" : chain.c_str();
+                            const long long extra = v == 5 ? BEAGLE_FLAG_PARALLELOPS_FUSED :
+                                                    (contraction ? BEAGLE_FLAG_PARALLELOPS_CONTRACT |
+                                                     (gOpt.expand ? BEAGLE_FLAG_CONTRACT_EXPAND : 0) : 0);
+                            // the old kernel, whatever the caller's environment selects (--ct-variants sets these)
+                            withEnv({{"BEAGLE_CONTRACT_KERNEL", nullptr}, {"BEAGLE_CONTRACT_LAUNCH", nullptr},
+                                     {"BEAGLE_CONTRACT_BLOCK", nullptr}, {"BEAGLE_CONTRACT_NOSCALE", nullptr},
+                                     {"BEAGLE_CONTRACT_FUSED", v >= 6 ? "1" : nullptr}}, [&]() {
+                                in = create(t, P, m, pref, req | extra, nullptr, contraction ? minChain : nullptr,
+                                            resource);
+                            });
+                            const char* expected = v == 0 ? "TinyGPU-Single" :
+                                                   (v == 5 ? "TinyGPU-Single-Fused" : "TinyGPU-Single-Contract");
+                            if (in.id < 0 || in.impl != expected) {
+                                verdict = "unavailable(" + std::to_string(v) + ":" + std::to_string(in.id) + ")";
+                                if (in.id >= 0)
+                                    beagleFinalizeInstance(in.id);
+                                failures++;
+                                continue;
+                            }
+                        } else {
+                            in = create(t, P, m, cpuPref | (v == 4 ? BEAGLE_FLAG_THREADING_CPP : 0), 0);
+                            if (in.id >= 0 && v == 4)
+                                beagleSetCPUThreadCount(in.id, gOpt.threads);
+                        }
+                        // without expansion the removed nodes hold no partials: path updates read them, so they are not
+                        // checked, and full traversals are checked without them
+                        const bool removes = (v == 2 || v == 7) && !gOpt.expand && atoi(chain.c_str()) > 0;
+                        if (removes && which == 1 && verdict == "ok")
+                            verdict = "unchecked (no expansion)";
+                        const Measured r = measure(in, gpu, removes, [&](bool end, double l, double dp) {
+                            char why[160];
+                            snprintf(why, sizeof(why), "FAIL(%d%s: logL %.4f vs %.4f, partials %.2e)", v,
+                                     end ? "" : " mid", l, refLogL, dp);
+                            verdict = why;
+                            failures++;
+                        });
+                        latency[v] = r.lat;
+                        pipelined[v] = r.pipe;
                         if (gpu)
-                            tSyncAll = std::max(tSyncAll, tSync);
+                            tSyncAll = std::max(tSyncAll, r.tSync);
                         beagleFinalizeInstance(in.id);
                     }
                     auto printRow = [&](const char* metric, const double* us) {
@@ -1693,8 +1841,65 @@ int tinygpu() {
                     printRow("lat", latency);
                     printRow("pipe", pipelined);
                     fflush(stdout);
+                    // --ct-variants: each kernelsContractionThreads.cu variant on the levels and contraction schedules
+                    for (const CtRun& run : cpuOnly ? std::vector<CtRun>() : ctRuns) {
+                        const bool levels = (run.sched == "levels");
+                        if (skipped(levels ? "ctlevels" : "ctcontract", n))
+                            continue;
+                        int tps = 0, tpc = 0, cats = -1, scaleIn = -1;   // CT_CATS 2's block rule, as the implementation's
+                        const int block = atoi(run.block.c_str());
+                        if (sscanf(run.variant.c_str(), "s%dc%dk%di%d", &tps, &tpc, &cats, &scaleIn) == 4 && cats == 2 &&
+                            (block < tps * C || block < tpc * C)) {
+                            printf("#ct skip %s block %d: CT_CATS 2 needs a block of at least %d with C %d\n",
+                                   run.variant.c_str(), block, std::max(tps, tpc) * C, C);
+                            continue;
+                        }
+                        const std::string minChain = levels ? "0" : chain;
+                        Instance in;
+                        withEnv({{"BEAGLE_CONTRACT_KERNEL", run.variant.c_str()},
+                                 {"BEAGLE_CONTRACT_LAUNCH", run.launch.c_str()},
+                                 {"BEAGLE_CONTRACT_BLOCK", run.block.c_str()},
+                                 {"BEAGLE_CONTRACT_NOSCALE", run.noscale == "-" ? nullptr : run.noscale.c_str()},
+                                 {"BEAGLE_CONTRACT_FUSED", nullptr}}, [&]() {
+                            in = create(t, P, m, pref, req | BEAGLE_FLAG_PARALLELOPS_CONTRACT |
+                                        (gOpt.expand ? BEAGLE_FLAG_CONTRACT_EXPAND : 0), nullptr, minChain.c_str(), resource);
+                        });
+                        const double oldLat = levels ? latency[1] : latency[2];
+                        std::string check = "ok";
+                        Measured r{NAN, NAN, NAN, 0};
+                        if (in.id < 0 || in.impl != "TinyGPU-Single-Contract") {
+                            check = "unavailable(" + std::to_string(in.id) + ")";
+                            if (in.id >= 0)
+                                beagleFinalizeInstance(in.id);
+                            failures++;
+                        } else {
+                            if (gOpt.ctPoison)
+                                poison(in, t, P, S, C);
+                            const bool removes = !levels && !gOpt.expand && atoi(chain.c_str()) > 0;
+                            if (removes && which == 1)
+                                check = "unchecked(no-expansion)";
+                            r = measure(in, true, removes, [&](bool end, double l, double dp) {
+                                char why[160];
+                                snprintf(why, sizeof(why), "FAIL(%slogL=%.4f/%.4f,partials=%.2e)", end ? "" : "mid:", l,
+                                         refLogL, dp);
+                                check = why;
+                                failures++;
+                            });
+                            if (check == "ok" && r.uf > 0)
+                                check = "ok(uf=" + std::to_string(r.uf) + ")";
+                            beagleFinalizeInstance(in.id);
+                        }
+                        printf("ct  %-5s %-9s %6d %6d %-4s %7.1f %-8s %-11s %-6s %5s %7s %6.1f %9.1f %9.1f %7.1f %9.1f %6.2fx %s\n",
+                               gOpt.scaling.c_str(), shape, n, P, which == 0 ? "full" : "path", calls.meanOps,
+                               run.sched.c_str(), run.variant.c_str(), run.launch.c_str(), run.block.c_str(),
+                               run.noscale.c_str(), levels ? levelPhases : contractPhases, r.lat, r.pipe, r.tSync, oldLat,
+                               oldLat / r.lat, check.c_str());
+                        fflush(stdout);
+                    }
                 }
                 beagleFinalizeInstance(ref.id);
+                if (refU.id >= 0)
+                    beagleFinalizeInstance(refU.id);
             }
         }
     }
@@ -1763,12 +1968,67 @@ int main(int argc, char** argv) {
             gOpt.minChain = next();
         else if (a == "--expand")
             gOpt.expand = true;
+        else if (a == "--ct-variants" || a == "--ct-launch" || a == "--ct-block" || a == "--ct-noscale" ||
+                 a == "--ct-sched" || a == "--skip") {
+            std::vector<std::string> items;
+            const std::string list = next();
+            for (size_t x = 0; x <= list.size();) {
+                const size_t comma = std::min(list.find(',', x), list.size());
+                if (comma > x)
+                    items.push_back(list.substr(x, comma - x));
+                x = comma + 1;
+            }
+            if (items.empty()) {
+                fprintf(stderr, "%s needs a list\n", a.c_str());
+                return 2;
+            }
+            std::vector<std::string> allowed;
+            if (a == "--ct-launch")
+                allowed = {"one", "split"};
+            else if (a == "--ct-block")
+                allowed = {"64", "128", "256"};
+            else if (a == "--ct-noscale")
+                allowed = {"1", "0"};
+            else if (a == "--ct-sched")
+                allowed = {"levels", "contract"};
+            else if (a == "--skip")
+                allowed = {"standard", "levels", "contract", "cpu1", "cpuT", "fused", "levels1L", "contr1L", "ctlevels",
+                           "ctcontract"};
+            for (const std::string& item : items)
+                if (!allowed.empty() &&
+                    std::find(allowed.begin(), allowed.end(), a == "--skip" ? item.substr(0, item.find('@')) : item) ==
+                        allowed.end()) {
+                    fprintf(stderr, "%s: unknown value %s\n", a.c_str(), item.c_str());
+                    return 2;
+                }
+            if (a == "--ct-variants")
+                gOpt.ctVariants = items == std::vector<std::string>{"all"} ? allThreadVariants() : items;
+            else if (a == "--ct-launch")
+                gOpt.ctLaunch = items;
+            else if (a == "--ct-block")
+                gOpt.ctBlock = items;
+            else if (a == "--ct-noscale")
+                gOpt.ctNoScale = items;
+            else if (a == "--ct-sched")
+                gOpt.ctSched = items;
+            else
+                for (const std::string& item : items) {   // kind or kind@N
+                    const size_t at = item.find('@');
+                    gOpt.skip[item.substr(0, at)] = at == std::string::npos ? 0 : atoi(item.c_str() + at + 1);
+                }
+        }
+        else if (a == "--ct-poison")
+            gOpt.ctPoison = atoi(next()) != 0;
         else if (a == "--seed")
             gOpt.seed = (unsigned) atoi(next());
         else {
             fprintf(stderr, "unknown option %s\n", a.c_str());
             return 2;
         }
+    }
+    if (gOpt.scaling != "write" && gOpt.scaling != "read" && gOpt.scaling != "none") {
+        fprintf(stderr, "--scaling write|read|none\n");
+        return 2;
     }
     gRng.seed(gOpt.seed);
     if (gOpt.mode == "stats") {

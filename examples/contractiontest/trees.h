@@ -15,6 +15,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <random>
 #include <string>
@@ -157,6 +159,42 @@ Tree serialCoalescent(int n, double span) {
     return t;
 }
 
+// flu-like: a trunk of side clades, the latest clade (the highest tip numbers) the deepest. Clade sizes are 1 +
+// geometric (mean about 4, at most 32), random joining within a clade, each clade joined to the trunk; the trunk is
+// about n / 4 nodes deep. Branch lengths as the other shapes (mean 0.05).
+Tree flu(int n) {
+    Tree t(n);
+    int next = n, tip = n; // tips are taken from the latest (n - 1) down
+    auto size = [&]() {
+        const int g = (int) std::floor(std::log(1.0 - uniform()) / std::log(0.75)); // geometric, mean 3
+        return std::min(std::min(1 + g, 32), tip);
+    };
+    auto clade = [&](int count) {
+        std::vector<int> lineages;
+        for (int i = 0; i < count; i++)
+            lineages.push_back(--tip);
+        while (lineages.size() > 1) {
+            const int i = uniformInt((int) lineages.size());
+            std::swap(lineages[i], lineages.back());
+            const int a = lineages.back();
+            lineages.pop_back();
+            const int j = uniformInt((int) lineages.size());
+            t.join(next, a, lineages[j]);
+            lineages[j] = next++;
+        }
+        return lineages[0];
+    };
+    int trunk = clade(size());
+    while (tip > 0) {
+        const int side = clade(size());
+        t.join(next, side, trunk);
+        trunk = next++;
+    }
+    t.root = trunk;
+    randomLengths(t, 0.05);
+    return t;
+}
+
 Tree makeTree(const std::string& shape, int n) {
     if (shape == "balanced")
         return balanced(n);
@@ -164,7 +202,12 @@ Tree makeTree(const std::string& shape, int n) {
         return pectinate(n);
     if (shape == "random")
         return randomJoining(n);
-    return serialCoalescent(n, 0.25 * n); // "serial"
+    if (shape == "serial")
+        return serialCoalescent(n, 0.25 * n);
+    if (shape == "flu")
+        return flu(n);
+    fprintf(stderr, "unknown tree shape %s (balanced, pectinate, random, serial, flu)\n", shape.c_str());
+    exit(2);
 }
 
 // operations [parent, write, read, child 1, matrix 1, child 2, matrix 2]; matrix index = child node; internal node

@@ -101,6 +101,16 @@ bool AmdSupportsFused() {
     return false;
 }
 
+// The build's CONTRACT_ HSACOs (BUILD_CONTRACT with comgr, TEST): the standard 4-state kernels plus kernelsContraction.cu's
+// and kernelsContractionThreads.cu's, which a BeagleGPUContractImpl's instance loads
+bool AmdSupportsContract() {
+#ifdef TINYGPU_AMD_HSACO
+    for (const TinyGPUAMDHsaco& h : kTinyGPUAMDHsacos)
+        if (strncmp(h.variant, "CONTRACT_", 9) == 0) return true;
+#endif
+    return false;
+}
+
 // ── Opt-in profiling (BEAGLE_AMD_PROFILE=1): each operation's host time, the GPU's work included where it waits ─────
 static bool amd_profile_enabled() {
     static const bool enabled = (getenv("BEAGLE_AMD_PROFILE") != nullptr);
@@ -115,6 +125,11 @@ static void amd_profile_end(const char* label, std::chrono::steady_clock::time_p
     fprintf(stderr, "TinyGPU/AMD: [profile] %-24s %8lld us\n", label, (long long)us);
 }
 static std::map<std::string, long long> g_amdKernelLaunches;   // the launches per kernel, for the profile's report at the fini
+// BEAGLE_AMD_KERNEL_COUNTS=1: only those counts and their report, without the profile's line per operation (timing runs)
+static bool amd_counts_enabled() {
+    static const bool enabled = (getenv("BEAGLE_AMD_KERNEL_COUNTS") != nullptr);
+    return enabled;
+}
 
 // GetFunction's handle: one kernel of a variant's programs
 struct AMDKernelHandle {
@@ -617,8 +632,10 @@ void AmdSetDevice(GPUInterface* self, int paddedStateCount, int categoryCount,
     const bool spectral = (flags & BEAGLE_FLAG_SPECTRAL_REPRESENTATION) != 0;
     // a BeagleGPUFusedImpl's (PARALLELOPS_FUSED among the flags it sets the device with) loads the FUSED_ variant
     const bool fused = !spectral && (flags & BEAGLE_FLAG_PARALLELOPS_FUSED) != 0;
-    const std::string variant = std::string(spectral ? "SPEC_" : fused ? "FUSED_" : "") + (dp ? "DP_" : "SP_") +
-                                std::to_string(paddedStateCount);
+    // and a BeagleGPUContractImpl's (PARALLELOPS_CONTRACT, likewise) the CONTRACT_ one (4 states only)
+    const bool contract = !spectral && !fused && (flags & BEAGLE_FLAG_PARALLELOPS_CONTRACT) != 0;
+    const std::string variant = std::string(spectral ? "SPEC_" : fused ? "FUSED_" : contract ? "CONTRACT_" : "") +
+                                (dp ? "DP_" : "SP_") + std::to_string(paddedStateCount);
     AMDInstance* in = (AMDInstance*)self->amdInstance;
     if (!in) {   // the first: it boots the card
         self->amdInstance = in = new AMDInstance;
@@ -811,7 +828,7 @@ void AmdLaunchKernelImpl(GPUInterface* self, GPUFunction fn, Dim3Int block, Dim3
     if (!in || amd_failed(*in) || !fn) return;
     const AMDKernelHandle* ke = (const AMDKernelHandle*)fn;
     int nInt = nTotal - nPtr;
-    if (amd_profile_enabled()) g_amdKernelLaunches[ke->name]++;
+    if (amd_profile_enabled() || amd_counts_enabled()) g_amdKernelLaunches[ke->name]++;
 
     // Queued, not submitted (STATUS.md AMD §26): amdFlushLaunchQueue() submits the backlog before this instance's next h2d,
     // d2h, sync or release, so ordering relative to its memory operations is preserved.

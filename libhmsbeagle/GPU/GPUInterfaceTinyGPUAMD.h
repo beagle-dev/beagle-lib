@@ -39,6 +39,7 @@ bool       AmdGpuHeld();      // ... and a crash guard of this process holds the
 bool       AmdSupportsDouble();   // TODO.md plan step A7: the build's HSACOs include double precision's
 bool       AmdSupportsSpectral();   // TODO.md plan step S3.3: the build's HSACOs include the spectral variants (SPEC_)
 bool       AmdSupportsFused();      // the build's HSACOs include the fused variants (FUSED_; BUILD_FUSED, TEST)
+bool       AmdSupportsContract();   // ... and the contraction variants (CONTRACT_SP_4, CONTRACT_DP_4; BUILD_CONTRACT, TEST)
 void       AmdFini(GPUInterface* self);   // called from the destructor: releases the instance (the card stays until exit, plan step A5)
 
 uint16_t   tg_pci_device_id();   // Initialize's probe (GPUInterfaceTinyGPU.cpp): the card's PCI device ID

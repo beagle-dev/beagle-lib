@@ -13,6 +13,9 @@
  * SPEC_SP_4 ... SPEC_DP_256 from BeagleOpenCLSpectral_kernels.h, each of which must also load as the plugin loads it.
  * Built with TINYGPU_AMD_FUSED it is tinygpu_amd_compile_fused (BUILD_FUSED, TEST): the variants FUSED_SP_4 ...
  * FUSED_DP_256 from BeagleOpenCLFused_kernels.h (the standard kernels plus kernelsFused.cu's), each under the same gate.
+ * Built with TINYGPU_AMD_CONTRACT it is tinygpu_amd_compile_contract (BUILD_CONTRACT, TEST): the variants CONTRACT_SP_4 and
+ * CONTRACT_DP_4 from BeagleOpenCLContract_kernels.h (the standard 4-state kernels plus kernelsContraction.cu's and every
+ * kernelsContractionThreads.cu variant's), under the same gate.
  */
 
 #include <cstdint>
@@ -32,6 +35,11 @@
 #include "libhmsbeagle/GPU/kernels/BeagleOpenCLFused_kernels.h"
 #include "libhmsbeagle/GPU/TinyGPUAMDProgram.h"
 #define TG_VARIANT_PREFIX "FUSED_"
+#elif defined(TINYGPU_AMD_CONTRACT)   // tinygpu_amd_compile_contract: the contraction source, variants CONTRACT_SP_4 and CONTRACT_DP_4
+#include <map>
+#include "libhmsbeagle/GPU/kernels/BeagleOpenCLContract_kernels.h"
+#include "libhmsbeagle/GPU/TinyGPUAMDProgram.h"
+#define TG_VARIANT_PREFIX "CONTRACT_"
 #else
 #include "libhmsbeagle/GPU/kernels/BeagleOpenCL_kernels.h"
 #define TG_VARIANT_PREFIX ""
@@ -198,8 +206,12 @@ std::string spills(const std::string& hsaco) {
 
 const char* variant_source(const std::string& v) {   // GPUInterfaceTinyGPUAMD.cpp amd_opencl_kernel_source
 #define TG_V(P, N) if (v == TG_VARIANT_PREFIX #P "_" #N) return KERNELS_STRING_##P##_##N;
+#ifdef TINYGPU_AMD_CONTRACT   // 4 states only: the contraction implementation's
+    TG_V(SP, 4) TG_V(DP, 4)
+#else
     TG_V(SP, 4) TG_V(SP, 16) TG_V(SP, 32) TG_V(SP, 48) TG_V(SP, 64) TG_V(SP, 80) TG_V(SP, 128) TG_V(SP, 192) TG_V(SP, 256)
     TG_V(DP, 4) TG_V(DP, 16) TG_V(DP, 32) TG_V(DP, 48) TG_V(DP, 64) TG_V(DP, 80) TG_V(DP, 128) TG_V(DP, 192) TG_V(DP, 256)
+#endif
 #undef TG_V
     return nullptr;
 }
@@ -220,7 +232,7 @@ int main(int argc, char** argv) {
             const std::string hsaco = compile_hip(std::string("#define FW_TINYGPU_AMD 1\n#define FW_OPENCL 1\n#define OPENCL_KERNEL_BUILD 1\n") + src, arch);
             const std::string spilled = spills(hsaco);
             if (!spilled.empty()) { fprintf(stderr, "tinygpu_amd_compile: %s: kernels spill registers to scratch:%s\n", argv[i], spilled.c_str()); return 1; }
-#if defined(TINYGPU_AMD_SPECTRAL) || defined(TINYGPU_AMD_FUSED)
+#if defined(TINYGPU_AMD_SPECTRAL) || defined(TINYGPU_AMD_FUSED) || defined(TINYGPU_AMD_CONTRACT)
             // what the plugin's loader refuses (amd_load_hsaco), and any kernel_code_properties bit but the kernarg pointer
             // and wave32: exec sets up only the kernarg pointer (TinyGPUAMDDispatch.h) and sizes scratch from the fixed
             // private segment, so FLAT_SCRATCH_INIT, PRIVATE_SEGMENT_SIZE or a dynamic stack (0x800) would run wrong

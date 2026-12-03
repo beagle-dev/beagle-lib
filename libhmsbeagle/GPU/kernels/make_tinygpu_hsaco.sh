@@ -9,20 +9,23 @@
 # With a further argument, tinygpu_amd_compile_spectral (BUILD_SPECTRAL; TODO.md plan step S8.1), also the SPEC_ variants of
 # BeagleOpenCLSpectral_kernels.h, in the same table: the standard kernels plus the spectral ones, which a TinyGPU spectral
 # instance loads. That compiler also refuses a variant the plugin's loader would. Likewise with tinygpu_amd_compile_fused
-# (BUILD_FUSED, TEST), the FUSED_ variants of BeagleOpenCLFused_kernels.h, which a TinyGPU fused instance loads. The two are
-# told apart by name, in any order.
+# (BUILD_FUSED, TEST), the FUSED_ variants of BeagleOpenCLFused_kernels.h, which a TinyGPU fused instance loads, and with
+# tinygpu_amd_compile_contract (BUILD_CONTRACT, TEST), CONTRACT_SP_4 and CONTRACT_DP_4 of BeagleOpenCLContract_kernels.h, which a
+# TinyGPU contraction instance loads. They are told apart by name, in any order.
 #   make_tinygpu_hsaco.sh <tinygpu_amd_compile> <libamd_comgr> [<tinygpu_amd_compile_spectral>] [<tinygpu_amd_compile_fused>]
+#                         [<tinygpu_amd_compile_contract>]
 
 set -e
 
 COMPILER="$1"
 COMGR="$2"
 shift 2
-SPEC_COMPILER=; FUSED_COMPILER=
+SPEC_COMPILER=; FUSED_COMPILER=; CONTRACT_COMPILER=
 for c in "$@"; do
 	case "$(basename "$c")" in
 		*_spectral) SPEC_COMPILER="$c" ;;
 		*_fused) FUSED_COMPILER="$c" ;;
+		*_contract) CONTRACT_COMPILER="$c" ;;
 	esac
 done
 
@@ -31,6 +34,8 @@ SPEC_VARIANT_LIST=""
 [ -z "${SPEC_COMPILER}" ] || for v in ${VARIANT_LIST}; do SPEC_VARIANT_LIST="${SPEC_VARIANT_LIST} SPEC_$v"; done
 FUSED_VARIANT_LIST=""
 [ -z "${FUSED_COMPILER}" ] || for v in ${VARIANT_LIST}; do FUSED_VARIANT_LIST="${FUSED_VARIANT_LIST} FUSED_$v"; done
+CONTRACT_VARIANT_LIST=""   # 4 states only
+[ -z "${CONTRACT_COMPILER}" ] || CONTRACT_VARIANT_LIST="CONTRACT_SP_4 CONTRACT_DP_4"
 ARCH_LIST='gfx1100 gfx1201'   # am::kChips' arches (TODO.md plan step N13: only the cards' own, decision 11)
 
 srcdir="$(cd "$(dirname "$0")" && pwd)"
@@ -57,7 +62,10 @@ for a in $ARCH_LIST; do
 	if [ -n "${FUSED_COMPILER}" ]; then
 		"${FUSED_COMPILER}" "${COMGR}" "$a" "${hsacodir}" ${FUSED_VARIANT_LIST} || { rm -f "${outasm}" "${outindex}" "${tmpasm}" "${tmpindex}"; exit 1; }
 	fi
-	for v in $VARIANT_LIST $SPEC_VARIANT_LIST $FUSED_VARIANT_LIST; do
+	if [ -n "${CONTRACT_COMPILER}" ]; then
+		"${CONTRACT_COMPILER}" "${COMGR}" "$a" "${hsacodir}" ${CONTRACT_VARIANT_LIST} || { rm -f "${outasm}" "${outindex}" "${tmpasm}" "${tmpindex}"; exit 1; }
+	fi
+	for v in $VARIANT_LIST $SPEC_VARIANT_LIST $FUSED_VARIANT_LIST $CONTRACT_VARIANT_LIST; do
 		hsaco="${hsacodir}/${v}_$a.hsaco"
 		sym="tinygpu_hsaco_${v}_$a"
 		# nothing between .incbin and the end label: end - begin is the HSACO's size
