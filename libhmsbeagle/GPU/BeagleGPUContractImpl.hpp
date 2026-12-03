@@ -39,7 +39,7 @@ namespace gpu {
 
 BEAGLE_GPU_TEMPLATE
 BeagleGPUContractImpl<BEAGLE_GPU_GENERIC>::BeagleGPUContractImpl()
-    : fContract(0), kMinChain(8), dRecords(0), kTableCapacity(0), dComposites(0), kCompositeSlotCapacity(0),
+    : fContract(0), kMinChain(8), kExpand(false), kPartial(false), dRecords(0), kTableCapacity(0), dComposites(0), kCompositeSlotCapacity(0),
       kFusedPhases(false), kPatternsPerGroup(0), kGroupSize(128), fContractFused(0) {
 }
 
@@ -83,6 +83,9 @@ int BeagleGPUContractImpl<BEAGLE_GPU_GENERIC>::createInstance(
 
     const char* minChain = getenv("BEAGLE_CONTRACT_MIN_CHAIN");
     kMinChain = (minChain != NULL ? atoi(minChain) : 8);
+    kExpand = ((requirementFlags | preferenceFlags) & BEAGLE_FLAG_CONTRACT_EXPAND) != 0;
+    const char* partial = getenv("BEAGLE_CONTRACT_PARTIAL");
+    kPartial = (partial != NULL && atoi(partial) != 0);
     fContract = this->gpu->GetFunction("kernelContractPhase");
     const char* fused = getenv("BEAGLE_CONTRACT_FUSED");
     kFusedPhases = (fused != NULL && atoi(fused) != 0);
@@ -108,7 +111,7 @@ int BeagleGPUContractImpl<BEAGLE_GPU_GENERIC>::updatePartials(const int* operati
     if (operationCount == 0) return BEAGLE_SUCCESS;
 
     if ((partialsType & BEAGLE_PARTIALS_TOP) ||
-        !hScheduler.update(operations, operationCount, BEAGLE_OP_COUNT, kMinChain, hSchedule))   // run as given
+        !hScheduler.update(operations, operationCount, BEAGLE_OP_COUNT, kMinChain, hSchedule, kExpand, kPartial))   // run as given
         return BeagleGPUImpl<Real>::updatePartials(operations, operationCount, cumulativeScalingIndex, partialsType);
 
     GPUInterface* gpuIf = this->gpu;
@@ -137,8 +140,8 @@ int BeagleGPUContractImpl<BEAGLE_GPU_GENERIC>::updatePartials(const int* operati
         std::copy(phases.begin(), phases.end(), hTable.begin());
     auto encodeEdge = [&](const Edge& e, int* r) {
         const bool composite = (e.kind == EDGE_COMPOSITE);
-        r[0] = (int) (composite ? slotElements * e.index : (size_t) matrixStride * e.index);
-        r[1] = composite ? 1 : 0;
+        r[0] = (int) (composite ? slotElements * e.index : (e.kind == EDGE_IDENTITY ? 0 : (size_t) matrixStride * e.index));
+        r[1] = composite ? 1 : (e.kind == EDGE_IDENTITY ? 2 : 0);
     };
     auto encodeInput = [&](const Input& in, int* r) {
         const bool states = (this->dStates[in.buffer] != 0);
@@ -150,7 +153,7 @@ int BeagleGPUContractImpl<BEAGLE_GPU_GENERIC>::updatePartials(const int* operati
         const Step& st = hSchedule.steps[i];
         int* r = &hTable[headWords + i * kRecordWords];
         r[0] = st.kind;
-        r[1] = (int) (st.kind == STEP_NODE ? this->getPartialsOffsetElements(st.dest) : slotElements * st.dest);
+        r[1] = (int) (st.kind != STEP_COMPRESS ? this->getPartialsOffsetElements(st.dest) : slotElements * st.dest);
         r[2] = st.scaleMode;
         r[3] = (st.scaleMode != SCALE_NONE ? st.scaleIndex * (int) scaleSize : 0);
         encodeInput(st.child[0], r + 4);
@@ -248,7 +251,7 @@ BEAGLE_GPU_TEMPLATE
 int BeagleGPUContractImpl<BEAGLE_GPU_GENERIC>::getInstanceDetails(BeagleInstanceDetails* returnInfo) {
     int rc = BeagleGPUImpl<Real>::getInstanceDetails(returnInfo);
     if (rc == BEAGLE_SUCCESS && returnInfo != NULL) {
-        returnInfo->flags |= BEAGLE_FLAG_PARALLELOPS_CONTRACT;
+        returnInfo->flags |= BEAGLE_FLAG_PARALLELOPS_CONTRACT | (kExpand ? BEAGLE_FLAG_CONTRACT_EXPAND : 0);
         returnInfo->implName = getInstanceName();
     }
     return rc;
@@ -329,7 +332,7 @@ const long long BeagleGPUContractImplFactory<BEAGLE_GPU_GENERIC>::getFlags() {
           BEAGLE_FLAG_INVEVEC_STANDARD | BEAGLE_FLAG_INVEVEC_TRANSPOSED |
           BEAGLE_FLAG_PREORDER_TRANSPOSE_MANUAL | BEAGLE_FLAG_PREORDER_TRANSPOSE_AUTO |
           BEAGLE_FLAG_PARALLELOPS_GRID | BEAGLE_FLAG_PARALLELOPS_STREAMS |
-          BEAGLE_FLAG_PARALLELOPS_CONTRACT;
+          BEAGLE_FLAG_PARALLELOPS_CONTRACT | BEAGLE_FLAG_CONTRACT_EXPAND;
 
 #ifdef CUDA
     flags |= BEAGLE_FLAG_FRAMEWORK_CUDA |

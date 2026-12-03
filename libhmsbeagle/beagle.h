@@ -176,6 +176,7 @@ enum BeagleFlags {
     BEAGLE_FLAG_PARALLELOPS_GRID    = 1 << 29    /**< Operations in updatePartials may be folded into single kernel launch (necessary for partitions; typically performs better for problems with fewer pattern sites) */
     /*  BEAGLE_FLAG_PARALLELOPS_FUSED       (1LL << 46), defined after this enum */
     /*  BEAGLE_FLAG_PARALLELOPS_CONTRACT    (1LL << 47), defined after this enum */
+    /*  BEAGLE_FLAG_CONTRACT_EXPAND         (1LL << 49), defined after this enum */
 
     /*  BEAGLE_FLAG_PREORDER_TRANSPOSE_MANUAL (1LL << 34), defined after this enum */
     /*  BEAGLE_FLAG_PREORDER_TRANSPOSE_AUTO   (1LL << 31), defined after this enum */
@@ -242,6 +243,7 @@ enum BeagleFlags {
 #define BEAGLE_FLAG_FRAMEWORK_TINYGPU         (1LL << 45) /**< Use TinyGPU USB4/Thunderbolt eGPU implementation */
 #define BEAGLE_FLAG_PARALLELOPS_FUSED         (1LL << 46) /**< TEST: updatePartials makes one kernel launch, with the operation loop inside the kernel (BUILD_FUSED plugins only) */
 #define BEAGLE_FLAG_PARALLELOPS_CONTRACT      (1LL << 47) /**< TEST: updatePartials reorders its operations by parallel tree contraction (ContractionSchedule.h; CPU, manual scaling with raw scalers; as a preference only) */
+#define BEAGLE_FLAG_CONTRACT_EXPAND           (1LL << 49) /**< TEST: with PARALLELOPS_CONTRACT, fill in the partials of the nodes compression removed. Without it only the root and the nodes not removed hold their partials, so the partials of a call are right for a root likelihood but not for anything that reads internal partials later (path updates, pre-order, derivatives) */
 
 
 /**

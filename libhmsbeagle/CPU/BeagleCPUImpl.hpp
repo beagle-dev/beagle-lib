@@ -402,6 +402,11 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::createInstance(int tipCount,
         kFlags |= BEAGLE_FLAG_PARALLELOPS_CONTRACT;
         const char* minChain = getenv("BEAGLE_CONTRACT_MIN_CHAIN");
         kContractMinChain = (minChain != NULL ? atoi(minChain) : 8);
+        kContractExpand = ((requirementFlags | preferenceFlags) & BEAGLE_FLAG_CONTRACT_EXPAND) != 0;
+        if (kContractExpand)
+            kFlags |= BEAGLE_FLAG_CONTRACT_EXPAND;
+        const char* partial = getenv("BEAGLE_CONTRACT_PARTIAL");
+        kContractPartial = (partial != NULL && atoi(partial) != 0);
         const char* threads = getenv("BEAGLE_CONTRACT_THREADS");
         const int threadCount = (threads != NULL ? atoi(threads) : 1);
         if (threadCount > 1)
@@ -4792,6 +4797,13 @@ inline void BeagleCPUImpl<BEAGLE_CPU_GENERIC>::contractApplyEdge(REALTYPE* out, 
                                                                  int category, int pattern) const {
     const int states = S ? S : kStateCount;
     int rowStride;
+    if (in.edge.kind == beagle::contraction::EDGE_IDENTITY) { // a node's own h (partial rake): no operator
+        const REALTYPE* h = gPartials[in.buffer] +
+                            ((size_t) category * kPaddedPatternCount + pattern) * kPartialsPaddedStateCount;
+        for (int i = 0; i < states; i++)
+            out[i] = h[i];
+        return;
+    }
     const REALTYPE* e = contractEdgeMatrix(in.edge, category, pattern, rowStride);
     const int* tipStates = gTipStates[in.buffer];
     if (tipStates != NULL) { // tip states always reach their parent through a transition matrix
@@ -4827,8 +4839,24 @@ void BeagleCPUImpl<BEAGLE_CPU_GENERIC>::contractCompositeStep(const beagle::cont
     REALTYPE* v1 = v0 + states;
     REALTYPE* row = v1 + states;
 
+    if (step.kind == STEP_HALF) {
+        // h = E_0 L_0 (partial rake), never scaled
+        REALTYPE* dest = gPartials[step.dest];
+        for (int l = 0; l < kCategoryCount; l++) {
+            for (int k = 0; k < kPatternCount; k++) {
+                contractApplyEdge<S>(v0, step.child[0], l, k);
+                REALTYPE* d = dest + ((size_t) l * kPaddedPatternCount + k) * kPartialsPaddedStateCount;
+                for (int i = 0; i < states; i++)
+                    d[i] = v0[i];
+                for (int i = states; i < kPartialsPaddedStateCount; i++)
+                    d[i] = 0;
+            }
+        }
+        return;
+    }
+
     if (step.kind == STEP_NODE) {
-        // L = (E_0 L_0) o (E_1 L_1), with at least one composite edge
+        // L = (E_0 L_0) o (E_1 L_1), with at least one composite or identity edge (in place for E_0 the identity)
         REALTYPE* dest = gPartials[step.dest];
         for (int l = 0; l < kCategoryCount; l++) {
             for (int k = 0; k < kPatternCount; k++) {
@@ -4922,7 +4950,8 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::upPartialsContracted(const int* operation
     using namespace beagle::contraction;
     const int numOps = BEAGLE_OP_COUNT;
 
-    if (!gContractScheduler.update(operations, count, numOps, kContractMinChain, gContractSchedule))
+    if (!gContractScheduler.update(operations, count, numOps, kContractMinChain, gContractSchedule, kContractExpand,
+                                   kContractPartial))
         return BEAGLE_ERROR_GENERAL;
 
     if ((int) gComposites.size() < gContractSchedule.compositeSlots)

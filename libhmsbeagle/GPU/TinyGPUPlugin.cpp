@@ -112,7 +112,7 @@ TinyGPUPlugin::TinyGPUPlugin() :
 #endif
 #ifdef BEAGLE_TINYGPU_CONTRACT
             if (gpu.GetSupportsContract(i)) {   // PLAN-tree-contraction.md
-                resource.supportFlags |= BEAGLE_FLAG_PARALLELOPS_CONTRACT;
+                resource.supportFlags |= BEAGLE_FLAG_PARALLELOPS_CONTRACT | BEAGLE_FLAG_CONTRACT_EXPAND;
                 anyGPUContract = true;
             }
 #endif

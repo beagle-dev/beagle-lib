@@ -57,7 +57,10 @@
  *             tips (default 40), every shape, a third of the tips as partials.
  *
  * Options: --n N, --patterns P, --categories C, --states S, --threads T, --reps R, --min-chain K (bench, tinygpu),
- * --seed X.
+ * --seed X. --expand (tinygpu, replay): contraction instances fill in the nodes compression removed
+ * (BEAGLE_FLAG_CONTRACT_EXPAND); without it their buffers are not checked where they are not filled in (path updates,
+ * and the removed nodes of full traversals). BEAGLE_CONTRACT_PARTIAL=1 in the environment: partial rake instead of
+ * the rake of whole nodes (the default). --check covers both rakes, with and without expansion.
  */
 
 #include <algorithm>
@@ -105,6 +108,7 @@ struct Options {
     std::string framework = "tinygpu";     // --framework tinygpu|opencl (--gradient)
     bool dbl = false;                      // --double (--gradient)
     bool poison = false;                   // --poison (--gradient)
+    bool expand = false;                   // --expand (tinygpu, replay): BEAGLE_FLAG_CONTRACT_EXPAND
 } gOpt;
 
 struct Instance {
@@ -180,13 +184,17 @@ double logL(const Instance& in, const Tree& t, int scaling, int root = -1, bool 
 // buffersB: the buffer of each node in a and in b (empty: node v's is v)
 double partialsDifference(const Instance& a, const Instance& b, const Tree& t, int patterns, int states,
                           int categories, const std::vector<int>& buffersA = std::vector<int>(),
-                          const std::vector<int>& buffersB = std::vector<int>()) {
+                          const std::vector<int>& buffersB = std::vector<int>(),
+                          const std::vector<char>* skipB = nullptr) {   // skipB: b's buffers not to compare
     const size_t size = (size_t) patterns * states * categories;
     std::vector<double> pa(size), pb(size);
     double worst = 0;
     for (int v = t.n; v < 2 * t.n - 1; v++) {
+        const int bufferB = buffersB.empty() ? v : buffersB[v];
+        if (skipB != nullptr && bufferB < (int) skipB->size() && (*skipB)[bufferB])
+            continue;
         beagleGetPartials(a.id, buffersA.empty() ? v : buffersA[v], BEAGLE_OP_NONE, pa.data());
-        beagleGetPartials(b.id, buffersB.empty() ? v : buffersB[v], BEAGLE_OP_NONE, pb.data());
+        beagleGetPartials(b.id, bufferB, BEAGLE_OP_NONE, pb.data());
         for (int k = 0; k < patterns; k++) {
             double ma = 0, mb = 0;
             for (int c = 0; c < categories; c++)
@@ -278,6 +286,26 @@ Calls makeCalls(const Tree& t, const std::vector<int>& nodes, bool path, int sca
 
 int callOps(const std::vector<int>& ops) { return (int) ops.size() / BEAGLE_OP_COUNT; }
 
+// the buffers of a call that hold no partials after it without expansion: those of the nodes compression removed
+std::vector<char> removedBuffers(const std::vector<int>& ops, int minChain, bool partial) {
+    std::vector<char> skip;
+    beagle::contraction::Schedule s;
+    if (minChain > 0 && beagle::contraction::buildSchedule(ops.data(), callOps(ops), BEAGLE_OP_COUNT, minChain, s,
+                                                           false, partial))
+        for (int u : s.removed) {
+            const int buffer = ops[(size_t) u * BEAGLE_OP_COUNT];
+            if (buffer >= (int) skip.size())
+                skip.resize(buffer + 1, 0);
+            skip[buffer] = 1;
+        }
+    return skip;
+}
+
+bool partialRake() {
+    const char* partial = getenv("BEAGLE_CONTRACT_PARTIAL");
+    return partial != NULL && atoi(partial) != 0;
+}
+
 int gFailures = 0;
 
 void report(bool ok, const std::string& what) {
@@ -289,7 +317,7 @@ void report(bool ok, const std::string& what) {
 
 // one tree shape, state count, scaling mode and implementation: full traversal, then path updates
 void checkOne(const std::string& shape, int n, int states, int patterns, int scaling, long long vector,
-              const char* minChain = "1") {
+              const char* minChain = "1", bool partial = true, bool expand = true) {
     const int categories = 3;
     Tree t = makeTree(shape, n);
     Model m(states, categories);
@@ -300,7 +328,15 @@ void checkOne(const std::string& shape, int n, int states, int patterns, int sca
     const long long pref = BEAGLE_FLAG_PRECISION_DOUBLE | BEAGLE_FLAG_SCALING_MANUAL | BEAGLE_FLAG_SCALERS_RAW |
                            vector;
     Instance a = create(t, patterns, m, pref, 0);
-    Instance b = create(t, patterns, m, pref | BEAGLE_FLAG_PARALLELOPS_CONTRACT, 0, "3", minChain);
+    setenv("BEAGLE_CONTRACT_PARTIAL", partial ? "1" : "0", 1);
+    Instance b = create(t, patterns, m, pref | BEAGLE_FLAG_PARALLELOPS_CONTRACT | (expand ? BEAGLE_FLAG_CONTRACT_EXPAND : 0),
+                        0, "3", minChain);
+    unsetenv("BEAGLE_CONTRACT_PARTIAL");
+    // without expansion the removed nodes' buffers hold no partials: full traversals only, without those buffers
+    const bool removes = !expand && atoi(minChain) > 0;
+    std::vector<char> skip;
+    char variant[32];
+    snprintf(variant, sizeof(variant), "%s%s", partial ? "partial" : "whole", expand ? "+expand" : "");
     if (a.id < 0 || b.id < 0) {
         report(false, "instance creation " + shape);
         return;
@@ -321,10 +357,11 @@ void checkOne(const std::string& shape, int n, int states, int patterns, int sca
     char label[256];
     auto compare = [&](const char* what) {
         const double la = logL(a, t, scaling), lb = logL(b, t, scaling);
-        const double dp = partialsDifference(a, b, t, patterns, states, categories);
+        const double dp = partialsDifference(a, b, t, patterns, states, categories, std::vector<int>(),
+                                             std::vector<int>(), &skip);
         const double tol = 1e-9 * std::max(1.0, std::fabs(la));
-        snprintf(label, sizeof(label), "%-9s n %4d S %2d scaling %d chain %s %-22s %-5s logL %.10f vs %.10f, "
-                 "partials %.2e", shape.c_str(), n, states, scaling, minChain, b.impl.c_str(), what, la, lb, dp);
+        snprintf(label, sizeof(label), "%-9s n %4d S %2d scaling %d chain %s %-14s %-22s %-5s logL %.10f vs %.10f, "
+                 "partials %.2e", shape.c_str(), n, states, scaling, minChain, variant, b.impl.c_str(), what, la, lb, dp);
         const bool ok = std::fabs(la - lb) <= tol && dp <= 1e-9 && std::isfinite(la);
         report(ok, label);
         return ok;
@@ -335,9 +372,17 @@ void checkOne(const std::string& shape, int n, int states, int patterns, int sca
     std::vector<int> ops = operationsFor(t, all, firstScaling);
     for (const Instance* in : {&a, &b})
         beagleUpdatePartials(in->id, (const BeagleOperation*) ops.data(), (int) all.size(), BEAGLE_OP_NONE);
+    if (removes)
+        skip = removedBuffers(ops, atoi(minChain), partial);
     bool ok = compare("full");
+    if (removes && scaling == 2) {   // the factors the full traversal wrote, read by another
+        ops = operationsFor(t, all, 2);
+        for (const Instance* in : {&a, &b})
+            beagleUpdatePartials(in->id, (const BeagleOperation*) ops.data(), (int) all.size(), BEAGLE_OP_NONE);
+        ok = compare("read") && ok;
+    }
 
-    for (int update = 0; update < 6; update++) {
+    for (int update = 0; update < (removes ? 0 : 6); update++) {
         const int v = uniformInt(2 * n - 1);
         if (v == t.root)
             continue;
@@ -352,7 +397,7 @@ void checkOne(const std::string& shape, int n, int states, int patterns, int sca
     }
     // calls as BEAST makes them: every call writes the recomputed nodes' other buffers, path updates of random branches
     // (the shape of the list changes) and full traversals (it does not)
-    {
+    if (!removes) {
         Flips flips(t);
         for (int call = 0; call < 6; call++) {
             std::vector<int> nodes;
@@ -375,8 +420,9 @@ void checkOne(const std::string& shape, int n, int states, int patterns, int sca
             const double la = logL(a, t, scaling, root), lb = logL(b, t, scaling, root);
             const std::vector<int> buffers = flips.buffers();
             const double dp = partialsDifference(a, b, t, patterns, states, categories, buffers, buffers);
-            snprintf(label, sizeof(label), "%-9s n %4d S %2d scaling %d chain %s %-22s flip call %d logL %.10f vs %.10f, "
-                     "partials %.2e", shape.c_str(), n, states, scaling, minChain, b.impl.c_str(), call, la, lb, dp);
+            snprintf(label, sizeof(label), "%-9s n %4d S %2d scaling %d chain %s %-14s %-22s flip call %d logL %.10f vs "
+                     "%.10f, partials %.2e", shape.c_str(), n, states, scaling, minChain, variant, b.impl.c_str(), call,
+                     la, lb, dp);
             const bool good = std::fabs(la - lb) <= 1e-9 * std::max(1.0, std::fabs(la)) && dp <= 1e-9 &&
                               std::isfinite(la);
             report(good, label);
@@ -397,8 +443,8 @@ void checkOne(const std::string& shape, int n, int states, int patterns, int sca
         }
         beagleCalculateRootLogLikelihoods(a.id, &t.root, &zero, &zero, &cumulative, 1, &outA);
         beagleCalculateRootLogLikelihoods(b.id, &t.root, &zero, &zero, &cumulative, 1, &outB);
-        snprintf(label, sizeof(label), "%-9s n %4d S %2d chain %s %-22s cumulative in updatePartials: %.10f vs %.10f",
-                 shape.c_str(), n, states, minChain, b.impl.c_str(), outA, outB);
+        snprintf(label, sizeof(label), "%-9s n %4d S %2d chain %s %-14s %-22s cumulative in updatePartials: %.10f vs %.10f",
+                 shape.c_str(), n, states, minChain, variant, b.impl.c_str(), outA, outB);
         const bool cumOk = std::fabs(outA - outB) <= 1e-9 * std::max(1.0, std::fabs(outA));
         report(cumOk, label);
         ok = ok && cumOk;
@@ -410,31 +456,45 @@ void checkOne(const std::string& shape, int n, int states, int patterns, int sca
 
 int check() {
     const char* shapes[] = {"balanced", "pectinate", "random", "serial"};
-    for (long long vector : {(long long) BEAGLE_FLAG_VECTOR_NONE, (long long) BEAGLE_FLAG_VECTOR_SSE}) {
-        for (int states : {4, 20}) {
-            for (const char* shape : shapes) {
-                for (int n : {2, 3, 5, 17, 64}) {
-                    for (int scaling : {0, 1, 2}) {
-                        for (const char* minChain : {"1", "0", "3"})
-                            checkOne(shape, n, states, states == 4 ? 37 : 11, scaling, vector, minChain);
+    // the rake of whole nodes with expansion (as before partial rake), partial rake with and without expansion
+    const bool variants[3][2] = {{false, true}, {true, true}, {true, false}};
+    for (const auto& variant : variants) {
+        const bool partial = variant[0], expand = variant[1];
+        for (long long vector : {(long long) BEAGLE_FLAG_VECTOR_NONE, (long long) BEAGLE_FLAG_VECTOR_SSE}) {
+            for (int states : {4, 20}) {
+                for (const char* shape : shapes) {
+                    for (int n : {2, 3, 5, 17, 64}) {
+                        for (int scaling : {0, 1, 2}) {
+                            for (const char* minChain : {"1", "0", "3"})
+                                checkOne(shape, n, states, states == 4 ? 37 : 11, scaling, vector, minChain, partial,
+                                         expand);
+                        }
                     }
                 }
             }
         }
+        // underflow without scaling factors would make these fail: a deep tree with many sites
+        checkOne("pectinate", 1500, 4, 64, 1, BEAGLE_FLAG_VECTOR_NONE, "1", partial, expand);
+        checkOne("pectinate", 1500, 4, 64, 2, BEAGLE_FLAG_VECTOR_SSE, "1", partial, expand);
+        checkOne("serial", 1000, 4, 64, 1, BEAGLE_FLAG_VECTOR_SSE, "1", partial, expand);
     }
-    // underflow without scaling factors would make these fail: a deep tree with many sites
-    checkOne("pectinate", 1500, 4, 64, 1, BEAGLE_FLAG_VECTOR_NONE);
-    checkOne("pectinate", 1500, 4, 64, 2, BEAGLE_FLAG_VECTOR_SSE);
-    checkOne("serial", 1000, 4, 64, 1, BEAGLE_FLAG_VECTOR_SSE);
     printf("%s (%d failures)\n", gFailures ? "FAILED" : "PASSED", gFailures);
     return gFailures ? 1 : 0;
 }
 
 // work per pattern and category, in multiply-adds: a node step 2 S^2 (+ S), a compress S^3 + 2 S^2
 double workOf(const beagle::contraction::Schedule& s, int count, int S) {
+    using namespace beagle::contraction;
     double w = 0;
-    for (const auto& st : s.steps)
-        w += st.kind == beagle::contraction::STEP_COMPRESS ? (double) S * S * S + 2.0 * S * S : 2.0 * S * S + S;
+    for (const auto& st : s.steps) {
+        const double first = st.child[0].edge.kind == EDGE_IDENTITY ? 0.0 : (double) S * S;   // E_0 L_0 (identity: h)
+        if (st.kind == STEP_COMPRESS)
+            w += (double) S * S * S + S * S + first;
+        else if (st.kind == STEP_HALF)
+            w += first;
+        else
+            w += first + (double) S * S + S;
+    }
     return w / (count * (2.0 * S * S + S));
 }
 
@@ -539,7 +599,8 @@ void bench() {
     printf("CPU, double, S %d, C %d, P %d, n %d; minimum over %d calls, microseconds per updatePartials (scale "
            "writes; mean over a cycle of calls whose buffers flip and, for path updates, whose branches change). Threads: "
            "BEAGLE_CONTRACT_THREADS (rake, contract) or beagleSetCPUThreadCount (given-T). "
-           "Contraction with minimum chain %s.\n\n", S, C, patterns, n, gOpt.reps, gOpt.minChain.c_str());
+           "Contraction with minimum chain %s, %s rake, %s.\n\n", S, C, patterns, n, gOpt.reps, gOpt.minChain.c_str(),
+           partialRake() ? "partial" : "whole-node", gOpt.expand ? "with expansion" : "without expansion");
     std::vector<int> threadCounts = {1};
     for (int th = 2; th <= gOpt.threads; th *= 2)
         threadCounts.push_back(th);
@@ -591,8 +652,9 @@ void bench() {
                    run(BEAGLE_FLAG_THREADING_CPP, nullptr, nullptr, gOpt.threads));
             for (int th : threadCounts) {
                 const std::string ts = std::to_string(th);
-                printf("  %8.1f %9.1f", run(BEAGLE_FLAG_PARALLELOPS_CONTRACT, ts.c_str(), "0", 1),
-                       run(BEAGLE_FLAG_PARALLELOPS_CONTRACT, ts.c_str(), gOpt.minChain.c_str(), 1));
+                const long long contract = BEAGLE_FLAG_PARALLELOPS_CONTRACT | (gOpt.expand ? BEAGLE_FLAG_CONTRACT_EXPAND : 0);
+                printf("  %8.1f %9.1f", run(contract, ts.c_str(), "0", 1),
+                       run(contract, ts.c_str(), gOpt.minChain.c_str(), 1));
             }
             printf("\n");
             fflush(stdout);
@@ -884,9 +946,14 @@ int replay(int resource, long long pref, long long req, long long cpuPref) {
                 setenv("BEAGLE_CONTRACT_FUSED", "1", 1);
             else
                 unsetenv("BEAGLE_CONTRACT_FUSED");
+            const long long expandFlag = gOpt.expand ? BEAGLE_FLAG_CONTRACT_EXPAND : 0;
             const long long extra = fusedKind ? BEAGLE_FLAG_PARALLELOPS_FUSED :
-                                    ((kind == 1 || kind == 2 || kind == 6 || kind == 7) ? BEAGLE_FLAG_PARALLELOPS_CONTRACT : 0);
-            const long long cpuExtra = kind == 4 ? BEAGLE_FLAG_THREADING_CPP : (cpuContract ? BEAGLE_FLAG_PARALLELOPS_CONTRACT : 0);
+                                    ((kind == 1 || kind == 2 || kind == 6 || kind == 7) ?
+                                     BEAGLE_FLAG_PARALLELOPS_CONTRACT | expandFlag : 0);
+            const long long cpuExtra = kind == 4 ? BEAGLE_FLAG_THREADING_CPP :
+                                       (cpuContract ? BEAGLE_FLAG_PARALLELOPS_CONTRACT | expandFlag : 0);
+            // without expansion a contraction instance's removed nodes hold no partials (and the paths read them)
+            const bool unchecked = (kind == 2 || kind == 7 || kind == 9) && !gOpt.expand && atoi(minChain) > 0;
             in.id = beagleCreateInstance(n, 2 * (n - 1), n, S, P, 1, r.matrices, C, r.scales + 2, gpu ? &resource : NULL,
                                          gpu ? 1 : 0, gpu ? pref : cpuPref | cpuExtra,
                                          gpu ? req | extra : BEAGLE_FLAG_FRAMEWORK_CPU, &details);
@@ -950,8 +1017,8 @@ int replay(int resource, long long pref, long long req, long long cpuPref) {
                     }
                 }
             }
-            std::string verdict = kind == 3 ? "reference" : "ok";
-            if (kind != 3 && !(dp < 2e-3)) {
+            std::string verdict = kind == 3 ? "reference" : (unchecked ? "unchecked (no expansion)" : "ok");
+            if (kind != 3 && !unchecked && !(dp < 2e-3)) {
                 char why[64];
                 snprintf(why, sizeof(why), "FAIL partials %.2e", dp);
                 verdict = why;
@@ -1509,7 +1576,8 @@ int tinygpu() {
                             const bool contraction = (v == 1 || v == 2 || v >= 6);
                             const char* minChain = (v == 1 || v == 6) ? "0" : chain.c_str();
                             const long long extra = v == 5 ? BEAGLE_FLAG_PARALLELOPS_FUSED :
-                                                    (contraction ? BEAGLE_FLAG_PARALLELOPS_CONTRACT : 0);
+                                                    (contraction ? BEAGLE_FLAG_PARALLELOPS_CONTRACT |
+                                                     (gOpt.expand ? BEAGLE_FLAG_CONTRACT_EXPAND : 0) : 0);
                             if (v >= 6)
                                 setenv("BEAGLE_CONTRACT_FUSED", "1", 1);
                             else
@@ -1543,17 +1611,26 @@ int tinygpu() {
                                                  callOps(calls.ops[i]), BEAGLE_OP_NONE);
                         };
                         auto logLOf = [&](int i) { return logL(in, t, 1, calls.roots[i], !read); };
+                        // without expansion the removed nodes hold no partials: path updates read them, so they are not
+                        // checked, and full traversals are checked without them
+                        const bool removes = (v == 2 || v == 7) && !gOpt.expand && atoi(chain.c_str()) > 0;
+                        if (removes && which == 1 && verdict == "ok")
+                            verdict = "unchecked (no expansion)";
                         // the first half of the cycle, then the whole of it, against the reference
                         for (int i = 0; i < nCalls; i++) {
                             call(i);
                             if (i + 1 != calls.half && i + 1 != nCalls)
                                 continue;
+                            if (removes && which == 1)
+                                continue;
                             const bool end = (i + 1 == nCalls);
                             const double l = logLOf(i);
                             double dp = 0;
+                            const std::vector<char> skip = removes ? removedBuffers(calls.ops[i], atoi(chain.c_str()),
+                                                                                    partialRake()) : std::vector<char>();
                             if (end || (long) n * P <= 2000000)
                                 dp = partialsDifference(ref, in, t, P, S, C, std::vector<int>(),
-                                                        end ? std::vector<int>() : calls.midBuffers);
+                                                        end ? std::vector<int>() : calls.midBuffers, &skip);
                             if (!(std::fabs(l - refLogL) <= 2e-5 * std::fabs(refLogL) + 1e-2 && dp < 1e-3)) {
                                 char why[160];
                                 snprintf(why, sizeof(why), "FAIL(%d%s: logL %.4f vs %.4f, partials %.2e)", v,
@@ -1684,6 +1761,8 @@ int main(int argc, char** argv) {
             gOpt.phased = true;
         else if (a == "--min-chain")
             gOpt.minChain = next();
+        else if (a == "--expand")
+            gOpt.expand = true;
         else if (a == "--seed")
             gOpt.seed = (unsigned) atoi(next());
         else {

@@ -318,6 +318,8 @@ protected:
     beagle::contraction::Scheduler gContractScheduler;  // keeps the schedule while the dirty forest keeps its shape
     beagle::contraction::Schedule gContractSchedule;
     int kContractMinChain = 8;                        // BEAGLE_CONTRACT_MIN_CHAIN (0: levels by height, no compress)
+    bool kContractExpand = false;                     // BEAGLE_FLAG_CONTRACT_EXPAND: fill in the removed nodes
+    bool kContractPartial = false;                    // BEAGLE_CONTRACT_PARTIAL=1: partial rake; default 0, whole nodes
     std::vector<std::vector<REALTYPE> > gComposites;  // [slot][category][pattern][S x S]
     beagle::PhasePool* gContractPool = nullptr;       // BEAGLE_CONTRACT_THREADS > 1: workers that share each phase
 

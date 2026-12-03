@@ -51,6 +51,7 @@ public enum BeagleFlag {
     PARALLELOPS_GRID(1 << 29, "Operations in updatePartials may be folded into single kernel launch (necessary for partitions; typically performs better for problems with fewer pattern sites)"),
     PARALLELOPS_FUSED(1L << 46, "updatePartials makes one kernel launch, with the operation loop inside the kernel"),
     PARALLELOPS_CONTRACT(1L << 47, "updatePartials reorders its operations by parallel tree contraction"),
+    CONTRACT_EXPAND(1L << 49, "with PARALLELOPS_CONTRACT, fill in the partials of the nodes compression removed"),
 
     PREORDER_TRANSPOSE_MANUAL(1L << 34, "Pre-order transition matrices passed to BEAGLE have been transposed"),
     PREORDER_TRANSPOSE_AUTO(1L << 31, "Automatically transpose pre-order transition matrices"),

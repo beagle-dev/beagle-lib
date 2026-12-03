@@ -16,11 +16,19 @@
  *
  *   rake      a node whose dirty children are all complete is computed as usual (both children reached through
  *             their edge operators): a STEP_NODE.
+ *             With partial rake (Collienne and Kuehnert's rake), every child is folded into its parent as soon as it is
+ *             available (clean, or complete in an earlier phase), even while the parent's other child is pending: the
+ *             parent's buffer first holds h = E_a L_a (a STEP_HALF), and the node completes when its last child is
+ *             folded in place, L = h o (E_c L_c) (a STEP_NODE whose first child is the node's own buffer through
+ *             EDGE_IDENTITY). Compress and expansion then read h instead of computing E_a L_a again. A node still
+ *             completes in the phase its last child allows, so the phases are the same; the work moves earlier.
  *   compress  a node m with one complete child a and one pending child c, below a parent p, is removed: c's edge
  *             operator becomes  E_c' = E_m diag(E_a L_a) E_c / sigma_m,  a per-pattern S x S composite (STEP_COMPRESS).
  *             Removed nodes are chosen alternately along each chain, so no two are adjacent.
  *   expand    after the root is complete, the removed nodes are filled in, last round first:
  *             L_m = (E_a L_a) o (E_c L_c) / sigma_m  with c's edge before m's removal (a STEP_NODE that reads sigma_m).
+ *             Only on request (expand): without it a removed node's buffer is left as it is (with partial rake, h), so
+ *             only the root and the nodes that were not removed hold their partials; Schedule::removed lists the others.
  *
  * Every node still gets exactly one scale factor per pattern (sigma_m for a removed node, written by its compress and
  * read by its expansion), so scale buffers and the cumulative scale buffer mean what they mean for the operations as
@@ -41,7 +49,8 @@ namespace contraction {
 
 enum EdgeKind {
     EDGE_MATRIX    = 0, // a transition-matrix buffer (per category, shared by all patterns)
-    EDGE_COMPOSITE = 1  // a composite slot (per category and per pattern, S x S)
+    EDGE_COMPOSITE = 1, // a composite slot (per category and per pattern, S x S)
+    EDGE_IDENTITY  = 2  // none: the input's partials as they are (partial rake: a node's own h)
 };
 
 struct Edge {
@@ -56,7 +65,8 @@ struct Input {
 
 enum StepKind {
     STEP_NODE     = 0, // dest partials = (E_0 L_0) o (E_1 L_1), scaled as scaleMode says
-    STEP_COMPRESS = 1  // dest composite = top diag(E_0 L_0) child[1].edge, scaled as scaleMode says
+    STEP_COMPRESS = 1, // dest composite = top diag(E_0 L_0) child[1].edge, scaled as scaleMode says
+    STEP_HALF     = 2  // dest partials = E_0 L_0, not scaled (partial rake; child[1] is not used)
 };
 
 enum ScaleMode {
@@ -80,7 +90,10 @@ struct Schedule {
     std::vector<int> phaseStart;   // phase p is steps[phaseStart[p], phaseStart[p + 1]); its steps are independent
     int compositeSlots = 0;        // composite slots needed (slots are reused once free)
     int compressCount  = 0;
+    int halfCount      = 0;
     int rounds         = 0;
+    std::vector<int> removed;      // the operations (positions in the list) compress removed; without expansion their
+                                   // buffers do not hold their partials
     int phaseCount() const { return phaseStart.empty() ? 0 : (int) phaseStart.size() - 1; }
 };
 
@@ -93,18 +106,22 @@ struct Schedule {
  *
  * ops holds count operations of numOps ints each (BEAGLE_OP_COUNT layout: parent, write scale, read scale, child 1,
  * matrix 1, child 2, matrix 2). minChain 0 only rakes (the level schedule by height); otherwise nodes are compressed
- * on chains of at least minChain nodes (1: every chain, as Miller and Reif).
+ * on chains of at least minChain nodes (1: every chain, as Miller and Reif). expand: fill in the removed nodes at the
+ * end; partial: partial rake (above).
  * update returns false, with s empty, for a list contraction does not reorder: a degree-2 operation, a buffer written
  * twice or read by two operations, a buffer read before an operation of the list writes it, or a scale buffer written
  * twice or both written and read.
  */
 class Scheduler {
 public:
-    bool update(const int* ops, int count, int numOps, int minChain, Schedule& s) {
+    bool update(const int* ops, int count, int numOps, int minChain, Schedule& s, bool expand = true,
+                bool partial = false) {
         if (readList(ops, count, numOps)) {
-            if (fMinChain != minChain || fShape != fLinks) {
+            if (fMinChain != minChain || fExpand != expand || fPartial != partial || fShape != fLinks) {
                 fShape = fLinks;
                 fMinChain = minChain;
+                fExpand = expand;
+                fPartial = partial;
                 fValid = plan(count, minChain);
                 fBuilds++;
             }
@@ -151,17 +168,19 @@ private:
     std::vector<int> fLinks;    // per operation and child slot: the operation that computes the child, or -1 (clean)
     std::vector<int> fShape;    // the links fPlan was built for
     int fMinChain = -1;
+    bool fExpand = true, fPartial = false;
     bool fValid = false;
     long fBuilds = 0;
 
     std::vector<PlanStep> fPlan;
     std::vector<int> fPhaseStart;
-    int fSlots = 0, fCompress = 0, fRounds = 0;
+    std::vector<int> fRemovedOps;
+    int fSlots = 0, fCompress = 0, fHalves = 0, fRounds = 0;
 
     // working storage, kept between builds
     std::vector<int> wChild, wParent, wSlot, wPending, wAbove, wBelow, wFree, wRelease, wReady, wNextReady, wActive;
     std::vector<PlanEdge> wEdge;
-    std::vector<char> wDone, wRemoved, wSelected, wCandidate;
+    std::vector<char> wDone, wRemoved, wSelected, wCandidate, wFolded;   // wFolded: per child slot (partial rake)
     std::vector<PlanStep> wExpand;
     std::vector<int> wExpandStart;
 
@@ -229,6 +248,16 @@ private:
         return PlanInput{v, -1, wEdge[v]};
     }
 
+    // node u's own buffer as it is: the h its folded children left there (partial rake)
+    static PlanInput ownHalf(int u) {
+        return PlanInput{u, -1, PlanEdge{EDGE_IDENTITY, -1, -1}};
+    }
+
+    bool available(int u, int k) const {
+        const int v = wChild[2 * u + k];
+        return v < 0 || wDone[v];
+    }
+
     bool pending(int u, int k) const {
         const int v = wChild[2 * u + k];
         return v >= 0 && !wDone[v];
@@ -244,9 +273,11 @@ private:
 
     // the schedule of a forest of count operations with links fShape, as steps over positions in the list
     bool plan(int count, int minChain) {
+        const bool partial = fPartial, expandRemoved = fExpand;
         fPlan.clear();
         fPhaseStart.clear();
-        fSlots = fCompress = fRounds = 0;
+        fSlots = fCompress = fHalves = fRounds = 0;
+        fRemovedOps.clear();
         wChild = fShape;
         wParent.assign(count, -1);
         wSlot.assign(count, -1);
@@ -255,6 +286,7 @@ private:
         wRemoved.assign(count, 0);
         wSelected.assign(count, 0);
         wCandidate.assign(count, 0);
+        wFolded.assign(2 * (size_t) count, 0);
         wPending.resize(count);   // dirty children not yet complete
         wAbove.resize(count);
         wBelow.resize(count);
@@ -297,10 +329,38 @@ private:
                 st.op = u;
                 st.slot = -1;
                 st.expand = false;
-                st.child[0] = inputOf(u, 0);
-                st.child[1] = inputOf(u, 1);
+                const int folded = wFolded[2 * u] ? 0 : (wFolded[2 * u + 1] ? 1 : -1);
+                if (folded < 0) {
+                    st.child[0] = inputOf(u, 0);
+                    st.child[1] = inputOf(u, 1);
+                } else {   // the last child into h, in place
+                    st.child[0] = ownHalf(u);
+                    st.child[1] = inputOf(u, 1 - folded);
+                }
                 st.top = PlanEdge{EDGE_MATRIX, -1, -1};
                 fPlan.push_back(st);
+            }
+            // partial rake: fold every other available child into its pending parent (h = E_a L_a)
+            if (partial) {
+                for (int u : wActive) {
+                    if (wDone[u] || wRemoved[u] || wPending[u] == 0)
+                        continue;
+                    for (int k = 0; k < 2; k++) {
+                        if (wFolded[2 * u + k] || !available(u, k) || wFolded[2 * u + 1 - k])
+                            continue;
+                        PlanStep st;
+                        st.kind = STEP_HALF;
+                        st.op = u;
+                        st.slot = -1;
+                        st.expand = false;
+                        st.child[0] = inputOf(u, k);
+                        st.child[1] = inputOf(u, k);   // not read
+                        st.top = PlanEdge{EDGE_MATRIX, -1, -1};
+                        fPlan.push_back(st);
+                        wFolded[2 * u + k] = 1;
+                        fHalves++;
+                    }
+                }
             }
             for (int u : wReady) {
                 wDone[u] = 1;
@@ -319,7 +379,7 @@ private:
         }
         closePhase(begin);
 
-        for (int r = (int) wExpandStart.size() - 2; r >= 0; r--) {
+        for (int r = (int) wExpandStart.size() - 2; expandRemoved && r >= 0; r--) {
             const int first = (int) fPlan.size();
             fPlan.insert(fPlan.end(), wExpand.begin() + wExpandStart[r], wExpand.begin() + wExpandStart[r + 1]);
             closePhase(first);
@@ -378,12 +438,15 @@ private:
                 slot = fSlots++;
             }
 
+            // with partial rake the complete child is already in m's buffer as h, unless it completed in the rake just
+            // made (its fold would be in the same phase as this compress): then E_a L_a is computed here, as without
+            const bool half = wFolded[2 * m + ka] != 0;
             PlanStep cs;
             cs.kind = STEP_COMPRESS;
             cs.op = m;
             cs.slot = slot;
             cs.expand = false;
-            cs.child[0] = inputOf(m, ka);
+            cs.child[0] = half ? ownHalf(m) : inputOf(m, ka);
             cs.child[1] = inputOf(m, kp);
             cs.top = wEdge[m];
             fPlan.push_back(cs);
@@ -393,10 +456,11 @@ private:
             es.op = m;
             es.slot = -1;
             es.expand = true;
-            es.child[ka] = cs.child[0];
-            es.child[kp] = cs.child[1]; // c with its edge before this removal
+            es.child[half ? 0 : ka] = cs.child[0];
+            es.child[half ? 1 : kp] = cs.child[1]; // c with its edge before this removal
             es.top = PlanEdge{EDGE_MATRIX, -1, -1};
             wExpand.push_back(es);
+            fRemovedOps.push_back(m);
 
             if (wEdge[m].kind == EDGE_COMPOSITE)
                 wRelease.push_back(wEdge[m].op); // read only by this compress of m
@@ -420,6 +484,8 @@ private:
         auto edgeOf = [&](const PlanEdge& e) -> Edge {
             if (e.kind == EDGE_COMPOSITE)
                 return Edge{EDGE_COMPOSITE, e.op};
+            if (e.kind == EDGE_IDENTITY)
+                return Edge{EDGE_IDENTITY, -1};
             return Edge{EDGE_MATRIX, e.op < 0 ? -1 : ops[(size_t) e.op * numOps + 4 + 2 * e.slot]};
         };
         auto inputOfStep = [&](const PlanInput& x) -> Input {
@@ -429,7 +495,9 @@ private:
         s.phaseStart = fPhaseStart;
         s.compositeSlots = fSlots;
         s.compressCount = fCompress;
+        s.halfCount = fHalves;
         s.rounds = fRounds;
+        s.removed = fRemovedOps;
         s.steps.resize(fPlan.size());
         for (size_t i = 0; i < fPlan.size(); i++) {
             const PlanStep& p = fPlan[i];
@@ -440,6 +508,8 @@ private:
             st.dest = p.kind == STEP_COMPRESS ? p.slot : op[0];
             st.scaleMode = op[1] >= 0 ? (p.expand ? SCALE_READ : SCALE_WRITE) : (op[2] >= 0 ? SCALE_READ : SCALE_NONE);
             st.scaleIndex = op[1] >= 0 ? op[1] : op[2];
+            if (p.kind == STEP_HALF)   // h is never scaled: the step that completes or removes the node is
+                st.scaleMode = SCALE_NONE;
             st.child[0] = inputOfStep(p.child[0]);
             st.child[1] = inputOfStep(p.child[1]);
             st.top = edgeOf(p.top);
@@ -448,9 +518,10 @@ private:
 };
 
 // one list, scheduled once
-inline bool buildSchedule(const int* ops, int count, int numOps, int minChain, Schedule& s) {
+inline bool buildSchedule(const int* ops, int count, int numOps, int minChain, Schedule& s, bool expand = true,
+                          bool partial = false) {
     Scheduler scheduler;
-    return scheduler.update(ops, count, numOps, minChain, s);
+    return scheduler.update(ops, count, numOps, minChain, s, expand, partial);
 }
 
 } // namespace contraction

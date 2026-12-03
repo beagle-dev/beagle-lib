@@ -14,6 +14,8 @@
  *   node      L = (E_0 L_0) o (E_1 L_1): a rake or an expansion; an edge E is a transition matrix (per category) or
  *             a composite (per category and pattern), a child L tip states or partials
  *   compress  C = top diag(E_0 L_0) E_1, the composite S x S operator that replaces a removed node
+ *   half      h = E_0 L_0 (partial rake): a node's first child, folded while its other child is pending; a node step or
+ *             compress then reads h back as a child with no edge (identity: L as it is), in place for a node step
  *
  * A work-item computes one step at one pattern, for every category, so a scale factor (the maximum over the
  * categories and states of a pattern) is written without a reduction across work-items. The grid is
@@ -30,11 +32,12 @@
 
 #define CONTRACT_BLOCK_SIZE    64
 #define CONTRACT_RECORD_SIZE   16
-#define CONTRACT_KIND           0 // 0 node, 1 compress
-#define CONTRACT_DEST           1 // partials offset (node) or composite offset (compress)
+#define CONTRACT_KIND           0 // 0 node, 1 compress, 2 half
+#define CONTRACT_DEST           1 // partials offset (node, half) or composite offset (compress)
 #define CONTRACT_SCALE_MODE     2 // 0 none, 1 write, 2 read
 #define CONTRACT_SCALE          3 // scale-buffer offset
-#define CONTRACT_CHILD0         4 // 4 fields per child: data offset, 1 if tip states, edge offset, 1 if composite
+#define CONTRACT_CHILD0         4 // 4 fields per child: data offset, 1 if tip states, edge offset, 1 if composite (2: no
+                                  // edge, the partials as they are)
 #define CONTRACT_CHILD1         8
 #define CONTRACT_TOP           12 // compress: the removed node's edge offset, 1 if composite
 
@@ -43,11 +46,15 @@
     ((r)[(f) + 1] ? composites + (r)[f] + ((l) * patternCount + (k)) * (STATE_COUNT * STATE_COUNT)\
                   : matrices + (r)[f] + (l) * (STATE_COUNT * STATE_COUNT))
 
-// out[i] = sum_j E(i, j) L(j) for the child described at r[f..f+3], category l, pattern k
+// out[i] = sum_j E(i, j) L(j) for the child described at r[f..f+3], category l, pattern k (out = L with no edge)
 #define CONTRACT_APPLY_EDGE(out, r, f, l, k)\
     {\
         const KW_GLOBAL_VAR REAL* e = CONTRACT_EDGE_POINTER(r, (f) + 2, l, k);\
-        if (r[(f) + 1]) {\
+        if (r[(f) + 3] == 2) {\
+            const KW_GLOBAL_VAR REAL* L = partials + r[f] + ((l) * patternCount + (k)) * STATE_COUNT;\
+            for (int i = 0; i < STATE_COUNT; i++)\
+                out[i] = L[i];\
+        } else if (r[(f) + 1]) {\
             const int s = tipStates[r[f] + (k)];\
             for (int i = 0; i < STATE_COUNT; i++)\
                 out[i] = (s < STATE_COUNT) ? e[s * STATE_COUNT + i] : (REAL) 1;\
@@ -85,7 +92,17 @@ KW_DEVICE_FUNC void contractStepAt(KW_GLOBAL_VAR REAL* partials,
     REAL v0[STATE_COUNT], v1[STATE_COUNT];
     REAL max = 0;
 
-    if (r[CONTRACT_KIND] == 0) {
+    if (r[CONTRACT_KIND] == 2) {   // half: h = E_0 L_0, never scaled
+        KW_GLOBAL_VAR REAL* out = partials + dest + k * STATE_COUNT;
+        for (int l = 0; l < categoryCount; l++) {
+            CONTRACT_APPLY_EDGE(v0, r, CONTRACT_CHILD0, l, k);
+            for (int i = 0; i < STATE_COUNT; i++)
+                out[l * patternCount * STATE_COUNT + i] = v0[i];
+        }
+        return;
+    }
+
+    if (r[CONTRACT_KIND] == 0) {   /* a child with no edge is this node's own h: read before it is written, per element */
         KW_GLOBAL_VAR REAL* out = partials + dest + k * STATE_COUNT;
         for (int l = 0; l < categoryCount; l++) {
             CONTRACT_APPLY_EDGE(v0, r, CONTRACT_CHILD0, l, k);

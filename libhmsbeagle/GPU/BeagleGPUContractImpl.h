@@ -51,6 +51,8 @@ private:
 
     GPUFunction fContract;
     int         kMinChain;
+    bool        kExpand;           // BEAGLE_FLAG_CONTRACT_EXPAND: fill in the nodes compression removed
+    bool        kPartial;          // BEAGLE_CONTRACT_PARTIAL=1: partial rake (ContractionSchedule.h); default 0, the rake of whole nodes
 
     beagle::contraction::Scheduler    hScheduler;     // keeps the schedule while the dirty forest keeps its shape
     beagle::contraction::Schedule     hSchedule;
