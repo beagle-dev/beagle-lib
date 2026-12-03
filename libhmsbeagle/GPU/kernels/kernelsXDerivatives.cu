@@ -1,3 +1,4 @@
+#ifndef FW_HESSIAN_ONLY // the OpenCL Hessian program (GPUInterface::BuildHessianProgram) has only kernelsAll.cu's Hessian kernels
 #ifndef CUDA_TENSOR_CORES // kernelsXDerivativesTensorCore.cu has the tensor-core versions of the next four kernels
 KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowing(KW_GLOBAL_VAR REAL* KW_RESTRICT partials1,
                                                     KW_GLOBAL_VAR REAL* KW_RESTRICT partials2,
@@ -669,3 +670,4 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsCrossProducts(KW_GLOBAL_VAR REAL* KW
 #endif
 }
 
+#endif // FW_HESSIAN_ONLY

@@ -39,6 +39,9 @@
                             } \
                         }
 
+// SAFE_CL, or under SetSoftErrors a recorded error: then the enclosing void call returns
+#define SOFT_CL(call)   { if (!CheckCL((call), __FILE__, __LINE__)) return; }
+
 #define LOAD_KERNEL_INTO_RESOURCE(state, prec, id, impl, impl2, impl3) \
         kernelResource = new KernelResource( \
             state, \
@@ -73,6 +76,8 @@ GPUInterface::GPUInterface() {
     openClProgram = NULL;
     openClHessianProgram = NULL;
     openClHessianBuild = 0;
+    openClSoftErrors = false;
+    openClSoftError = 0;
     openClGenericVendor = false;
     openClBaseAlign = 1;
 
@@ -631,8 +636,9 @@ bool GPUInterface::BuildHessianProgram() {
     openClHessianBuild = -1;
     if (kernelResource == NULL || kernelResource->kernelCode == NULL)
         return false;
-    // the double-precision module text with FW_HESSIAN defined first (the text defines DOUBLE_PRECISION itself)
-    const char* parts[2] = {"#define FW_HESSIAN\n", kernelResource->kernelCode};
+    // the double-precision module text with FW_HESSIAN defined first (the text defines DOUBLE_PRECISION itself), and
+    // FW_HESSIAN_ONLY, which drops every other kernel
+    const char* parts[2] = {"#define FW_HESSIAN\n#define FW_HESSIAN_ONLY\n", kernelResource->kernelCode};
     int err;
     cl_program program = clCreateProgramWithSource(openClContext, 2, parts, NULL, &err);
     if (err != CL_SUCCESS || program == NULL)
@@ -661,6 +667,22 @@ bool GPUInterface::KernelFitsBlock(GPUFunction deviceFunction, size_t blockThrea
     return maxThreads >= blockThreads;
 }
 
+bool GPUInterface::CheckCL(int error, const char* file, int line) {
+    if (error == CL_SUCCESS)
+        return true;
+    if (!openClSoftErrors) {
+        fprintf(stderr, "\nOpenCL error: %s from file <%s>, line %i.\n", GetCLErrorDescription(error), file, line);
+        exit(-1);
+    }
+    if (openClSoftError == 0) {
+        openClSoftError = (error == CL_MEM_OBJECT_ALLOCATION_FAILURE || error == CL_OUT_OF_RESOURCES ||
+                           error == CL_OUT_OF_HOST_MEMORY) ? 2 : 1;
+        if (getenv("BEAGLE_DEBUG_HESSIAN") != NULL)
+            fprintf(stderr, "OpenCL error %s at <%s>, line %i: recorded\n", GetCLErrorDescription(error), file, line);
+    }
+    return false;
+}
+
 void GPUInterface::LaunchKernel(GPUFunction deviceFunction,
                                 Dim3Int block,
                                 Dim3Int grid,
@@ -670,6 +692,9 @@ void GPUInterface::LaunchKernel(GPUFunction deviceFunction,
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr,"\t\t\tEntering GPUInterface::LaunchKernel\n");
 #endif
+
+    if (openClSoftError != 0) // SetSoftErrors: an earlier call failed
+        return;
 
     const bool debugArgs = (getenv("BEAGLE_DEBUG_KERNEL_ARGS") != NULL);
     char kernelNameBuf[256] = {0};
@@ -688,7 +713,10 @@ void GPUInterface::LaunchKernel(GPUFunction deviceFunction,
             fflush(stderr);
         }
 
-        SAFE_CL(clSetKernelArg(deviceFunction, i, sizeof(param), &param));
+        if (!CheckCL(clSetKernelArg(deviceFunction, i, sizeof(param), &param), __FILE__, __LINE__)) {
+            va_end(parameters);
+            return;
+        }
     }
     for(int i = parameterCountV; i < totalParameterCount; i++) {
         unsigned int param = va_arg(parameters, unsigned int);
@@ -697,7 +725,10 @@ void GPUInterface::LaunchKernel(GPUFunction deviceFunction,
             fflush(stderr);
         }
 
-        SAFE_CL(clSetKernelArg(deviceFunction, i, sizeof(unsigned int), &param));
+        if (!CheckCL(clSetKernelArg(deviceFunction, i, sizeof(unsigned int), &param), __FILE__, __LINE__)) {
+            va_end(parameters);
+            return;
+        }
     }
 
     va_end(parameters);
@@ -748,13 +779,13 @@ void GPUInterface::LaunchKernel(GPUFunction deviceFunction,
     }
 
     if (globalWorkSize[1] == 1 && globalWorkSize[2] == 1) {
-        SAFE_CL(clEnqueueNDRangeKernel(openClCommandQueues[0], deviceFunction, 1, NULL,
+        SOFT_CL(clEnqueueNDRangeKernel(openClCommandQueues[0], deviceFunction, 1, NULL,
                                        globalWorkSize, localWorkSize, 0, NULL, NULL));
     } else if (globalWorkSize[2] == 1) {
-        SAFE_CL(clEnqueueNDRangeKernel(openClCommandQueues[0], deviceFunction, 2, NULL,
+        SOFT_CL(clEnqueueNDRangeKernel(openClCommandQueues[0], deviceFunction, 2, NULL,
                                        globalWorkSize, localWorkSize, 0, NULL, NULL));
     } else {
-        SAFE_CL(clEnqueueNDRangeKernel(openClCommandQueues[0], deviceFunction, 3, NULL,
+        SOFT_CL(clEnqueueNDRangeKernel(openClCommandQueues[0], deviceFunction, 3, NULL,
                                        globalWorkSize, localWorkSize, 0, NULL, NULL));
     }
 
@@ -1036,9 +1067,9 @@ GPUPtr GPUInterface::TryAllocateMemory(size_t memSize) {
     if (err == CL_MEM_OBJECT_ALLOCATION_FAILURE || err == CL_OUT_OF_RESOURCES ||
         err == CL_INVALID_BUFFER_SIZE || err == CL_OUT_OF_HOST_MEMORY) { // also a size above CL_DEVICE_MAX_MEM_ALLOC_SIZE
         data = (GPUPtr) NULL;
+    } else if (!CheckCL(err, __FILE__, __LINE__)) { // SetSoftErrors
+        data = (GPUPtr) NULL;
     } else {
-        SAFE_CL(err);
-
 #ifdef BEAGLE_DEBUG_MEMORY
         DebugAddBuffer(data, memSize);
 #endif
@@ -1207,10 +1238,12 @@ void GPUInterface::MemsetZero(GPUPtr dest,
      * blocking write below). Falls back to the same blocking
      * clEnqueueWriteBuffer path MemcpyHostToDevice already uses elsewhere
      * in this file, which has no such issue.  */
+    if (openClSoftError != 0) // SetSoftErrors: an earlier call failed
+        return;
     void* hZero = calloc(1, memSize);
-    SAFE_CL(clEnqueueWriteBuffer(openClCommandQueues[0], dest, CL_TRUE, 0, memSize, hZero, 0,
-                                 NULL, NULL));
+    const int error = clEnqueueWriteBuffer(openClCommandQueues[0], dest, CL_TRUE, 0, memSize, hZero, 0, NULL, NULL);
     free(hZero);
+    SOFT_CL(error);
 
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr, "\t\t\tLeaving  GPUInterface::MemsetZero\n");
@@ -1229,7 +1262,9 @@ void GPUInterface::MemcpyHostToDevice(GPUPtr dest,
     fprintf(stderr, "\t\t\tEntering GPUInterface::MemcpyHostToDevice\n");
 #endif
 
-    SAFE_CL(clEnqueueWriteBuffer(openClCommandQueues[0], dest, CL_TRUE, 0, memSize, src, 0,
+    if (openClSoftError != 0) // SetSoftErrors: an earlier call failed
+        return;
+    SOFT_CL(clEnqueueWriteBuffer(openClCommandQueues[0], dest, CL_TRUE, 0, memSize, src, 0,
                                  NULL, NULL));
 
 #ifdef BEAGLE_DEBUG_FLOW
@@ -1259,7 +1294,9 @@ void GPUInterface::MemcpyDeviceToHost(void* dest,
     fprintf(stderr, "\t\t\tEntering GPUInterface::MemcpyDeviceToHost\n");
 #endif
 
-    SAFE_CL(clEnqueueReadBuffer(openClCommandQueues[0], src, CL_TRUE, 0, memSize, dest, 0,
+    if (openClSoftError != 0) // SetSoftErrors: an earlier call failed
+        return;
+    SOFT_CL(clEnqueueReadBuffer(openClCommandQueues[0], src, CL_TRUE, 0, memSize, dest, 0,
                                 NULL, NULL));
 
 #ifdef BEAGLE_DEBUG_FLOW

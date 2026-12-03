@@ -123,6 +123,10 @@ private:
     bool openClGenericVendor;                // every sub-buffer is a new cl_mem and offsets are aligned (SetDevice)
     size_t openClBaseAlign;                  // CL_DEVICE_MEM_BASE_ADDR_ALIGN in bytes, when openClGenericVendor
     const char* GetCLErrorDescription(int errorCode);
+    bool openClSoftErrors;                   // SetSoftErrors: record errors instead of exiting
+    int openClSoftError;                     // 0, or the first recorded error: 1 general, 2 out of memory
+    // CL_SUCCESS: true. Otherwise exits as SAFE_CL does, or under SetSoftErrors records the error and returns false
+    bool CheckCL(int error, const char* file, int line);
 #elif defined(FW_TINYGPU)
     // AMD dispatch (GPUInterfaceTinyGPUAMD.cpp) lives in free functions,
     // not GPUInterface methods -- GPUInterface::SetDevice/LaunchKernelImpl/etc.
@@ -310,6 +314,15 @@ public:
     void MemcpyHostToDeviceNoWait(GPUPtr dest,
                                   const void* src,
                                   size_t memSize);
+
+    // The edge Hessian's calls (GPU_HESSIAN_PROPOSAL section 5): while on, an error from a launch, copy, fill or
+    // allocation is recorded instead of exiting the process, and later launches, copies and fills do nothing.
+    // GetDeviceLost and GetOutOfMemory report it, so BeagleGPUImpl returns BEAGLE_ERROR_OUT_OF_MEMORY (for
+    // CL_MEM_OBJECT_ALLOCATION_FAILURE, CL_OUT_OF_RESOURCES and CL_OUT_OF_HOST_MEMORY) or BEAGLE_ERROR_GENERAL.
+    // Turning it on or off clears the record.
+    void SetSoftErrors(bool on) { openClSoftErrors = on; openClSoftError = 0; }
+    bool GetDeviceLost() { return openClSoftError != 0; }
+    bool GetOutOfMemory() { return openClSoftError == 2; }
 #endif
 
     GPUPtr AllocateMemory(size_t memSize);

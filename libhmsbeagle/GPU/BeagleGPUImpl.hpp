@@ -47,8 +47,9 @@
 
 // TinyGPU (TODO.md plan step C12): an instance whose GPU is lost, or whose setup failed, copies back NaN instead of results, so
 // createInstance and each call that copies results back return an error then (GPUInterface::GetDeviceLost):
-// BEAGLE_ERROR_OUT_OF_MEMORY when the GPU's memory did not suffice (plan step M1: GetOutOfMemory), else BEAGLE_ERROR_GENERAL
-#ifdef FW_TINYGPU
+// BEAGLE_ERROR_OUT_OF_MEMORY when the GPU's memory did not suffice (plan step M1: GetOutOfMemory), else BEAGLE_ERROR_GENERAL.
+// OpenCL: the same, for an error recorded while the edge Hessian runs (GPUInterface::SetSoftErrors); never set otherwise
+#if defined(FW_TINYGPU) || defined(FW_OPENCL)
 // this->gpu: from BeagleGPUSpectralImpl<Real> the dependent base's member is not found unqualified
 #define BEAGLE_GPU_RETURN_IF_LOST() do { if (this->gpu->GetDeviceLost()) return this->gpu->GetOutOfMemory() ? BEAGLE_ERROR_OUT_OF_MEMORY : BEAGLE_ERROR_GENERAL; } while (0)
 #else
@@ -10582,10 +10583,8 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calculateEdgeHessian(const int* postBuffe
     BEAGLE_GPU_RETURN_IF_LOST(); // a lost instance's code comes first
 
     // instance-level refusals, before any argument check (as the CPU's spectral check)
-    const char* enabled = getenv("BEAGLE_HESSIAN_GPU"); // read on every call; unset or "0" refuses
     // supportsHessian last: it loads the kernels at the first call (on OpenCL, by building their program)
-    if (enabled == NULL || enabled[0] == '\0' || strcmp(enabled, "0") == 0 || denseMatricesOnDemand() ||
-        sizeof(Real) != sizeof(double) ||
+    if (denseMatricesOnDemand() || sizeof(Real) != sizeof(double) ||
         !kernels->supportsHessian())
         return BEAGLE_ERROR_NO_IMPLEMENTATION;
 
@@ -10647,6 +10646,15 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calcEdgeHessianDevice(const HessianTopolo
                                                               double* outSumDerivatives, double* outHessian) {
     const int m = t.m, K = kCategoryCount, S = kStateCount, SP = kPaddedStateCount, C = kPatternCount;
     typedef unsigned int uint;
+#if defined(FW_OPENCL) && !defined(FW_TINYGPU)
+    // OpenCL errors during the call are recorded rather than exiting, and BEAGLE_GPU_RETURN_IF_LOST returns them;
+    // declared first, so that it ends after the scratch is freed
+    struct SoftErrors {
+        GPUInterface* gpu;
+        explicit SoftErrors(GPUInterface* g) : gpu(g) { gpu->SetSoftErrors(true); }
+        ~SoftErrors() { gpu->SetSoftErrors(false); }
+    } softErrors(gpu);
+#endif
 
     // nodes: the internal slots, then the root; heights (slots are in post-order, children first)
     std::vector<int> nodeOf(m, -1), ht(m, 0);
@@ -10986,18 +10994,43 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calcEdgeHessianDevice(const HessianTopolo
     BEAGLE_GPU_RETURN_IF_LOST();
 
     // H in branch order: H[x][y] = A[min][max] - A[max][min] off the diagonal, D[x] - A[x][x] on it. Assembled on
-    // the device (into dZ when it holds m x m doubles, else a new buffer) and copied straight into outHessian; on the
-    // host when that buffer cannot be allocated
+    // the device (into dZ when it fits, else a new buffer) and copied straight into outHessian; on the host when that
+    // buffer cannot be allocated. TinyGPU's link is slow next to host memory, so there only the lower triangle is
+    // assembled, packed by rows, copied into the front of outHessian and unpacked in place: half the copy for an
+    // unpack about a third of its cost. Over PCIe the unpack costs more than the half it saves.
+#ifdef FW_TINYGPU
+    const int packed = 1;
+#else
+    const int packed = 0;
+#endif
     const size_t hBytes = sizeof(double) * (size_t) m * m;
-    GPUPtr dH = (vec * m >= hBytes) ? dZ : tryAllocate(hBytes);
+    const size_t outBytes = packed ? sizeof(double) * ((size_t) m * (m + 1) / 2) : hBytes;
+    GPUPtr dH = (vec * m >= outBytes) ? dZ : tryAllocate(outBytes);
     if (dH != (GPUPtr) 0 && dH != dZ) scratch.ptrs.push_back(dH);
     bool floatingPoint = flags[0] != 0;
     if (dH != (GPUPtr) 0) {
-        kernels->HessianAssemble(dH, dA, dDg, dSlotOf, dFlags, m);
-        gpu->MemcpyDeviceToHost(outHessian, dH, hBytes);
+        kernels->HessianAssemble(dH, dA, dDg, dSlotOf, dFlags, m, packed);
+        gpu->MemcpyDeviceToHost(outHessian, dH, outBytes);
         gpu->MemcpyDeviceToHost(flags, dFlags, sizeof(flags));
         BEAGLE_GPU_RETURN_IF_LOST();
         floatingPoint = flags[0] != 0;
+        if (packed) {
+            // Row r moves from r(r+1)/2 to r*m, last row first: every row still to move lies below r(r+1)/2 <= r*m
+            for (int r = m - 1; r > 0; r--)
+                std::memmove(outHessian + (size_t) r * m, outHessian + (size_t) r * (r + 1) / 2,
+                             sizeof(double) * (r + 1));
+            // then the upper triangle from the lower one, in tiles so that both sides stay in cache
+            const int TB = 32;
+            for (int r0 = 0; r0 < m; r0 += TB)
+                for (int c0 = 0; c0 <= r0; c0 += TB) {
+                    const int r1 = std::min(r0 + TB, m), c1 = std::min(c0 + TB, m);
+                    for (int r = r0; r < r1; r++) {
+                        const double* row = outHessian + (size_t) r * m;
+                        for (int c = c0; c < std::min(c1, r); c++)
+                            outHessian[(size_t) c * m + r] = row[c];
+                    }
+                }
+        }
     } else {
         BEAGLE_GPU_RETURN_IF_LOST(); // a failed allocation that lost the device
         std::vector<double> hA((size_t) m * m);

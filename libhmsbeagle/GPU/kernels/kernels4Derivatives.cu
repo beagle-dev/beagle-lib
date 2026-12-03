@@ -1,3 +1,4 @@
+#ifndef FW_HESSIAN_ONLY // the OpenCL Hessian program (GPUInterface::BuildHessianProgram) has only kernelsAll.cu's Hessian kernels
 #define multBy4(x)  ((x) << 2)
 #define multBy16(x) ((x) << 4)
 
@@ -770,3 +771,4 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsCrossProducts(KW_GLOBAL_VAR REAL* KW
      out[destination + tx] = acrossPatterns;
 #endif
 }
+#endif // FW_HESSIAN_ONLY

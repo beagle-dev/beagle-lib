@@ -804,7 +804,7 @@ public:
     void HessianGemm(GPUPtr G, GPUPtr NV, GPUPtr A, GPUPtr rec, unsigned int first, unsigned int tiles,
                      unsigned int R, unsigned int m);
     void HessianOuter(GPUPtr gW, GPUPtr gS, GPUPtr A, unsigned int Cp, unsigned int m);
-    void HessianAssemble(GPUPtr H, GPUPtr A, GPUPtr Dg, GPUPtr slotOf, GPUPtr flags, unsigned int m);
+    void HessianAssemble(GPUPtr H, GPUPtr A, GPUPtr Dg, GPUPtr slotOf, GPUPtr flags, unsigned int m, int packed);
 
 	void MultipleNodeSiteReduction(GPUPtr outSiteValues,
 								   GPUPtr inSiteValues,

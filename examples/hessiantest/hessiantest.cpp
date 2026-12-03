@@ -1350,8 +1350,8 @@ void contractTests(const std::vector<ImplSpec>& impls) {
 
 // hessiantest --gpu N: the GPU edge Hessian on resource N (GPU_HESSIAN_PROPOSAL.md). Where the GPU computes it (the
 // double-precision CUDA modules), every contract case expects the CPU's code; elsewhere every call refuses with
-// NO_IMPLEMENTATION before reading an argument. Outputs must be untouched after an error. Also: unset
-// BEAGLE_HESSIAN_GPU, single precision and degree-2 nodes refuse; an unset category-weights
+// NO_IMPLEMENTATION before reading an argument. Outputs must be untouched after an error. Also: single precision
+// and degree-2 nodes refuse; an unset category-weights
 // index is OUT_OF_RANGE; at padded S > 4 the MANUAL transpose convention (each operation names the transposed copy of
 // its own branch's P) is accepted under MANUAL and refused under AUTO. gpuAccuracyTests then compares H and the
 // gradient with the CPU's on the same problems. gpuContractTests returns false if no double-precision GPU instance can
@@ -1359,14 +1359,6 @@ void contractTests(const std::vector<ImplSpec>& impls) {
 bool gGpuComputes = false; // the resource's double-precision module has the Hessian kernels
 
 int gpuExpected(int code) { return gGpuComputes ? code : BEAGLE_ERROR_NO_IMPLEMENTATION; }
-
-void setHessianGpu(bool on) {
-#ifdef _WIN32
-    _putenv_s("BEAGLE_HESSIAN_GPU", on ? "1" : "");
-#else
-    if (on) setenv("BEAGLE_HESSIAN_GPU", "1", 1); else unsetenv("BEAGLE_HESSIAN_GPU");
-#endif
-}
 
 bool gpuContractTests(int resource) {
     const double sentinel = 12345.0;
@@ -1383,25 +1375,23 @@ bool gpuContractTests(int resource) {
         contractCheck(label, rc, expected, H, G, sentinel);
     };
 
-    // S = 4, evaluated: first with BEAGLE_HESSIAN_GPU unset, then every CPU contract case
+    // S = 4, evaluated: every CPU contract case
     {
         const ProblemSpec ps{4, 8, 9, 2, false, false, false, 1.0, 8800u + 4, 0, false};
         const Problem pr = makeProblem(ps);
         Run x; RunSpec rs; rs.mode = M_NONE; rs.eigenCount = 2;
         rs.rootViaSetPartials = true; // the GPU has no beagleSetRootPrePartials
-        setHessianGpu(false);
         if (setup(x, pr, gpuDouble, rs, ps.seed).empty()) return false;
         fullEvaluate(x, pr.tree.length);
-        hessian(x, x.lastPre, 0, "BEAGLE_HESSIAN_GPU unset", BEAGLE_ERROR_NO_IMPLEMENTATION);
-        setHessianGpu(true);
-        {   // does this resource compute it? CUDA and OpenCL must
+        {   // does this resource compute it? CUDA, OpenCL and TinyGPU must
             const int B = (int) x.branches.size(), w0 = 0;
             std::vector<int> posts, pres, qs(B, x.kQ);
             for (int n : x.branches) { posts.push_back(x.buf[n]); pres.push_back(x.preBuf[n]); }
             Vec H((size_t) B * B), G(B);
             gGpuComputes = beagleCalculateEdgeHessian(x.inst, posts.data(), pres.data(), qs.data(), &w0, B,
                                                       x.lastPre.data(), B, G.data(), H.data()) != BEAGLE_ERROR_NO_IMPLEMENTATION;
-            const bool must = x.impl.compare(0, 4, "CUDA") == 0 || x.impl.compare(0, 6, "OpenCL") == 0;
+            const bool must = x.impl.compare(0, 4, "CUDA") == 0 || x.impl.compare(0, 6, "OpenCL") == 0 ||
+                              x.impl.compare(0, 7, "TinyGPU") == 0;
             printf("hessiantest --gpu %d: %s, which %s the Hessian\n", resource, x.impl.c_str(),
                    gGpuComputes ? "computes" : "refuses");
             ++gRuns;
@@ -1534,7 +1524,6 @@ void gpuAccuracyTests(int resource) {
         {"rnd100 S=61 K=4 AUTO",   61, 100,  17, 4, false, false, false, 1.0,  M_AUTO, false, AUTO_T},
     };
     const ImplSpec cpuDouble{"CPU-Double", 4, BEAGLE_FLAG_VECTOR_NONE, false};
-    setHessianGpu(true);
     for (const Case& c : cases) {
         const ProblemSpec ps{c.S, c.N, c.C, c.K, c.complexModel, c.caterpillar, c.tiny, c.scale, 9300u + c.N + c.S, 0,
                              false};
@@ -1597,7 +1586,6 @@ void gpuAccuracyTests(int resource) {
         beagleFinalizeInstance(xc.inst);
         beagleFinalizeInstance(xg.inst);
     }
-    setHessianGpu(false);
 }
 
 // A tree large enough (m = 298 branches) that the m x m work after the jobs (the jobs' sum, H in tiles, the scatter

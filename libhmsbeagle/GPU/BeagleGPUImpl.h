@@ -1125,8 +1125,8 @@ public:
 								double *outDiagonalSecondDerivative);
 
     // beagleCalculateEdgeHessian: double-precision GPU instances only. Checks, in order: the loss check; instance-level
-    // NO_IMPLEMENTATION (dense matrices on demand, no Hessian support on the device, single precision, AUTO scaling
-    // with more than one category, BEAGLE_HESSIAN_GPU unset); NULL arguments (GENERAL); counts and the weights index
+    // NO_IMPLEMENTATION (dense matrices on demand, single precision, no Hessian support on the device); NULL
+    // arguments (GENERAL); counts and the weights index
     // (OUT_OF_RANGE); the shared topology checks (OUT_OF_RANGE); degree-2 nodes (NO_IMPLEMENTATION); more than
     // kHessianMaxBranches branches (OUT_OF_MEMORY); then calcEdgeHessianDevice.
     int calculateEdgeHessian(const int* postBufferIndices,

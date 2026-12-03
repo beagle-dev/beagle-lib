@@ -92,6 +92,7 @@
     }
 #endif //DOUBLE_PRECISION
 #endif //FW_OPENCL
+#ifndef FW_HESSIAN_ONLY // the OpenCL Hessian program (GPUInterface::BuildHessianProgram) has only kernelsAll.cu's Hessian kernels
 ///////////////////////////////////////////////////////////////////////////////
 
 KW_GLOBAL_KERNEL void kernelReorderPatterns(      KW_GLOBAL_VAR REAL*             dPartials,
@@ -4961,6 +4962,8 @@ KW_GLOBAL_KERNEL void kernelForwardCoalescentSlab(
 
 
 
+#endif // FW_HESSIAN_ONLY
+
 #if defined(DOUBLE_PRECISION) && (defined(CUDA) || defined(FW_HESSIAN) || defined(FW_TINYGPU_AMD)) && \
     !defined(FW_OPENCL_CPU)
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -5889,16 +5892,18 @@ KW_GLOBAL_KERNEL void HESS_WG(256) kernelHessianOuter(KW_GLOBAL_VAR REAL* gW, KW
 // expression, so H is bitwise symmetric. A non-finite entry sets flags[0]
 KW_GLOBAL_KERNEL void HESS_WG(256) kernelHessianAssemble(KW_GLOBAL_VAR REAL* H, KW_GLOBAL_VAR REAL* A, KW_GLOBAL_VAR REAL* Dg,
                                             KW_GLOBAL_VAR unsigned int* slotOf, KW_GLOBAL_VAR unsigned int* flags,
-                                            int m) {
+                                            int m, int packed) {
     const int col = KW_GROUP_ID_0 * HESS_TILE + KW_LOCAL_ID_0, row = KW_GROUP_ID_1 * HESS_TILE + KW_LOCAL_ID_1;
-    if (row >= m || col >= m) return;
+    if (row >= m || col >= m || (packed && col > row)) return; // packed: the lower triangle, by rows
     const int x = slotOf[row], y = slotOf[col];
     const int a = min(x, y), b = max(x, y);
     const REAL v = (x == y) ? Dg[x] - A[(size_t) x * m + x] : A[(size_t) a * m + b] - A[(size_t) b * m + a];
-    H[(size_t) row * m + col] = v;
+    H[packed ? (size_t) row * (row + 1) / 2 + col : (size_t) row * m + col] = v;
     if (isnan(v) || isinf(v)) flags[0] = 1;
 }
 #endif // DOUBLE_PRECISION && (CUDA || FW_HESSIAN || FW_TINYGPU_AMD)
+
+#ifndef FW_HESSIAN_ONLY // the OpenCL Hessian program (GPUInterface::BuildHessianProgram) has only kernelsAll.cu's Hessian kernels
 
 #if defined(CUDA) && defined(DOUBLE_PRECISION) && PADDED_STATE_COUNT <= MTBD_MAX_PADDED_STATE_COUNT
 
@@ -8472,6 +8477,8 @@ KW_GLOBAL_KERNEL void kernelMtbdCostateTotals(KW_GLOBAL_VAR REAL* KW_RESTRICT su
 
 #endif
 
+
+#endif // FW_HESSIAN_ONLY
 
 #ifdef CUDA
 } // extern "C"

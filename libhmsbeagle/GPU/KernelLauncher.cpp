@@ -1251,10 +1251,11 @@ void KernelLauncher::HessianOuter(GPUPtr gW, GPUPtr gS, GPUPtr A, unsigned int C
     gpu->LaunchKernel(fHessianOuter, block, grid, 3, 5, gW, gS, A, Cp, m);
 }
 
-void KernelLauncher::HessianAssemble(GPUPtr H, GPUPtr A, GPUPtr Dg, GPUPtr slotOf, GPUPtr flags, unsigned int m) {
+void KernelLauncher::HessianAssemble(GPUPtr H, GPUPtr A, GPUPtr Dg, GPUPtr slotOf, GPUPtr flags, unsigned int m,
+                                     int packed) {
     const unsigned int T = hessianBlocks(m, 16);
     Dim3Int block(16, 16), grid(T, T);
-    gpu->LaunchKernel(fHessianAssemble, block, grid, 5, 6, H, A, Dg, slotOf, flags, m);
+    gpu->LaunchKernel(fHessianAssemble, block, grid, 5, 7, H, A, Dg, slotOf, flags, m, packed);
 }
 
 void KernelLauncher::MultipleNodeSiteReduction(GPUPtr outSiteValues,

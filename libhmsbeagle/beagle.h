@@ -1592,14 +1592,13 @@ BEAGLE_DLLEXPORT int beagleCalculateAdjointDerivative(
  * threads (BEAGLE_FLAG_THREADING_CPP and beagleSetCPUThreadCount, at any pattern count) the patterns, and the
  * descendant branches of each node when there are threads left, are split over that many threads.
  *
- * GPU (in development, enabled by the environment variable BEAGLE_HESSIAN_GPU): dense double-precision instances on
- * CUDA, OpenCL and TinyGPU GPUs compute it, with the same codes as the CPU and results bitwise reproducible on a given device;
- * on OpenCL the first call builds the Hessian's kernels. They refuse first, before any argument check, with
- * BEAGLE_ERROR_NO_IMPLEMENTATION when BEAGLE_HESSIAN_GPU is unset or "0", in single precision, on OpenCL CPU
- * devices, on spectral instances, and when the device cannot build or run the kernels; degree-2 nodes
- * (the root included) give
- * BEAGLE_ERROR_NO_IMPLEMENTATION after the topology checks, and more than 46,340 branches, or scratch the device
- * cannot allocate, give BEAGLE_ERROR_OUT_OF_MEMORY. The GPU rescales pre-order partials only through
+ * GPU: dense double-precision instances on CUDA, OpenCL and TinyGPU GPUs compute it, with the same codes as the CPU
+ * and results bitwise reproducible on a given device; on OpenCL the first call builds the Hessian's kernels. They
+ * refuse first, before any argument check, with BEAGLE_ERROR_NO_IMPLEMENTATION in single precision, on OpenCL CPU
+ * devices, on spectral instances, and when the device cannot build or run the kernels; degree-2 nodes (the root
+ * included) give BEAGLE_ERROR_NO_IMPLEMENTATION after the topology checks, and more than 46,340 branches, or scratch
+ * the device cannot allocate, give BEAGLE_ERROR_OUT_OF_MEMORY. A device error during the call returns
+ * BEAGLE_ERROR_OUT_OF_MEMORY or BEAGLE_ERROR_GENERAL on OpenCL and TinyGPU; on CUDA it exits, as in other calls. The GPU rescales pre-order partials only through
  * destinationScaleRead (BEAGLE_FLAG_PREORDER_SCALE_READ, above); without it a deep tree's pre-order partials
  * underflow and the call returns BEAGLE_ERROR_FLOATING_POINT. Differences from the CPU: internal buffers and matrices
  * always count as set; categoryWeightsIndices[0] must have been written by beagleSetCategoryWeights. Under
@@ -1626,8 +1625,8 @@ BEAGLE_DLLEXPORT int beagleCalculateAdjointDerivative(
  *         BEAGLE_ERROR_NO_IMPLEMENTATION     spectral instances; GPU instances (see above)
  *         BEAGLE_ERROR_OUT_OF_MEMORY
  *         BEAGLE_ERROR_FLOATING_POINT        a local likelihood underflowed or an output is not finite (outputs written)
- *         Outputs are written only on BEAGLE_SUCCESS or BEAGLE_ERROR_FLOATING_POINT. Exception: a GPU device lost
- *         while H is copied out may leave outHessian partly written (the call then returns
+ *         Outputs are written only on BEAGLE_SUCCESS or BEAGLE_ERROR_FLOATING_POINT. Exception: an OpenCL or TinyGPU
+ *         device error while H is copied out may leave outHessian partly written (the call then returns
  *         BEAGLE_ERROR_OUT_OF_MEMORY or BEAGLE_ERROR_GENERAL).
  */
 BEAGLE_DLLEXPORT int beagleCalculateEdgeHessian(int instance,
