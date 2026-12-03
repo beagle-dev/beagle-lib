@@ -15,6 +15,15 @@
 #ifdef __APPLE__
 #include <Accelerate/Accelerate.h>
 #define HRATEBENCH_HAVE_BLAS 1
+#define HRATEBENCH_HAVE_LAPACK 1
+using hratebench_lapack_int = __LAPACK_int;
+#elif defined(HRATEBENCH_LAPACK)
+#define HRATEBENCH_HAVE_LAPACK 1
+using hratebench_lapack_int = int;
+extern "C" void dsyevr_(const char* jobz, const char* range, const char* uplo, const int* n, double* a, const int* lda,
+                        const double* vl, const double* vu, const int* il, const int* iu, const double* abstol, int* m,
+                        double* w, double* z, const int* ldz, int* isuppz, double* work, const int* lwork, int* iwork,
+                        const int* liwork, int* info);
 #endif
 
 #include "libhmsbeagle/beagle.h"
@@ -52,8 +61,11 @@ struct Options {
     int tile = 0;
     int sparse = 0;
     bool categoriesSet = false;
+    std::vector<double> fixedRates;
     bool refreq = false;
     int partial = 0;
+    std::string eigen = "analytic";
+    bool redecompose = false;
 };
 
 struct Problem {
@@ -68,10 +80,11 @@ struct Problem {
     int slots = 0;
     std::vector<BeagleOperation> partialOps;
     std::vector<int> partialSlots;
+    std::vector<double> denseQ;
 };
 
 struct Timings {
-    std::vector<double> set, up, scale, root;
+    std::vector<double> set, up, scale, root, decomp;
     double firstMs = 0.0;
     double lnL = 0.0;
 };
@@ -256,7 +269,10 @@ static bool loadProblem(Options& o, Problem& pr) {
     fclose(f);
     pr.rates.assign(1, 1.0);
     pr.weights.assign(1, 1.0);
-    if (o.categoriesSet && o.categories > 1) {
+    if (!o.fixedRates.empty()) {
+        pr.rates = o.fixedRates;
+        pr.weights.assign(pr.rates.size(), 1.0 / pr.rates.size());
+    } else if (o.categoriesSet && o.categories > 1) {
         std::mt19937_64 rng(o.seed);
         std::gamma_distribution<double> gamma(0.5, 2.0);
         std::uniform_real_distribution<double> weight(0.2, 1.0);
@@ -326,6 +342,71 @@ static void analyticEigen(const StateTree& t, std::vector<double>& evec, std::ve
         eval[column] = -Lambda[m];
         ++column;
     }
+}
+
+static std::vector<double> generatorFromEigen(const StateTree& t) {
+    const int S = t.S;
+    std::vector<double> evec, ievc, eval, q((size_t) S * S, 0.0);
+    analyticEigen(t, evec, ievc, eval);
+    for (int i = 0; i < S; ++i)
+        for (int k = 0; k < S; ++k) {
+            const double a = evec[(size_t) i * S + k] * eval[k];
+            if (a == 0.0)
+                continue;
+            for (int j = 0; j < S; ++j)
+                q[(size_t) i * S + j] += a * ievc[(size_t) k * S + j];
+        }
+    return q;
+}
+
+static bool numericEigen(const std::vector<double>& q, const std::vector<double>& pi, int S, std::vector<double>& evec,
+                         std::vector<double>& ievc, std::vector<double>& eval) {
+#ifdef HRATEBENCH_HAVE_LAPACK
+    std::vector<double> root(S), a((size_t) S * S), z((size_t) S * S);
+    for (int i = 0; i < S; ++i)
+        root[i] = std::sqrt(pi[i]);
+    for (int i = 0; i < S; ++i)
+        for (int j = i; j < S; ++j) {
+            const double v = 0.5 * (root[i] * q[(size_t) i * S + j] / root[j] + root[j] * q[(size_t) j * S + i] / root[i]);
+            a[(size_t) j * S + i] = v;
+            a[(size_t) i * S + j] = v;
+        }
+    eval.assign(S, 0.0);
+    std::vector<hratebench_lapack_int> isuppz(2 * S);
+    hratebench_lapack_int n = S, lda = S, ldz = S, il = 0, iu = 0, m = 0, lwork = -1, liwork = -1, info = 0, iworkQuery = 0;
+    double vl = 0.0, vu = 0.0, abstol = 0.0, workQuery = 0.0;
+    char jobz = 'V', range = 'A', uplo = 'U';
+    dsyevr_(&jobz, &range, &uplo, &n, a.data(), &lda, &vl, &vu, &il, &iu, &abstol, &m, eval.data(), z.data(), &ldz,
+            isuppz.data(), &workQuery, &lwork, &iworkQuery, &liwork, &info);
+    lwork = (hratebench_lapack_int) workQuery;
+    liwork = iworkQuery;
+    std::vector<double> work(lwork);
+    std::vector<hratebench_lapack_int> iwork(liwork);
+    dsyevr_(&jobz, &range, &uplo, &n, a.data(), &lda, &vl, &vu, &il, &iu, &abstol, &m, eval.data(), z.data(), &ldz,
+            isuppz.data(), work.data(), &lwork, iwork.data(), &liwork, &info);
+    if (info != 0 || m != S)
+        return false;
+    evec.assign((size_t) S * S, 0.0);
+    ievc.assign((size_t) S * S, 0.0);
+    for (int k = 0; k < S; ++k)
+        for (int i = 0; i < S; ++i) {
+            const double u = z[(size_t) k * S + i];
+            evec[(size_t) i * S + k] = u / root[i];
+            ievc[(size_t) k * S + i] = u * root[i];
+        }
+    return true;
+#else
+    (void) q; (void) pi; (void) S; (void) evec; (void) ievc; (void) eval;
+    return false;
+#endif
+}
+
+static bool decompose(const Options& o, const Problem& pr, std::vector<double>& evec, std::vector<double>& ievc,
+                      std::vector<double>& eval) {
+    if (o.eigen == "numeric")
+        return numericEigen(pr.denseQ, pr.pi, o.states, evec, ievc, eval);
+    analyticEigen(pr.tree, evec, ievc, eval);
+    return true;
 }
 
 static void denseP(const StateTree& tree, const std::vector<double>& rates, double t, std::vector<double>& out) {
@@ -457,7 +538,7 @@ static bool call(BeagleRun& r, const char* name, int code) {
     return code >= 0;
 }
 
-static void setupBeagle(const Options& o, const Problem& pr, bool hierarchical, bool oracle, BeagleRun& run,
+static void setupBeagle(const Options& o, Problem& pr, bool hierarchical, bool oracle, BeagleRun& run,
                         std::vector<std::vector<double>>& payloads) {
     const int S = o.states, C = o.categories, N = o.tips, K = o.patterns;
     const bool single = !oracle && o.precision == "single";
@@ -505,7 +586,12 @@ static void setupBeagle(const Options& o, const Problem& pr, bool hierarchical, 
         return;
     if (!oracle && o.impl == "eigen") {
         std::vector<double> evec, ievc, eval;
-        analyticEigen(pr.tree, evec, ievc, eval);
+        if (o.eigen == "numeric")
+            pr.denseQ = generatorFromEigen(pr.tree);
+        if (!decompose(o, pr, evec, ievc, eval)) {
+            call(run, "numericEigen", -1);
+            return;
+        }
         if (!call(run, "beagleSetEigenDecomposition",
                   beagleSetEigenDecomposition(run.instance, 0, evec.data(), ievc.data(), eval.data())))
             return;
@@ -527,7 +613,8 @@ static void setupBeagle(const Options& o, const Problem& pr, bool hierarchical, 
 
 static void evaluateBeagle(const Options& o, const Problem& pr, BeagleRun& run,
                            const std::vector<std::vector<double>>& payloads, const std::string& scaling,
-                           double& setMs, double& upMs, double& scaleMs, double& rootMs, double& lnL) {
+                           double& setMs, double& upMs, double& scaleMs, double& rootMs, double& lnL,
+                           double& decompMs) {
     const int N = o.tips;
     const int internal = N - 1;
     const int cumulative = scaling == "none" ? BEAGLE_OP_NONE : internal;
@@ -554,6 +641,22 @@ static void evaluateBeagle(const Options& o, const Problem& pr, BeagleRun& run,
     const bool eigen = o.impl == "eigen" || (o.model && o.impl == "hierarchical");
     const bool closedform = o.impl == "closedform";
     const bool rebuild = closedform || (o.rebuild && o.impl == "hierarchical");
+    decompMs = 0.0;
+    if (o.redecompose && !firstEval && o.impl == "eigen") {
+        auto d0 = Clock::now();
+        std::vector<double> evec, ievc, eval;
+        if (!decompose(o, pr, evec, ievc, eval))
+            call(run, "numericEigen", -1);
+        call(run, "beagleSetEigenDecomposition",
+             beagleSetEigenDecomposition(run.instance, 0, evec.data(), ievc.data(), eval.data()));
+        decompMs = since(d0);
+    } else if (o.redecompose && !firstEval && o.model && o.impl == "hierarchical") {
+        auto d0 = Clock::now();
+        ModelArrays m = modelArrays(pr.tree);
+        call(run, "beagleSetEigenDecomposition",
+             beagleSetEigenDecomposition(run.instance, 0, m.vectors.data(), m.inverse.data(), m.values.data()));
+        decompMs = since(d0);
+    }
     auto t0 = Clock::now();
     if (o.refreq && !firstEval)
         call(run, "beagleSetStateFrequencies", beagleSetStateFrequencies(run.instance, 0, pr.pi.data()));
@@ -704,7 +807,7 @@ static const char* kHeader =
     "version,implementation,impl,vector,precision,states,patterns,padded,categories,tips,ops,tipdata,phylo,"
     "statetree,seed,threads,threadmode,partitions,scaling,tile,reps,first_ms,set_us_med,up_ms_min,up_ms_med,"
     "up_ms_p25,up_ms_p75,scale_ms_med,root_ms_min,root_ms_med,maxrss_mb,lnL,check_lnL,check_maxdiff,"
-    "check_maxrel,partials_sha,pre_ms,grad_ms,kernel,sparse,aggregate,classes,sc_mean,r";
+    "check_maxrel,partials_sha,pre_ms,grad_ms,kernel,sparse,aggregate,classes,sc_mean,r,eigen,decomp_ms_med";
 
 static void partialPath(const Options& o, Problem& pr) {
     std::vector<int> opOf(pr.nodes, -1), size(pr.nodes, 1);
@@ -736,7 +839,7 @@ static void usage() {
             "                  [--statetree random|star|balanced|caterpillar] [--kernel tiled|shape|dense|fused] [--group G] [--order category|group] [--tile T] [--lambda m] [--lengths D] [--seed n]\n"
             "                  [--threads T] [--threadmode none|auto] [--scaling none|manual|always|fixed]\n"
             "                  [--warmup W] [--minreps R] [--budget s] [--check] [--reps-out FILE] [--load FILE] [--sparse k]\n"
-            "                  [--refreq] [--partial n]\n"
+            "                  [--refreq] [--partial n] [--eigen analytic|numeric] [--redecompose] [--rates r1,...,rC]\n"
             "                  [--header]\n");
 }
 
@@ -755,6 +858,8 @@ int main(int argc, char** argv) {
             printf("%s\n", kHeader);
             return 0;
         } else if (a == "--impl") o.impl = next();
+        else if (a == "--eigen") o.eigen = next();
+        else if (a == "--redecompose") o.redecompose = true;
         else if (a == "--vector") o.vector = next();
         else if (a == "--precision") o.precision = next();
         else if (a == "--states") o.states = atoi(next());
@@ -769,6 +874,17 @@ int main(int argc, char** argv) {
         else if (a == "--lambda") o.lambda = atof(next());
         else if (a == "--lengths") o.lengths = atoi(next());
         else if (a == "--seed") o.seed = strtoull(next(), nullptr, 10);
+        else if (a == "--rates") {
+            o.fixedRates.clear();
+            std::string list = next();
+            for (size_t b = 0; b <= list.size();) {
+                size_t e = list.find(',', b);
+                if (e == std::string::npos)
+                    e = list.size();
+                o.fixedRates.push_back(strtod(list.substr(b, e - b).c_str(), nullptr));
+                b = e + 1;
+            }
+        }
         else if (a == "--threads") o.threads = atoi(next());
         else if (a == "--threadmode") o.threadmode = next();
         else if (a == "--scaling") o.scaling = next();
@@ -873,14 +989,15 @@ int main(int argc, char** argv) {
         }
     }
 
+    double decompMs = 0.0;
     auto evaluate = [&](double& setMs, double& upMs, double& scaleMs, double& rootMs, double& lnL) {
-        setMs = scaleMs = 0.0;
+        setMs = scaleMs = decompMs = 0.0;
         if (blas) {
 #ifdef HRATEBENCH_HAVE_BLAS
             evaluateBlas(o, pr, bs, upMs, rootMs, lnL);
 #endif
         } else {
-            evaluateBeagle(o, pr, run, payloads, o.scaling, setMs, upMs, scaleMs, rootMs, lnL);
+            evaluateBeagle(o, pr, run, payloads, o.scaling, setMs, upMs, scaleMs, rootMs, lnL, decompMs);
         }
     };
 
@@ -903,6 +1020,7 @@ int main(int argc, char** argv) {
         tm.up.push_back(upMs);
         tm.scale.push_back(scaleMs);
         tm.root.push_back(rootMs);
+        tm.decomp.push_back(decompMs);
         if (firstTotal > 2000.0 && (int) tm.up.size() >= minreps)
             break;
     }
@@ -965,8 +1083,9 @@ int main(int argc, char** argv) {
         std::vector<std::vector<double>> op;
         setupBeagle(oo, pr, false, true, oracle, op);
         double s1, u1, c1, r1;
+        double d1;
         if (!oracle.failed)
-            evaluateBeagle(oo, pr, oracle, op, "none", s1, u1, c1, r1, checkLnL);
+            evaluateBeagle(oo, pr, oracle, op, "none", s1, u1, c1, r1, checkLnL, d1);
         std::vector<double> ref = oracle.failed ? std::vector<double>() : beaglePartials(oo, pr, oracle);
         if (oracle.failed) {
             fprintf(stderr, "hratebench: oracle %s failed with %d\n", oracle.failedCall.c_str(), oracle.failed);
@@ -1027,7 +1146,8 @@ int main(int argc, char** argv) {
         num(quantile(tm.up, 0.25)), num(quantile(tm.up, 0.75)), num(quantile(tm.scale, 0.5)),
         num(minimum(tm.root)), num(quantile(tm.root, 0.5)), num(maxrssMb, "%.1f"), num(tm.lnL, "%.10f"),
         num(checkLnL, "%.10f"), num(maxdiff, "%.3g"), num(maxrel, "%.3g"), haveSha ? shaBuf : "", "", "", kernelName,
-        std::to_string(o.sparse), aggregateName, std::to_string(cs.classes), num(cs.meanSc, "%.4g"), num(cs.r, "%.4g")
+        std::to_string(o.sparse), aggregateName, std::to_string(cs.classes), num(cs.meanSc, "%.4g"), num(cs.r, "%.4g"),
+        o.impl == "eigen" ? o.eigen : "", o.redecompose ? num(quantile(tm.decomp, 0.5)) : ""
     };
     std::string line;
     for (size_t i = 0; i < cols.size(); ++i) {
