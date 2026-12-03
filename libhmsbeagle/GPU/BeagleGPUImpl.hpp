@@ -10688,7 +10688,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calcEdgeHessianDevice(const HessianTopolo
         r[5] = (useBeta && sIndex >= 0 && sIndex < (int) hActiveScalingFactors.size() && hActiveScalingFactors[sIndex])
                ? (uint) sIndex : HESSIAN_NONE;
     }
-    // the chained walk (modules of 4, 16 and 32 padded states; BEAGLE_HESSIAN_GPU_REFERENCE=1 keeps the
+    // the chained walk (modules of 4 to 48 padded states; BEAGLE_HESSIAN_GPU_REFERENCE=1 keeps the
     // level-by-level walk). With it, a light-wide node (two internal children, the smaller with at most HESSIAN_LIGHT
     // walkers) gets light sides in place of Gemm tiles (kernelsAll.cu)
     const char* reference = getenv("BEAGLE_HESSIAN_GPU_REFERENCE");

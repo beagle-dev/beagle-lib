@@ -1141,7 +1141,7 @@ bool KernelLauncher::supportsHessian() {
         kHessianChainX = fHessianChain != 0;
     }
     fHessianChainReduce = gpu->TryGetFunction("kernelHessianChainReduce");
-    if (fHessianChain && !gpu->KernelFitsBlock(fHessianChain, HESSIAN_BLOCK))
+    if (fHessianChain && !gpu->KernelFitsBlock(fHessianChain, hessianChainBlock()))
         fHessianChain = 0;
     if (fHessianChainReduce && !gpu->KernelFitsBlock(fHessianChainReduce, HESSIAN_BLOCK))
         fHessianChainReduce = 0;
@@ -1211,14 +1211,20 @@ void KernelLauncher::HessianWalk(GPUPtr G, GPUPtr NV, GPUPtr A, GPUPtr matrices,
     gpu->LaunchKernel(fHessianWalk, block, grid, 5, 12, G, NV, A, matrices, rec, hs0, hs1, first, R, Cp, S, m);
 }
 
+// the chained walk's block: HESSIAN_BLOCK threads, except kernelHessianChainX at 48 padded states
+unsigned int KernelLauncher::hessianChainBlock() const {
+    return (kHessianChainX && kPaddedStateCount > 32) ? HESSIAN_CHAINX_WIDE_BLOCK : HESSIAN_BLOCK;
+}
+
 unsigned int KernelLauncher::hessianChainChunks(unsigned int K, unsigned int Cp) const {
-    return kHessianChainX ? K * hessianBlocks(Cp, HESSIAN_CHAINX_ROWS) : hessianBlocks(K * Cp, HESSIAN_BLOCK);
+    return kHessianChainX ? K * hessianBlocks(Cp, hessianChainBlock() / HESSIAN_CHAIN_WALKERS)
+                          : hessianBlocks(K * Cp, HESSIAN_BLOCK);
 }
 
 void KernelLauncher::HessianChain(GPUPtr G, GPUPtr NV, GPUPtr A, GPUPtr matrices, GPUPtr tiles, GPUPtr steps,
                                   GPUPtr table, GPUPtr lightTable, unsigned int first, unsigned int count,
                                   unsigned int Z, unsigned int R, unsigned int Cp, unsigned int S, unsigned int m) {
-    Dim3Int block(HESSIAN_BLOCK), grid(count * Z);
+    Dim3Int block(hessianChainBlock()), grid(count * Z);
     if (kHessianChainX)
         gpu->LaunchKernel(fHessianChain, block, grid, 8, 14, G, NV, A, matrices, tiles, steps, table, lightTable,
                           first, Z, R, Cp, S, m);

@@ -4961,7 +4961,8 @@ KW_GLOBAL_KERNEL void kernelForwardCoalescentSlab(
 
 
 
-#if defined(DOUBLE_PRECISION) && (defined(CUDA) || defined(FW_HESSIAN)) && !defined(FW_OPENCL_CPU)
+#if defined(DOUBLE_PRECISION) && (defined(CUDA) || defined(FW_HESSIAN) || defined(FW_TINYGPU_AMD)) && \
+    !defined(FW_OPENCL_CPU)
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // The edge Hessian (beagleCalculateEdgeHessian; BeagleGPUImpl::calcEdgeHessianDevice). Double-precision CUDA modules
 // and the OpenCL Hessian program (FW_HESSIAN, built at the first Hessian call; GPUInterface::BuildHessianProgram) only. A pass covers patterns [p0, p0 + Cp) of the C patterns; its R = K Cp rows are (category, pattern) pairs, row
@@ -4995,6 +4996,13 @@ KW_GLOBAL_KERNEL void kernelForwardCoalescentSlab(
 #define HESS_NVEC(n, v) (((size_t) (n) * HESS_NV + (v)) * R * HESS_SP) // vector v of node n
 #define HESS_NONE HESSIAN_NONE // a node record's AUTO scale buffer: none (a node whose factors AUTO did not write)
 
+// each kernel's block size for comgr (TinyGPU-AMD), which otherwise assumes 1024 threads and caps the registers
+#ifdef FW_TINYGPU_AMD
+#define HESS_WG(n) __attribute__((amdgpu_flat_work_group_size(1, n)))
+#else
+#define HESS_WG(n)
+#endif
+
 KW_DEVICE_FUNC int hessBad(double x) { return !(x >= HESS_MIN_NORMAL) || isinf(x); }
 
 // the sum of v over the block's HESS_BLOCK threads, in a fixed order (every thread gets it)
@@ -5011,13 +5019,13 @@ KW_DEVICE_FUNC double hessBlockSum(double v, KW_LOCAL_VAR double* sh) {
     return r;
 }
 
-KW_GLOBAL_KERNEL void kernelHessianZero(KW_GLOBAL_VAR REAL* x, unsigned int n) {
+KW_GLOBAL_KERNEL void HESS_WG(128) kernelHessianZero(KW_GLOBAL_VAR REAL* x, unsigned int n) {
     for (size_t i = (size_t) KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0; i < n; i += (size_t) KW_NUM_GROUPS_0 * KW_LOCAL_SIZE_0)
         x[i] = 0.0;
 }
 
 // per (row, slot): z, s and the seed into Zv, Sv and G; l, <u, q> and <u, s> per row into rowSc (3 per row)
-KW_GLOBAL_KERNEL void kernelHessianBranch(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REAL* Zv, KW_GLOBAL_VAR REAL* Sv, KW_GLOBAL_VAR REAL* rowSc, KW_GLOBAL_VAR REAL* partials, KW_GLOBAL_VAR int* states,
+KW_GLOBAL_KERNEL void HESS_WG(128) kernelHessianBranch(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REAL* Zv, KW_GLOBAL_VAR REAL* Sv, KW_GLOBAL_VAR REAL* rowSc, KW_GLOBAL_VAR REAL* partials, KW_GLOBAL_VAR int* states,
                                           KW_GLOBAL_VAR REAL* matrices, KW_GLOBAL_VAR unsigned int* rec,
                                           int R, int Cp, int p0, int PP, int S, int qLikeP,
                                           unsigned int partialsStride, unsigned int statesStride) {
@@ -5153,7 +5161,7 @@ KW_GLOBAL_KERNEL void kernelHessianBranch(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR R
 // AUTO scaling, per row: kappa_k of every internal node (its stored exponent, scale buffer rn[5] of the node record,
 // 0 if none) and beta of every slot. The root's children get the sum of kappa over the non-root nodes, a child c of k
 // gets beta_k - kappa_k: the nodes run from the last record before the root down, parents before their children
-KW_GLOBAL_KERNEL void kernelHessianBeta(KW_GLOBAL_VAR int* beta, KW_GLOBAL_VAR AUTO_SCALE_EXPONENT* scales, KW_GLOBAL_VAR unsigned int* rec,
+KW_GLOBAL_KERNEL void HESS_WG(128) kernelHessianBeta(KW_GLOBAL_VAR int* beta, KW_GLOBAL_VAR AUTO_SCALE_EXPONENT* scales, KW_GLOBAL_VAR unsigned int* rec,
                                         int nodes, int R, int Cp, int p0, int PP, unsigned int scaleStride) {
     const int r = KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0;
     if (r >= R) return;
@@ -5182,7 +5190,7 @@ KW_DEVICE_FUNC int hessBetaMax(KW_GLOBAL_VAR const int* beta, int x, int l, int 
 
 // per (pattern, slot): l_x = sum_cat w <p, q>, g_x = <u, q> / l_x and h_x = <u, s> / l_x pooled over categories:
 // gS = g, gW = omega g, hS = omega h (each slot's Cp values). useBeta (AUTO): the categories aligned by beta_x
-KW_GLOBAL_KERNEL void kernelHessianBranchSites(KW_GLOBAL_VAR REAL* rowSc, KW_GLOBAL_VAR REAL* gS, KW_GLOBAL_VAR REAL* gW, KW_GLOBAL_VAR REAL* hS, KW_GLOBAL_VAR REAL* catW, KW_GLOBAL_VAR REAL* patW,
+KW_GLOBAL_KERNEL void HESS_WG(128) kernelHessianBranchSites(KW_GLOBAL_VAR REAL* rowSc, KW_GLOBAL_VAR REAL* gS, KW_GLOBAL_VAR REAL* gW, KW_GLOBAL_VAR REAL* hS, KW_GLOBAL_VAR REAL* catW, KW_GLOBAL_VAR REAL* patW,
                                                KW_GLOBAL_VAR unsigned int* flags, KW_GLOBAL_VAR int* beta, int R, int Cp, int p0, int K,
                                                int useBeta) {
     const int l = KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0, x = KW_GROUP_ID_1;
@@ -5203,7 +5211,7 @@ KW_GLOBAL_KERNEL void kernelHessianBranchSites(KW_GLOBAL_VAR REAL* rowSc, KW_GLO
 }
 
 // per slot (block): Dg[x] += sum omega h, Dg[m + x] += sum omega g over the pass
-KW_GLOBAL_KERNEL void kernelHessianSlotSums(KW_GLOBAL_VAR REAL* Dg, KW_GLOBAL_VAR REAL* gW, KW_GLOBAL_VAR REAL* hS, int Cp, int m) {
+KW_GLOBAL_KERNEL void HESS_WG(128) kernelHessianSlotSums(KW_GLOBAL_VAR REAL* Dg, KW_GLOBAL_VAR REAL* gW, KW_GLOBAL_VAR REAL* hS, int Cp, int m) {
     KW_LOCAL_MEM double sh[HESS_BLOCK];
     const int x = KW_GROUP_ID_0;
     REAL sg = 0.0, sd = 0.0;
@@ -5214,7 +5222,7 @@ KW_GLOBAL_KERNEL void kernelHessianSlotSums(KW_GLOBAL_VAR REAL* Dg, KW_GLOBAL_VA
 }
 
 // per (pattern, node): l'_k, l_k, rho_k, the residual check of the stored p_k, and the node's vectors
-KW_GLOBAL_KERNEL void kernelHessianNode(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REAL* Zv, KW_GLOBAL_VAR REAL* Sv, KW_GLOBAL_VAR REAL* NV, KW_GLOBAL_VAR REAL* partials, KW_GLOBAL_VAR REAL* catW, KW_GLOBAL_VAR REAL* patW,
+KW_GLOBAL_KERNEL void HESS_WG(128) kernelHessianNode(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REAL* Zv, KW_GLOBAL_VAR REAL* Sv, KW_GLOBAL_VAR REAL* NV, KW_GLOBAL_VAR REAL* partials, KW_GLOBAL_VAR REAL* catW, KW_GLOBAL_VAR REAL* patW,
                                         KW_GLOBAL_VAR unsigned int* flags, KW_GLOBAL_VAR unsigned int* rec,
                                         KW_GLOBAL_VAR int* beta, KW_GLOBAL_VAR AUTO_SCALE_EXPONENT* scales,
                                         int R, int Cp, int p0, int PP, int S, int K, unsigned int partialsStride,
@@ -5360,7 +5368,7 @@ KW_GLOBAL_KERNEL void kernelHessianNode(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REA
 
 // per (node, kind) block, before the sweep: kind 0 a_{c1 c2} = sum seed_c1 o xi_{k,1}; kinds 1 and 2 (non-root) the
 // children's case 1, a_{c k} = sum seed_c o eta_{k,side}
-KW_GLOBAL_KERNEL void kernelHessianChildDots(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REAL* NV, KW_GLOBAL_VAR REAL* A, KW_GLOBAL_VAR unsigned int* rec, int R, int m) {
+KW_GLOBAL_KERNEL void HESS_WG(128) kernelHessianChildDots(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REAL* NV, KW_GLOBAL_VAR REAL* A, KW_GLOBAL_VAR unsigned int* rec, int R, int m) {
     KW_LOCAL_MEM double sh[HESS_BLOCK];
     const int n = KW_GROUP_ID_0, kind = KW_GROUP_ID_1;
     KW_GLOBAL_VAR const unsigned int* rn = rec + (size_t) n * HESS_NREC;
@@ -5382,7 +5390,7 @@ KW_GLOBAL_KERNEL void kernelHessianChildDots(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VA
 // then case 1 a_{ik} = sum zdot_{c,i} o eta_{k,side} (non-root k) and case 2 against the other child
 // a_{i co} = sum zdot_{c,i} o xi_{k,side}. The reference for kernelHessianChain4, and the walk of padded S > 4.
 // rec + 10 hs0 .. rec + 10 hs1 are the level's half-steps; this block is walker first + KW_GROUP_ID_0 of the call
-KW_GLOBAL_KERNEL void kernelHessianWalk(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REAL* NV, KW_GLOBAL_VAR REAL* A, KW_GLOBAL_VAR REAL* matrices, KW_GLOBAL_VAR unsigned int* rec,
+KW_GLOBAL_KERNEL void HESS_WG(128) kernelHessianWalk(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REAL* NV, KW_GLOBAL_VAR REAL* A, KW_GLOBAL_VAR REAL* matrices, KW_GLOBAL_VAR unsigned int* rec,
                                         int hs0, int hs1, int first, int R, int Cp, int S, int m) {
     KW_LOCAL_MEM double sh[HESS_BLOCK];
     const unsigned int b = first + KW_GROUP_ID_0;
@@ -5411,17 +5419,26 @@ KW_GLOBAL_KERNEL void kernelHessianWalk(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REA
             v[a] = fc[o + a] * zi[o + a];
         }
         #pragma unroll
-        for (int a = 0; a < HESS_SP; a++) {
+        for (int a = 0; a < HESS_SP; a += 4) { // four outputs at a time: independent accumulators
             if (a >= S) break;
-            REAL out = 0.0;
+            REAL o0 = 0.0, o1 = 0.0, o2 = 0.0, o3 = 0.0;
             #pragma unroll
             for (int e = 0; e < HESS_SP; e++) {
                 if (e >= S) break;
-                out = fma(Pm[e * HESS_SP + a], v[e], out);
+                o0 = fma(Pm[e * HESS_SP + a], v[e], o0);
+                o1 = fma(Pm[e * HESS_SP + a + 1], v[e], o1);
+                o2 = fma(Pm[e * HESS_SP + a + 2], v[e], o2);
+                o3 = fma(Pm[e * HESS_SP + a + 3], v[e], o3);
             }
-            zi[o + a] = out;
-            if (kSlot != HESS_ROOT) acc1 = fma(out, ek[o + a], acc1);
-            acc2 = fma(out, xk[o + a], acc2);
+            const REAL oq[4] = {o0, o1, o2, o3};
+            #pragma unroll
+            for (int q = 0; q < 4; q++) {
+                if (a + q < S) { // the padded lanes of zdot stay 0
+                    zi[o + a + q] = oq[q];
+                    if (kSlot != HESS_ROOT) acc1 = fma(oq[q], ek[o + a + q], acc1);
+                    acc2 = fma(oq[q], xk[o + a + q], acc2);
+                }
+            }
         }
 #else
         for (int a = 0; a < S; a++) v[a] = fc[o + a] * zi[o + a];
@@ -5443,7 +5460,7 @@ KW_GLOBAL_KERNEL void kernelHessianWalk(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REA
     }
 }
 
-#if PADDED_STATE_COUNT == 4 || PADDED_STATE_COUNT == 16 || PADDED_STATE_COUNT == 32
+#if PADDED_STATE_COUNT == 4 || PADDED_STATE_COUNT == 16 || PADDED_STATE_COUNT == 32 || PADDED_STATE_COUNT == 48
 // The chained walk (4 states): blocks of up to HESSIAN_CHAIN_WALKERS consecutive walkers of one chain segment, the
 // half-steps (parent(c_j), c_j) along a path c_0 (top) .. c_d whose parents all have one internal child except c_0's
 // (a node with two internal children, or the root). Walker w first steps at j = start[w] and walks up to j = 0; each
@@ -5465,7 +5482,7 @@ KW_GLOBAL_KERNEL void kernelHessianWalk(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REA
 #define HESS_TS HESSIAN_TSTART
 #define HESS_LAM HESSIAN_LIGHT
 #if PADDED_STATE_COUNT == 4
-KW_GLOBAL_KERNEL void kernelHessianChain4(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REAL* NV, KW_GLOBAL_VAR REAL* A,
+KW_GLOBAL_KERNEL void HESS_WG(128) kernelHessianChain4(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REAL* NV, KW_GLOBAL_VAR REAL* A,
                                           KW_GLOBAL_VAR REAL* matrices, KW_GLOBAL_VAR unsigned int* tiles,
                                           KW_GLOBAL_VAR unsigned int* steps, KW_GLOBAL_VAR REAL* table,
                                           KW_GLOBAL_VAR REAL* lightTable, int first, int Z, int R, int Cp, int m) {
@@ -5477,9 +5494,14 @@ KW_GLOBAL_KERNEL void kernelHessianChain4(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR R
     KW_GLOBAL_VAR const unsigned int* seg = steps + (size_t) tr[0] * HESS_SREC;
     const int smax = tr[1], i0 = tr[2], n = tr[3];
     const size_t tableRow = tr[4];
+#ifdef FW_TINYGPU_AMD // the walkers' first steps are uniform, and as an array they spill scalar registers there
+#define HESS_START(w) (((w) < n) ? (int) tr[HESS_TS + (w)] : -1)
+#else
     int start[HESS_WT]; // every per-walker loop is unrolled, so these arrays stay in registers
     #pragma unroll
     for (int w = 0; w < HESS_WT; w++) start[w] = (w < n) ? (int) tr[HESS_TS + w] : -1;
+#define HESS_START(w) start[w]
+#endif
     const size_t X = (size_t) R * 4;
     const int nChunks = (R + HESS_BLOCK - 1) / HESS_BLOCK;
     const int ch0 = (int) (((long) nChunks * z) / Z), ch1 = (int) (((long) nChunks * (z + 1)) / Z);
@@ -5510,7 +5532,7 @@ KW_GLOBAL_KERNEL void kernelHessianChain4(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR R
                 for (int a = 0; a < 4; a++) { f1[a] = pf1[a]; f2[a] = pf2[a]; e[a] = pe[a]; x[a] = px[a]; }
                 #pragma unroll
                 for (int w = 0; w < HESS_WT; w++) {
-                    if (start[w] >= j) { // walking (start -1: no walker)
+                    if (HESS_START(w) >= j) { // walking (start -1: no walker)
                         const bool side1 = (i0 + w) <= child1c;
                         REAL v[4], out[4];
                         for (int a = 0; a < 4; a++) v[a] = (side1 ? f1[a] : f2[a]) * zv[w][a];
@@ -5552,7 +5574,7 @@ KW_GLOBAL_KERNEL void kernelHessianChain4(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR R
                 if (t == 0) {
                     const int co = st[6];
                     for (int w = 0; w < n; w++) {
-                        if (start[w] < j) continue;
+                        if (HESS_START(w) < j) continue;
                         const int i = i0 + w;
                         if (kSlot != HESS_ROOT) A[(size_t) i * m + kSlot] += sh[w][0];
                         if (i < co) A[(size_t) i * m + co] += sh[HESS_WT + w][0];
@@ -5580,7 +5602,7 @@ KW_GLOBAL_KERNEL void kernelHessianChain4(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR R
                             for (int a = 0; a < 4; a++) lv[a] = pw[a] * pj[a];
                             #pragma unroll
                             for (int w = 0; w < HESS_WT; w++) {
-                                if (start[w] >= j) {
+                                if (HESS_START(w) >= j) {
                                     REAL d = 0.0;
                                     for (int a = 0; a < 4; a++) d = fma(zv[w][a], lv[a], d);
                                     acc[h * HESS_WT + w] = d;
@@ -5623,20 +5645,38 @@ KW_GLOBAL_KERNEL void kernelHessianChain4(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR R
                 for (int a = 0; a < 4; a++) G[(size_t) (i0 + w) * X + o + a] = zv[w][a];
     }
 }
+#undef HESS_START
 
-#else // PADDED_STATE_COUNT 16 or 32
-// The chained walk for 16 and 32 padded states (WalkX), on kernelHessianChain4's records: thread t holds walker
-// w = t % HESSIAN_CHAIN_WALKERS of the tile and row t / HESSIAN_CHAIN_WALKERS of a chunk of HESSIAN_CHAINX_ROWS rows,
-// all in one category (chunk ch: category ch / cpc, cpc = ceil(Cp / HESSIAN_CHAINX_ROWS) chunks per category), with
-// its zdot in registers through the steps. Each step stages P_c of the chunk's category in local memory; the state
-// loops are unrolled to PADDED_STATE_COUNT and exit at S. Splits, sums and the table are as in kernelHessianChain4
-#define HESS_XR HESSIAN_CHAINX_ROWS
-KW_GLOBAL_KERNEL void kernelHessianChainX(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REAL* NV, KW_GLOBAL_VAR REAL* A,
+#else // PADDED_STATE_COUNT 16, 32 or 48
+// The chained walk for 16 to 48 padded states (WalkX), on kernelHessianChain4's records: thread t holds walker
+// w = t % HESSIAN_CHAIN_WALKERS of the tile and row t / HESSIAN_CHAIN_WALKERS of a chunk of rows, all in one category
+// (chunk ch: category ch / cpc, cpc = ceil(Cp / rows) chunks per category), with its zdot in registers through the
+// steps; the state loops are unrolled to PADDED_STATE_COUNT and exit at S. Up to 32 padded states a block has
+// HESSIAN_BLOCK threads, stages P_c of the chunk's category in local memory per step and keeps f o zdot in registers;
+// at 48 it has HESSIAN_CHAINX_WIDE_BLOCK threads, keeps f o zdot in local memory (one column per thread, so the reads
+// do not conflict) and reads P_c through the cache, where all of the block's threads read the same entry. Splits,
+// sums and the table are as in kernelHessianChain4. Not at 64 padded states: there it lost to kernelHessianWalk on
+// the A6000 (random and ladder trees), as the local memory per thread leaves too few warps per SM
+#if HESS_SP <= 32
+#define HESS_XB HESS_BLOCK
+#define HESS_XV(b) v[b]
+#define HESS_XP(b, a) Ps[(b) * HESS_SP + (a)]
+#else
+#define HESS_XB HESSIAN_CHAINX_WIDE_BLOCK
+#define HESS_XV(b) vs[(b) * HESS_XB + t]
+#define HESS_XP(b, a) Pm[(b) * HESS_SP + (a)]
+#endif
+#define HESS_XR (HESS_XB / HESS_WT)
+KW_GLOBAL_KERNEL void HESS_WG(HESS_XB) kernelHessianChainX(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REAL* NV, KW_GLOBAL_VAR REAL* A,
                                           KW_GLOBAL_VAR REAL* matrices, KW_GLOBAL_VAR unsigned int* tiles,
                                           KW_GLOBAL_VAR unsigned int* steps, KW_GLOBAL_VAR REAL* table,
                                           KW_GLOBAL_VAR REAL* lightTable, int first, int Z, int R, int Cp, int S,
                                           int m) {
+#if HESS_SP <= 32
     KW_LOCAL_MEM double Ps[HESS_SP * HESS_SP];
+#else
+    KW_LOCAL_MEM double vs[HESS_SP * HESS_XB];
+#endif
     KW_LOCAL_MEM double sh[2 * HESS_WT][HESS_XR];
     const int t = KW_LOCAL_ID_0, w = t % HESS_WT, rr = t / HESS_WT;
     const int z = KW_GROUP_ID_0 % Z;
@@ -5659,32 +5699,47 @@ KW_GLOBAL_KERNEL void kernelHessianChainX(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR R
         for (int j = smax; j >= 0; j--) {
             KW_GLOBAL_VAR const unsigned int* st = seg + (size_t) j * HESS_SREC;
             KW_GLOBAL_VAR const REAL* Pm = matrices + st[3] + (size_t) cat * HESS_SP * HESS_SP;
-            for (int q = t; q < HESS_SP * HESS_SP; q += HESS_BLOCK) Ps[q] = Pm[q];
-            KW_LOCAL_FENCE;
+#if HESS_SP <= 32
+            for (int q = t; q < HESS_SP * HESS_SP; q += HESS_XB) Ps[q] = Pm[q];
+#endif
+            KW_LOCAL_FENCE; // also: the previous step's sums have read sh
             REAL d1 = 0.0, d2 = 0.0;
             if (valid && myStart >= j) {
                 const bool side1 = i <= (int) st[2];
                 KW_GLOBAL_VAR const REAL* pf = NV + HESS_NVEC(st[1], side1 ? 0 : 1) + o;
                 KW_GLOBAL_VAR const REAL* pe = NV + HESS_NVEC(st[4], 3 + st[5]) + o;
                 KW_GLOBAL_VAR const REAL* px = NV + HESS_NVEC(st[4], 5 + st[5]) + o;
+#if HESS_SP <= 32
                 REAL v[HESS_SP];
+#endif
                 #pragma unroll
                 for (int b = 0; b < HESS_SP; b++) {
                     if (b >= S) break;
-                    v[b] = pf[b] * zv[b];
+                    HESS_XV(b) = pf[b] * zv[b];
                 }
+                // four outputs at a time: independent accumulators, and each f o zdot entry read once per four
                 #pragma unroll
-                for (int a = 0; a < HESS_SP; a++) {
+                for (int a = 0; a < HESS_SP; a += 4) {
                     if (a >= S) break;
-                    REAL out = 0.0;
+                    REAL o0 = 0.0, o1 = 0.0, o2 = 0.0, o3 = 0.0;
                     #pragma unroll
                     for (int b = 0; b < HESS_SP; b++) {
                         if (b >= S) break;
-                        out = fma(Ps[b * HESS_SP + a], v[b], out);
+                        const REAL vb = HESS_XV(b);
+                        o0 = fma(HESS_XP(b, a), vb, o0);
+                        o1 = fma(HESS_XP(b, a + 1), vb, o1);
+                        o2 = fma(HESS_XP(b, a + 2), vb, o2);
+                        o3 = fma(HESS_XP(b, a + 3), vb, o3);
                     }
-                    zv[a] = out;
-                    d1 = fma(out, pe[a], d1);
-                    d2 = fma(out, px[a], d2);
+                    const REAL oq[4] = {o0, o1, o2, o3};
+                    #pragma unroll
+                    for (int q = 0; q < 4; q++) {
+                        if (a + q < S) { // the padded lanes of zdot stay 0
+                            zv[a + q] = oq[q];
+                            d1 = fma(oq[q], pe[a + q], d1);
+                            d2 = fma(oq[q], px[a + q], d2);
+                        }
+                    }
                 }
             }
             sh[w][rr] = d1;
@@ -5751,7 +5806,7 @@ KW_GLOBAL_KERNEL void kernelHessianChainX(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR R
 
 // the split tables of a kernelHessianChain4 launch into A: one block per tile, each (step, walker) summed over its Z
 // rows in order
-KW_GLOBAL_KERNEL void kernelHessianChainReduce(KW_GLOBAL_VAR REAL* A, KW_GLOBAL_VAR unsigned int* tiles,
+KW_GLOBAL_KERNEL void HESS_WG(128) kernelHessianChainReduce(KW_GLOBAL_VAR REAL* A, KW_GLOBAL_VAR unsigned int* tiles,
                                                KW_GLOBAL_VAR unsigned int* steps, KW_GLOBAL_VAR REAL* table,
                                                KW_GLOBAL_VAR REAL* lightTable, int first, int Z, int m) {
     KW_GLOBAL_VAR const unsigned int* tr = tiles + (size_t) (first + KW_GROUP_ID_0) * HESS_TREC;
@@ -5785,11 +5840,11 @@ KW_GLOBAL_KERNEL void kernelHessianChainReduce(KW_GLOBAL_VAR REAL* A, KW_GLOBAL_
         }
     }
 }
-#endif // PADDED_STATE_COUNT 4, 16 or 32
+#endif // PADDED_STATE_COUNT 4, 16, 32 or 48
 
 // one 16 x 16 block per tile of a wide node k's descendant x descendant block: A[i][j] += sum zdot_i o w_k o zdot_j
 // over the pass's rows and states (i below the first child, j below the second, so i < j)
-KW_GLOBAL_KERNEL void kernelHessianGemm(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REAL* NV, KW_GLOBAL_VAR REAL* A, KW_GLOBAL_VAR unsigned int* rec, int first, int R, int m) {
+KW_GLOBAL_KERNEL void HESS_WG(256) kernelHessianGemm(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REAL* NV, KW_GLOBAL_VAR REAL* A, KW_GLOBAL_VAR unsigned int* rec, int first, int R, int m) {
     KW_LOCAL_MEM double As[HESS_TILE][HESS_TILE + 1];
     KW_LOCAL_MEM double Bs[HESS_TILE][HESS_TILE + 1];
     KW_GLOBAL_VAR const unsigned int* rg = rec + (size_t) (first + KW_GROUP_ID_0) * HESS_GREC;
@@ -5810,7 +5865,7 @@ KW_GLOBAL_KERNEL void kernelHessianGemm(KW_GLOBAL_VAR REAL* G, KW_GLOBAL_VAR REA
 }
 
 // the outer product on and below the diagonal: A[x][y] += sum omega g_x g_y over the pass (y <= x), 16 x 16 tiles
-KW_GLOBAL_KERNEL void kernelHessianOuter(KW_GLOBAL_VAR REAL* gW, KW_GLOBAL_VAR REAL* gS, KW_GLOBAL_VAR REAL* A, int Cp, int m) {
+KW_GLOBAL_KERNEL void HESS_WG(256) kernelHessianOuter(KW_GLOBAL_VAR REAL* gW, KW_GLOBAL_VAR REAL* gS, KW_GLOBAL_VAR REAL* A, int Cp, int m) {
     KW_LOCAL_MEM double As[HESS_TILE][HESS_TILE + 1];
     KW_LOCAL_MEM double Bs[HESS_TILE][HESS_TILE + 1];
     if (KW_GROUP_ID_0 > KW_GROUP_ID_1) return; // tile column above the diagonal
@@ -5832,7 +5887,7 @@ KW_GLOBAL_KERNEL void kernelHessianOuter(KW_GLOBAL_VAR REAL* gW, KW_GLOBAL_VAR R
 // H in the client's branch order, one thread per entry in 16 x 16 tiles: with x = slotOf[row] and y = slotOf[col],
 // Dg[x] - A[x][x] on the diagonal and A[min][max] - A[max][min] off it. (row, col) and (col, row) evaluate the same
 // expression, so H is bitwise symmetric. A non-finite entry sets flags[0]
-KW_GLOBAL_KERNEL void kernelHessianAssemble(KW_GLOBAL_VAR REAL* H, KW_GLOBAL_VAR REAL* A, KW_GLOBAL_VAR REAL* Dg,
+KW_GLOBAL_KERNEL void HESS_WG(256) kernelHessianAssemble(KW_GLOBAL_VAR REAL* H, KW_GLOBAL_VAR REAL* A, KW_GLOBAL_VAR REAL* Dg,
                                             KW_GLOBAL_VAR unsigned int* slotOf, KW_GLOBAL_VAR unsigned int* flags,
                                             int m) {
     const int col = KW_GROUP_ID_0 * HESS_TILE + KW_LOCAL_ID_0, row = KW_GROUP_ID_1 * HESS_TILE + KW_LOCAL_ID_1;
@@ -5843,7 +5898,7 @@ KW_GLOBAL_KERNEL void kernelHessianAssemble(KW_GLOBAL_VAR REAL* H, KW_GLOBAL_VAR
     H[(size_t) row * m + col] = v;
     if (isnan(v) || isinf(v)) flags[0] = 1;
 }
-#endif // DOUBLE_PRECISION && (CUDA || FW_HESSIAN)
+#endif // DOUBLE_PRECISION && (CUDA || FW_HESSIAN || FW_TINYGPU_AMD)
 
 #if defined(CUDA) && defined(DOUBLE_PRECISION) && PADDED_STATE_COUNT <= MTBD_MAX_PADDED_STATE_COUNT
 

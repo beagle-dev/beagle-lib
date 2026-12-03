@@ -275,6 +275,13 @@ enum BeagleDeviceImplementationCodes {
     static inline __attribute__((device)) double ldexp(double x, int e) { return __builtin_ldexp(x, e); }
     static inline __attribute__((device)) float  fabs(float x) { return __builtin_fabsf(x); }
     static inline __attribute__((device)) double fabs(double x) { return __builtin_fabs(x); }
+    // the edge Hessian's (kernelsAll.cu): size_t, the classification functions, and int min and max
+    typedef __SIZE_TYPE__ size_t;
+    static inline __attribute__((device)) int    isnan(double x) { return __builtin_isnan(x); }
+    static inline __attribute__((device)) int    isinf(double x) { return __builtin_isinf(x); }
+    static inline __attribute__((device)) int    min(int a, int b) { return a < b ? a : b; }
+    static inline __attribute__((device)) int    max(int a, int b) { return a > b ? a : b; }
+    static inline __attribute__((device)) double fmax(double x, double y) { return __builtin_fmax(x, y); }
     // OpenCL's sincos(x, &cos), which returns the sine: SPECTRAL_SINCOS's non-CUDA form
     static inline __attribute__((device)) float  sincos(float x, float* c) { *c = __ocml_cos_f32(x); return __ocml_sin_f32(x); }
     static inline __attribute__((device)) double sincos(double x, double* c) { *c = __ocml_cos_f64(x); return __ocml_sin_f64(x); }
@@ -840,7 +847,7 @@ enum BeagleDeviceImplementationCodes {
 #define HESSIAN_GREC  5   // per Gemm tile: i0, ni, j0, nj, node k
 #define HESSIAN_NV    7   // vectors per node: f1, f2, w, eta1, eta2, xi1, xi2 (kernelsAll.cu)
 #define HESSIAN_CHAIN_WALKERS 8  // walkers per block of the chained walk (kernelHessianChain4, kernelHessianChainX)
-#define HESSIAN_CHAINX_ROWS (HESSIAN_BLOCK / HESSIAN_CHAIN_WALKERS) // rows per chunk of kernelHessianChainX
+#define HESSIAN_CHAINX_WIDE_BLOCK 64 // threads of kernelHessianChainX at 48 padded states (HESSIAN_BLOCK below)
 #define HESSIAN_SREC  10  // per step of a chain segment: c, node of c, child1 of c, P_c offset, node of k = parent(c),
                           // side of c in k, other child of k, k slot (HESSIAN_ROOT at the root), then the first light
                           // walker and the light walker count (0: none; the heavy step of a light-wide k only)

@@ -1508,7 +1508,7 @@ void gpuAccuracyTests(int resource) {
         {"rnd30 S=20 K=4 RAW+pre", 20,  30,  45, 4, false, false, false, 1.0,  M_RAW,  true,  AUTO_T},
         {"rnd30 S=20 K=4 MANUAL-T",20,  30,  45, 4, false, false, false, 1.0,  M_RAW,  true,  0},
         {"lad25 S=61 K=4",         61,  25,  17, 4, true,  false, false, 1.0,  M_RAW,  true,  AUTO_T},
-        // the chained walk at 16 and 32 padded states (kernelHessianChainX): split chunks (Z > 1), and one chunk (Z = 1);
+        // the chained walk at 16 to 48 padded states (kernelHessianChainX): split chunks (Z > 1), and one chunk (Z = 1);
         // the random trees also have light sides (a wide node whose smaller child has at most 8 walkers)
         {"lad80 S=20 K=4 RAW+pre", 20,  80,  45, 4, true,  false, false, 1.0,  M_RAW,  true,  AUTO_T},
         {"lad40 S=20 K=1 C=9",     20,  40,   9, 1, true,  false, false, 1.0,  M_RAW,  true,  0},
@@ -1516,6 +1516,9 @@ void gpuAccuracyTests(int resource) {
         {"rnd120 S=8 K=4 RAW+pre",  8, 120,  33, 4, false, false, false, 1.0,  M_RAW,  true,  0},
         {"rnd90 S=32 K=2 MANUAL-T",32,  90,  21, 2, false, false, false, 1.0,  M_RAW,  true,  0},
         {"rnd60 S=20 K=1 C=9",     20,  60,   9, 1, false, false, false, 1.0,  M_RAW,  true,  0},
+        {"lad60 S=45 K=2 RAW+pre", 45,  60,  19, 2, true,  false, false, 1.0,  M_RAW,  true,  AUTO_T},
+        {"rnd70 S=40 K=3 cplx",    40,  70,  20, 3, false, true,  false, 1.0,  M_RAW,  true,  AUTO_T},
+        {"rnd80 S=61 K=1 C=7",     61,  80,   7, 1, false, false, false, 1.0,  M_RAW,  true,  0},
         {"rnd200 S=4 K=4 RAW+pre",  4, 200, 300, 4, false, false, false, 1.0,  M_RAW,  true,  0},
         {"lad600 S=4 K=1 RAW+pre",  4, 600,   2, 1, true,  false, false, 0.25, M_RAW,  true,  0},
         {"rnd300 S=4 K=4 C=17",     4, 300,  17, 4, false, false, false, 1.0,  M_RAW,  true,  0},
@@ -1574,7 +1577,7 @@ void gpuAccuracyTests(int resource) {
         setBudget("BEAGLE_HESSIAN_GPU_PASS_BYTES", 3 * gpuBytesPerPattern(c.S, c.N, c.K) + 1); // passes of 3 patterns
         const int rcP = call(xg, Hp, Gp);
         setBudget("BEAGLE_HESSIAN_GPU_PASS_BYTES", 0);
-        Vec Hr, Gr; // the level-by-level walk (the reference for the chained walk at 4, 16 and 32 padded states)
+        Vec Hr, Gr; // the level-by-level walk (the reference for the chained walk at 4 to 48 padded states)
         setBudget("BEAGLE_HESSIAN_GPU_REFERENCE", 1);
         const int rcR = call(xg, Hr, Gr);
         setBudget("BEAGLE_HESSIAN_GPU_REFERENCE", 0);
