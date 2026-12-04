@@ -57,6 +57,7 @@ enum BeagleDeviceImplementationCodes {
     BEAGLE_CUDA_DEVICE_NVIDIA_GPU        = 11,
     BEAGLE_TINYGPU_DEVICE_NVIDIA_GPU     = 12,
     BEAGLE_TINYGPU_DEVICE_AMD_GPU        = 13,
+    BEAGLE_METAL_DEVICE_APPLE_GPU        = 14,
 };
 
 #define BEAGLE_CACHED_MATRICES_COUNT 3 // max number of matrices that can be cached for a single memcpy to device operation
@@ -307,6 +308,67 @@ enum BeagleDeviceImplementationCodes {
         } while (assumed != old);
         return __longlong_as_double((long long)old);
     }
+#elif defined(FW_METAL)
+    // Metal (hmsbeagle-metal, PLAN-metal.md): the kernels' OpenCL text compiled as MSL. The kernel build also defines
+    // FW_OPENCL, so the kernels take their OpenCL branches; this block, ahead of FW_OPENCL's, maps the KW_* keywords
+    // and the OpenCL C builtins those branches use. make_metal_kernels.sh gives every kernel the arguments that
+    // KW_LOCAL_ID_0 etc. read (_beagle_lid, ...), and its scalar arguments as constant references.
+    #define BEAGLE_STREAM_COUNT    1
+    #define BEAGLE_MULTI_GRID_MAX  16384 // as OpenCL: same kernels, same devices
+#ifdef OPENCL_KERNEL_BUILD
+    #include <metal_stdlib>
+    using namespace metal;
+    #define KW_GLOBAL_KERNEL kernel
+    #define KW_DEVICE_FUNC
+    #define KW_GLOBAL_VAR    device
+    #define KW_LOCAL_VAR     threadgroup
+    #define KW_LOCAL_MEM     threadgroup
+    #define KW_LOCAL_FENCE   threadgroup_barrier(mem_flags::mem_threadgroup)
+    #define KW_LOCAL_ID_0    ((int)_beagle_lid.x)
+    #define KW_LOCAL_ID_1    ((int)_beagle_lid.y)
+    #define KW_LOCAL_ID_2    ((int)_beagle_lid.z)
+    #define KW_LOCAL_SIZE_0  ((int)_beagle_lsz.x)
+    #define KW_LOCAL_SIZE_1  ((int)_beagle_lsz.y)
+    #define KW_LOCAL_SIZE_2  ((int)_beagle_lsz.z)
+    #define KW_GROUP_ID_0    ((int)_beagle_gid.x)
+    #define KW_GROUP_ID_1    ((int)_beagle_gid.y)
+    #define KW_GROUP_ID_2    ((int)_beagle_gid.z)
+    #define KW_NUM_GROUPS_0  ((int)_beagle_ngr.x)
+    #define KW_NUM_GROUPS_1  ((int)_beagle_ngr.y)
+    #define KW_NUM_GROUPS_2  ((int)_beagle_ngr.z)
+    #define KW_RESTRICT      __restrict
+    #define KW_NO_UNROLL
+    #define KW_NOINLINE      __attribute__((noinline))
+    // OpenCL C spellings in the kernels' FW_OPENCL branches
+    #define restrict         __restrict
+    #define __global         device
+    #define __local          threadgroup
+    #define barrier(flags)   threadgroup_barrier(flags)   // kernelsFused.cu's KW_GLOBAL_FENCE (BUILD_FUSED)
+    #define CLK_LOCAL_MEM_FENCE  mem_flags::mem_threadgroup
+    #define CLK_GLOBAL_MEM_FENCE mem_flags::mem_device
+    #define as_int(x)        as_type<int>(x)
+    #define as_float(x)      as_type<float>(x)
+    inline int atomic_cmpxchg(device int* p, int cmp, int val) { // OpenCL's: returns the old value; MSL's CAS is weak only
+        int expected = cmp;
+        while (!atomic_compare_exchange_weak_explicit((device atomic_int*) p, &expected, val,
+                                                      memory_order_relaxed, memory_order_relaxed)) {
+            if (expected != cmp) return expected;
+        }
+        return cmp;
+    }
+    #define KW_PRIVATE_VAR   thread
+    inline float frexp(float x, thread int* e) { return metal::frexp(x, *e); } // OpenCL's takes a pointer
+    inline float sincos(float x, thread float* c) { return metal::sincos(x, *c); } // OpenCL's: returns the sine
+    // MSL has no expm1. Kahan's form: u = exp(x) rounded, then (u - 1) * x / log(u), whose rounding errors cancel
+    inline float expm1(float x) {
+        float u = exp(x);
+        if (u == 1.0f) return x;
+        float um1 = u - 1.0f;
+        if (um1 == -1.0f) return -1.0f;
+        if (isinf(u)) return u;
+        return um1 * x / log(u);
+    }
+#endif // OPENCL_KERNEL_BUILD
 #elif defined(FW_OPENCL)
     #define BEAGLE_STREAM_COUNT 1 // disabled for now, also has to be smaller for OpenCL to not run out of host memory
     #define BEAGLE_MULTI_GRID_MAX  16384 // use multi-grid for fewer than this many sites
@@ -331,6 +393,12 @@ enum BeagleDeviceImplementationCodes {
     #define KW_RESTRICT      restrict
     #define KW_NO_UNROLL
     #define KW_NOINLINE      __attribute__((noinline))
+#endif
+
+// A pointer argument of a helper function to the caller's private memory: unqualified in CUDA and OpenCL C, MSL
+// needs the address space spelled out (FW_METAL)
+#ifndef KW_PRIVATE_VAR
+    #define KW_PRIVATE_VAR
 #endif
 
 /* Compiler definitions
@@ -715,7 +783,9 @@ enum BeagleDeviceImplementationCodes {
     #define PATTERN_BLOCK_SIZE     GET4_VALUE(PATTERN_BLOCK_SIZE, PREC, PADDED_STATE_COUNT, APPLECPU)
 #elif defined(FW_OPENCL_CPU) && (STATE_COUNT == 4)
     #define PATTERN_BLOCK_SIZE     GET4_VALUE(PATTERN_BLOCK_SIZE, PREC, PADDED_STATE_COUNT, CPU)
-#elif (defined(FW_OPENCL_AMDGPU) || defined(FW_OPENCL_INTELGPU)) && (STATE_COUNT > 32)
+// Not Metal at 192 and 256 states: there the AMD table's BLOCK_PEELING_SIZE 1 gives
+// kernelPartialsPartialsEdgeLikelihoodsSecondDeriv zero-length arrays (and a loop step of 0), which MSL rejects
+#elif (defined(FW_OPENCL_AMDGPU) || defined(FW_OPENCL_INTELGPU)) && (STATE_COUNT > 32) && !(defined(FW_METAL) && STATE_COUNT >= 192)
     #define PATTERN_BLOCK_SIZE     GET4_VALUE(PATTERN_BLOCK_SIZE, PREC, PADDED_STATE_COUNT, AMDGPU)
 #else
 
@@ -726,7 +796,7 @@ enum BeagleDeviceImplementationCodes {
     #endif
 #endif
 
-#if (defined(FW_OPENCL_AMDGPU) || defined(FW_OPENCL_INTELGPU)) && (STATE_COUNT > 32)
+#if (defined(FW_OPENCL_AMDGPU) || defined(FW_OPENCL_INTELGPU)) && (STATE_COUNT > 32) && !(defined(FW_METAL) && STATE_COUNT >= 192)
     #define MATRIX_BLOCK_SIZE       GET4_VALUE(MATRIX_BLOCK_SIZE, PREC, PADDED_STATE_COUNT, AMDGPU)
     #define BLOCK_PEELING_SIZE      GET4_VALUE(BLOCK_PEELING_SIZE, PREC, PADDED_STATE_COUNT, AMDGPU)
 #else

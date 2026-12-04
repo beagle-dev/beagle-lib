@@ -40,6 +40,8 @@
 namespace cuda_device {
 #elif defined(FW_TINYGPU)
 namespace tinygpu_device {
+#elif defined(FW_METAL)
+namespace metal_device {
 #else
 namespace opencl_device {
 #endif
@@ -76,6 +78,8 @@ void KernelLauncher::SetupKernelBlocksAndGrids() {
         deviceCode == BEAGLE_OPENCL_DEVICE_APPLE_APPLE_GPU) {
         kAdjointBlockSizeN = ADJOINT_BLOCK_SP_N_AMDGPU;
     }
+#elif defined(FW_METAL)
+    kAdjointBlockSizeN = ADJOINT_BLOCK_SP_N_AMDGPU; // GPUInterfaceMetal.mm builds every Metal library with FW_OPENCL_AMDGPU
 #endif
 
     kPaddedStateCount = gpu->kernelResource->paddedStateCount;

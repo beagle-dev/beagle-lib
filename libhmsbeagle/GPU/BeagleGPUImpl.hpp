@@ -62,6 +62,8 @@ namespace gpu {
     namespace cuda {
 #elif defined(FW_TINYGPU)
     namespace tinygpu {
+#elif defined(FW_METAL)
+    namespace metal {
 #else
     namespace opencl {
 #endif
@@ -716,12 +718,8 @@ BeagleGPUImpl<BEAGLE_GPU_GENERIC>::~BeagleGPUImpl() {
         }
 
         if (kUsingMultiGrid || kPartitionsInitialised) {
-        #ifdef FW_OPENCL
-            gpu->UnmapMemory(dPartialsPtrs, hPartialsPtrs);
-        #else
             gpu->FreeHostMemory(hPartialsPtrs);
             // gpu->FreePinnedHostMemory(hPartialsPtrs);
-        #endif
             gpu->FreeMemory(dPartialsPtrs);
             // gpu->FreeMemory(dPartitionOffsets);
             free(hPartitionOffsets);
@@ -1589,14 +1587,9 @@ void BeagleGPUImpl<BEAGLE_GPU_GENERIC>::allocateMultiGridBuffers() {
     int ptrsPerOp = 8;
     kOpOffsetsSize = sizeof(unsigned int) * kInternalPartialsBufferCount * kPaddedPartitionBlocks * ptrsPerOp;
     // printf("kOpOffsetsSize size = %.2f KB\n\n", (kOpOffsetsSize)/1024.0);
-    #ifdef FW_OPENCL
-    dPartialsPtrs = (GPUPtr) gpu->AllocatePinnedHostMemory(kOpOffsetsSize, false, false);
-    hPartialsPtrs = (unsigned int*)gpu->MapMemory(dPartialsPtrs, kOpOffsetsSize);
-    #else
     dPartialsPtrs = gpu->AllocateMemory(kOpOffsetsSize);
     hPartialsPtrs = (unsigned int*) gpu->MallocHost(kOpOffsetsSize);
     // hPartialsPtrs = (unsigned int*) gpu->AllocatePinnedHostMemory(kOpOffsetsSize, true, false);
-    #endif
     checkHostMemory(hPartialsPtrs);
 
     size_t allocationSize = sizeof(unsigned int) * kPaddedPartitionBlocks * 2;
@@ -1937,15 +1930,8 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::growBufferCounts(int partialsBufferCount,
     }
     if (ok && growGrid) { // never allocateMultiGridBuffers, which would replace hPartitionOffsets too
         ok = (newGridOpIndices = (int*) malloc(sizeof(int) * newInternal * 6)) != NULL;
-#ifdef FW_OPENCL
-        if (ok) { // last, since it exits on failure; mapped between calls, as allocateMultiGridBuffers leaves it
-            newPartialsPtrs = (GPUPtr) gpu->AllocatePinnedHostMemory(newOpOffsetsSize, false, false);
-            newHPartialsPtrs = (unsigned int*) gpu->MapMemory(newPartialsPtrs, newOpOffsetsSize);
-        }
-#else
         ok = ok && (newPartialsPtrs = tryDevice(newOpOffsetsSize)) != (GPUPtr)NULL &&
              (newHPartialsPtrs = (unsigned int*) gpu->MallocHost(newOpOffsetsSize)) != NULL;
-#endif
     }
     if (!ok) {
         if (newDerivativeQueue != (GPUPtr)NULL)
@@ -1957,11 +1943,9 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::growBufferCounts(int partialsBufferCount,
         if (newDistanceQueue != (GPUPtr)NULL)
             gpu->FreeMemory(newDistanceQueue);
         gpu->FreeHostMemory(newHDistanceQueue);
-#ifndef FW_OPENCL
         if (newPartialsPtrs != (GPUPtr)NULL)
             gpu->FreeMemory(newPartialsPtrs);
         gpu->FreeHostMemory(newHPartialsPtrs);
-#endif
         free(newGridOpIndices);
         BEAGLE_GPU_RETURN_IF_LOST();
 #ifdef FW_TINYGPU
@@ -1994,11 +1978,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::growBufferCounts(int partialsBufferCount,
         kDistanceQueueLength = newDistanceQueueLength;
     }
     if (growGrid) {
-#ifdef FW_OPENCL
-        gpu->UnmapMemory(dPartialsPtrs, hPartialsPtrs);
-#else
         gpu->FreeHostMemory(hPartialsPtrs);
-#endif
         gpu->FreeMemory(dPartialsPtrs);
         free(hGridOpIndices);
         dPartialsPtrs = newPartialsPtrs;
@@ -2065,6 +2045,16 @@ template<>
 char* BeagleGPUImpl<float>::getInstanceName() {
     return (char*) "TinyGPU-Single";
 }
+#elif defined(FW_METAL)
+template<>
+char* BeagleGPUImpl<double>::getInstanceName() {
+    return (char*) "Metal-Double"; // not offered: Apple GPUs have no FP64
+}
+
+template<>
+char* BeagleGPUImpl<float>::getInstanceName() {
+    return (char*) "Metal-Single";
+}
 #endif
 
 BEAGLE_GPU_TEMPLATE
@@ -2086,6 +2076,9 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::getInstanceDetails(BeagleInstanceDetails*
         kFlags |= BEAGLE_FLAG_FRAMEWORK_OPENCL;
 #elif defined(FW_TINYGPU)
         kFlags |= BEAGLE_FLAG_FRAMEWORK_TINYGPU;
+        kFlags |= BEAGLE_FLAG_PROCESSOR_GPU;
+#elif defined(FW_METAL)
+        kFlags |= BEAGLE_FLAG_FRAMEWORK_METAL;
         kFlags |= BEAGLE_FLAG_PROCESSOR_GPU;
 #endif
 
@@ -2685,11 +2678,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::setPatternPartitions(int partitionCount,
         // kernels->SetupPartitioningKernelGrid(kPaddedPartitionBlocks);
 
         if (kUsingMultiGrid && kPaddedPartitionBlocks > kMaxPaddedPartitionBlocks) {
-            #ifdef FW_OPENCL
-            gpu->UnmapMemory(dPartialsPtrs, hPartialsPtrs);
-            #else
             gpu->FreeHostMemory(hPartialsPtrs);
-            #endif
             gpu->FreeMemory(dPartialsPtrs);
             // gpu->FreeMemory(dPartitionOffsets);
             free(hPartitionOffsets);
@@ -11371,11 +11360,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::upPartials(bool byPartition,
 
     if (kUsingMultiGrid && (anyRescale != 1)) {
         size_t transferSize = sizeof(unsigned int) * gridOpIndex;
-        #ifdef FW_OPENCL
-        gpu->UnmapMemory(dPartialsPtrs, hPartialsPtrs);
-        #else
         gpu->MemcpyHostToDevice(dPartialsPtrs, hPartialsPtrs, transferSize);
-        #endif
         gridStartOp[gridLaunches] = operationCount;
         int gridStart = 0;
         for (int i=0; i < gridLaunches; i++) {
@@ -11456,10 +11441,6 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::upPartials(bool byPartition,
             }
             gridStart += gridSize;
         }
-
-        #ifdef FW_OPENCL
-        hPartialsPtrs = (unsigned int*)gpu->MapMemory(dPartialsPtrs, kOpOffsetsSize);
-        #endif
 
     }
 
@@ -12531,11 +12512,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calculateRootLogLikelihoodsByPartition(
     }
 
     size_t transferSize = sizeof(unsigned int) * gridOpIndex;
-    #ifdef FW_OPENCL
-    gpu->UnmapMemory(dPartialsPtrs, hPartialsPtrs);
-    #else
     gpu->MemcpyHostToDevice(dPartialsPtrs, hPartialsPtrs, transferSize);
-    #endif
 
     if (scale == true) {
         kernels->IntegrateLikelihoodsDynamicScalingPartition(dIntegrationTmp,
@@ -12567,10 +12544,6 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calculateRootLogLikelihoodsByPartition(
 // fprintf(stderr,"before SumSites1 = \n");
 // gpu->PrintfDeviceVector(dIntegrationTmp, kPaddedPatternCount, r);
 
-
-    #ifdef FW_OPENCL
-    hPartialsPtrs = (unsigned int*)gpu->MapMemory(dPartialsPtrs, kOpOffsetsSize);
-    #endif
 
     *outSumLogLikelihood = 0.0;
 
@@ -13056,11 +13029,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calculateEdgeLogLikelihoodsByPartition(
     }
 
     size_t transferSize = sizeof(unsigned int) * gridOpIndex;
-    #ifdef FW_OPENCL
-    gpu->UnmapMemory(dPartialsPtrs, hPartialsPtrs);
-    #else
     gpu->MemcpyHostToDevice(dPartialsPtrs, hPartialsPtrs, transferSize);
-    #endif
 
     if (statesChild != 0) {
         kernels->StatesPartialsEdgeLikelihoodsByPartition(dPartialsTmp,
@@ -13078,10 +13047,6 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calculateEdgeLogLikelihoodsByPartition(
                                                             kPaddedPatternCount,
                                                             gridSize);
     }
-
-    #ifdef FW_OPENCL
-    hPartialsPtrs = (unsigned int*)gpu->MapMemory(dPartialsPtrs, kOpOffsetsSize);
-    #endif
 
     gridOpIndex = 0;
     gridSize = 0;
@@ -13126,11 +13091,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calculateEdgeLogLikelihoodsByPartition(
     }
 
     transferSize = sizeof(unsigned int) * gridOpIndex;
-    #ifdef FW_OPENCL
-    gpu->UnmapMemory(dPartialsPtrs, hPartialsPtrs);
-    #else
     gpu->MemcpyHostToDevice(dPartialsPtrs, hPartialsPtrs, transferSize);
-    #endif
 
     if (scale == true) {
         kernels->IntegrateLikelihoodsDynamicScalingPartition(dIntegrationTmp,
@@ -13152,10 +13113,6 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::calculateEdgeLogLikelihoodsByPartition(
                                                kCategoryCount,
                                                gridSize);
     }
-
-    #ifdef FW_OPENCL
-    hPartialsPtrs = (unsigned int*)gpu->MapMemory(dPartialsPtrs, kOpOffsetsSize);
-    #endif
 
     *outSumLogLikelihood = 0.0;
 
@@ -13636,6 +13593,15 @@ template<>
 const char* BeagleGPUImplFactory<float>::getName() {
     return "GPU-SP-TinyGPU";
 }
+#elif defined(FW_METAL)
+template<>
+const char* BeagleGPUImplFactory<double>::getName() {
+    return "DP-Metal";
+}
+template<>
+const char* BeagleGPUImplFactory<float>::getName() {
+    return "SP-Metal";
+}
 #endif
 
 template<>
@@ -13671,6 +13637,9 @@ const long long BeagleGPUImplFactory<BEAGLE_GPU_GENERIC>::getFlags() {
              BEAGLE_FLAG_PROCESSOR_CPU | BEAGLE_FLAG_PROCESSOR_GPU | BEAGLE_FLAG_PROCESSOR_OTHER;
 #elif defined(FW_TINYGPU)
     flags |= BEAGLE_FLAG_FRAMEWORK_TINYGPU |
+             BEAGLE_FLAG_PROCESSOR_GPU;
+#elif defined(FW_METAL)
+    flags |= BEAGLE_FLAG_FRAMEWORK_METAL |
              BEAGLE_FLAG_PROCESSOR_GPU;
 #endif
 

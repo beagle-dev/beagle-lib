@@ -26,6 +26,8 @@ namespace gpu {
     namespace cuda {
 #elif defined(FW_TINYGPU)
     namespace tinygpu {
+#elif defined(FW_METAL)
+    namespace metal {
 #else
     namespace opencl {
 #endif
@@ -134,8 +136,12 @@ int BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::createInstance(
 #ifdef FW_OPENCL
     gpuDevice = (this->kFlags & BEAGLE_FLAG_PROCESSOR_GPU) != 0;
 #endif
+    // Apple GPUs (Metal and OpenCL on an M1 Max) keep standard launches unless BEAGLE_FUSED_LEVELS is 1: the fused
+    // spectral kernels lost from 256 patterns and with four rate categories, and on Metal also in BEAST at one pattern
+    const BeagleDeviceImplementationCodes device = gpuIf->GetDeviceImplementationCode(pluginResourceNumber);
+    const bool appleGPU = (device == BEAGLE_METAL_DEVICE_APPLE_GPU || device == BEAGLE_OPENCL_DEVICE_APPLE_APPLE_GPU);
     if (((preferenceFlags | requirementFlags) & BEAGLE_FLAG_PARALLELOPS_FUSED) && this->kPaddedStateCount != 4 &&
-        gpuDevice && fused != NULL && atoi(fused) != 0) {
+        gpuDevice && fused != NULL && atoi(fused) != 0 && !(appleGPU && atoi(fused) != 1)) {
         fProductLevels = gpuIf->GetFunction("kernelSpectralProductLevels");
         fBottomLevels  = gpuIf->GetFunction("kernelSpectralBottomLevels");
     }
@@ -931,6 +937,16 @@ template<>
 const char* BeagleGPUSpectralImplFactory<float>::getName() {
     return "GPU-SP-TinyGPU-Spectral";
 }
+#elif defined(FW_METAL)
+template<>
+const char* BeagleGPUSpectralImplFactory<double>::getName() {
+    return "GPU-DP-Metal-Spectral";
+}
+
+template<>
+const char* BeagleGPUSpectralImplFactory<float>::getName() {
+    return "GPU-SP-Metal-Spectral";
+}
 #else
 template<>
 const char* BeagleGPUSpectralImplFactory<double>::getName() {
@@ -966,6 +982,9 @@ const long long BeagleGPUSpectralImplFactory<BEAGLE_GPU_GENERIC>::getFlags() {
 #elif defined(FW_TINYGPU)
     flags |= BEAGLE_FLAG_FRAMEWORK_TINYGPU |
              BEAGLE_FLAG_PROCESSOR_GPU;
+#elif defined(FW_METAL)
+    flags |= BEAGLE_FLAG_FRAMEWORK_METAL |
+             BEAGLE_FLAG_PROCESSOR_GPU;
 #else
     flags |= BEAGLE_FLAG_FRAMEWORK_OPENCL |
              BEAGLE_FLAG_PROCESSOR_CPU | BEAGLE_FLAG_PROCESSOR_GPU | BEAGLE_FLAG_PROCESSOR_OTHER;
@@ -995,6 +1014,16 @@ char* BeagleGPUSpectralImpl<double>::getInstanceName() {
 template<>
 char* BeagleGPUSpectralImpl<float>::getInstanceName() {
     return (char*) "TinyGPU-Single-Spectral";
+}
+#elif defined(FW_METAL)
+template<>
+char* BeagleGPUSpectralImpl<double>::getInstanceName() {
+    return (char*) "Metal-Double-Spectral";
+}
+
+template<>
+char* BeagleGPUSpectralImpl<float>::getInstanceName() {
+    return (char*) "Metal-Single-Spectral";
 }
 #else
 template<>

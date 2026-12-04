@@ -90,6 +90,10 @@ if(BUILD_OPENCL)
 	endif(OpenCL_FOUND)
 endif(BUILD_OPENCL)
 
+if(BUILD_METAL AND APPLE)
+	add_subdirectory("CMake_Metal")
+endif()
+
 if(BUILD_CUDA)
 	# enable_language(CUDA)
 	# find_package(CUDA) # consider using find_package(CUDAToolkit) / if(CUDAToolkit_FOUND)

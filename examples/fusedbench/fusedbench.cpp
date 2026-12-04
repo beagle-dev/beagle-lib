@@ -52,7 +52,7 @@ const char* const kUsage =
     "usage: fusedbench [global options] [configuration options]\n"
     "       fusedbench [global options] --configs FILE\n"
     "       fusedbench [global options] --check [--quick] [--states LIST] [--categories LIST] [--stop-on-fail]\n"
-    "global:        --framework opencl|tinygpu|cpu --rsrc R --double --impls LIST (default REF,A,A2,B)\n"
+    "global:        --framework opencl|tinygpu|metal|cpu --rsrc R --double --impls LIST (default REF,A,A2,B)\n"
     "               --reps R --k N --seed s --csv FILE --machine NAME --diag --b-require fused|none --ulp N\n"
     "               --mode fast|slow|any (bench: every GPU instance in this completion mode; any: B's)\n"
     "configuration: --states S --patterns P --categories C --taxa n --tree balanced|pectinate\n"
@@ -379,6 +379,7 @@ struct Inst {
 
 long long frameworkFlag() {
     if (gOpt.framework == "tinygpu") return BEAGLE_FLAG_FRAMEWORK_TINYGPU;
+    if (gOpt.framework == "metal") return BEAGLE_FLAG_FRAMEWORK_METAL;
     if (gOpt.framework == "cpu") return BEAGLE_FLAG_FRAMEWORK_CPU;
     return BEAGLE_FLAG_FRAMEWORK_OPENCL;
 }
@@ -1388,8 +1389,8 @@ int main(int argc, char** argv) {
         else if (a == "--diag") gOpt.diag = true;
         else usage("unknown option " + a);
     }
-    if (gOpt.framework != "opencl" && gOpt.framework != "tinygpu" && gOpt.framework != "cpu")
-        usage("--framework opencl|tinygpu|cpu");
+    if (gOpt.framework != "opencl" && gOpt.framework != "tinygpu" && gOpt.framework != "metal" && gOpt.framework != "cpu")
+        usage("--framework opencl|tinygpu|metal|cpu");
     if (gOpt.bRequire != "fused" && gOpt.bRequire != "none") usage("--b-require fused|none");
     if (gOpt.mode != "any" && gOpt.mode != "fast" && gOpt.mode != "slow") usage("--mode fast|slow|any");
     if (gOpt.reps < 1 || gOpt.k < 0 || gOpt.ulp < 0) usage("--reps, --k and --ulp must be positive");

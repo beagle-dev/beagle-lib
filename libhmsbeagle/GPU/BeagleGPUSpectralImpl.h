@@ -30,6 +30,8 @@ namespace gpu {
     namespace cuda {
 #elif defined(FW_TINYGPU)
     namespace tinygpu {
+#elif defined(FW_METAL)
+    namespace metal {
 #else
     namespace opencl {
 #endif
