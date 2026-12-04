@@ -1235,6 +1235,12 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::createInstance(int tipCount,
     kFlags |= gpu->GetDeviceTypeFlag(pluginResourceNumber);
 #endif
 
+    // Without slow reweighing (padded 64 states and fewer) KernelLauncher's rescaling takes at most MATRIX_BLOCK_SIZE
+    // categories and exits the process beyond that (4 at padded 48 and 64 in the AMD table, as Apple GPUs use)
+    if (!CPUImpl && !gpu->kernelResource->slowReweighing && kCategoryCount > gpu->kernelResource->matrixBlockSize) {
+        return BEAGLE_ERROR_NO_IMPLEMENTATION;
+    }
+
     int ptrQueueLength = kMatrixCount * kCategoryCount * 3 * 3; // first '3' for derivatives, last '3' is for 3 ops for uTMWMM
     if (kInternalPartialsBufferCount > ptrQueueLength)
         ptrQueueLength = kInternalPartialsBufferCount;
