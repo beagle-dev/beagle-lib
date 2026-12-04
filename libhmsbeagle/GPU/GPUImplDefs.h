@@ -783,8 +783,9 @@ enum BeagleDeviceImplementationCodes {
     #define PATTERN_BLOCK_SIZE     GET4_VALUE(PATTERN_BLOCK_SIZE, PREC, PADDED_STATE_COUNT, APPLECPU)
 #elif defined(FW_OPENCL_CPU) && (STATE_COUNT == 4)
     #define PATTERN_BLOCK_SIZE     GET4_VALUE(PATTERN_BLOCK_SIZE, PREC, PADDED_STATE_COUNT, CPU)
-// Not Metal at 192 and 256 states: there the AMD table's BLOCK_PEELING_SIZE 1 gives
-// kernelPartialsPartialsEdgeLikelihoodsSecondDeriv zero-length arrays (and a loop step of 0), which MSL rejects
+// Not Metal at 192 and 256 states: Metal was validated and timed with the default table there (the AMD table's
+// BLOCK_PEELING_SIZE 1 gave kernelPartialsPartialsEdgeLikelihoodsSecondDeriv zero-length arrays, which MSL rejects,
+// until kernelsX.cu's DERIV_PEELING_SIZE)
 #elif (defined(FW_OPENCL_AMDGPU) || defined(FW_OPENCL_INTELGPU)) && (STATE_COUNT > 32) && !(defined(FW_METAL) && STATE_COUNT >= 192)
     #define PATTERN_BLOCK_SIZE     GET4_VALUE(PATTERN_BLOCK_SIZE, PREC, PADDED_STATE_COUNT, AMDGPU)
 #else

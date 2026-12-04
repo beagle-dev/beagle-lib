@@ -273,7 +273,7 @@ int GPUInterface::GetDeviceCount() {
 }
 
 // The AMD GPU table, as Apple OpenCL uses on Apple GPUs above 32 states (GPUInterfaceOpenCL.cpp), except at 192 and 256
-// states, where its BLOCK_PEELING_SIZE 1 does not compile as MSL (GPUImplDefs.h); single precision only
+// states, where Metal keeps the default table (GPUImplDefs.h); single precision only
 void GPUInterface::InitializeKernelResource(int paddedStateCount,
                                             bool doublePrecision) {
     if (doublePrecision)

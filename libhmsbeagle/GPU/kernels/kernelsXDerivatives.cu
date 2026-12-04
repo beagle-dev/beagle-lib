@@ -182,17 +182,8 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsEdgeFirstDerivatives(KW_GLOBAL_VAR R
     KW_LOCAL_MEM REAL sPartials1[PATTERN_BLOCK_SIZE][PADDED_STATE_COUNT];
     KW_LOCAL_MEM REAL sPartials2[PATTERN_BLOCK_SIZE][PADDED_STATE_COUNT];
 
-    /* TODO: Currently assumes MATRIX_BLOCK_SIZE >> matrixCount */\
-    KW_LOCAL_MEM REAL sWeights[MATRIX_BLOCK_SIZE];
-
-    for (int c = 0; c < categoryCount; c += KW_LOCAL_SIZE_0) {
-        int x = c + KW_LOCAL_ID_0;
-        if (x < categoryCount) {
-            sWeights[x] = weights[x];
-        }
-    }
-
-    KW_LOCAL_FENCE;
+    /* category weights from global memory, as in INTEGRATE_PARTIALS_X_GPU: a local copy of MATRIX_BLOCK_SIZE
+       overflowed with more categories (the AMD/Apple GPU table has 2 at padded 80/128 and 1 at 192/256) */
 
     REAL numerator = 0;
     REAL denominator = 0;
@@ -216,7 +207,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsEdgeFirstDerivatives(KW_GLOBAL_VAR R
             sPartials2[patIdx][state] = lPartial2 = 0;
         }
 
-        FMA(lPartial1, lPartial2 * sWeights[c], denominator);
+        FMA(lPartial1, lPartial2 * weights[c], denominator);
 
         REAL sum2 = 0;
         KW_NO_UNROLL
@@ -237,7 +228,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsEdgeFirstDerivatives(KW_GLOBAL_VAR R
             KW_LOCAL_FENCE;
         }
 
-        FMA(lPartial1, sum2 * sWeights[c], numerator);
+        FMA(lPartial1, sum2 * weights[c], numerator);
 
 //        partials1 += totalPatterns * PADDED_STATE_COUNT;
 //        partials2 += totalPatterns * PADDED_STATE_COUNT;
@@ -318,17 +309,8 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesEdgeFirstDerivatives(KW_GLOBAL_VAR REA
     KW_LOCAL_MEM REAL sPartials1[PATTERN_BLOCK_SIZE][PADDED_STATE_COUNT];
     KW_LOCAL_MEM REAL sPartials2[PATTERN_BLOCK_SIZE][PADDED_STATE_COUNT];
 
-    /* TODO: Currently assumes MATRIX_BLOCK_SIZE >> matrixCount */\
-    KW_LOCAL_MEM REAL sWeights[MATRIX_BLOCK_SIZE];
-
-    for (int c = 0; c < categoryCount; c += KW_LOCAL_SIZE_0) {
-        int x = c + KW_LOCAL_ID_0;
-        if (x < categoryCount) {
-            sWeights[x] = weights[x];
-        }
-    }
-
-    KW_LOCAL_FENCE;
+    /* category weights from global memory, as in INTEGRATE_PARTIALS_X_GPU: a local copy of MATRIX_BLOCK_SIZE
+       overflowed with more categories (the AMD/Apple GPU table has 2 at padded 80/128 and 1 at 192/256) */
 
     REAL numerator = 0;
     REAL denominator = 0;
@@ -354,7 +336,7 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesEdgeFirstDerivatives(KW_GLOBAL_VAR REA
             sPartials2[patIdx][state] = lPartial2 = 0;
         }
 
-        FMA(lPartial1, lPartial2 * sWeights[c], denominator);
+        FMA(lPartial1, lPartial2 * weights[c], denominator);
 
         REAL sum2 = 0;
         KW_NO_UNROLL
@@ -375,7 +357,7 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesEdgeFirstDerivatives(KW_GLOBAL_VAR REA
             KW_LOCAL_FENCE;
         }
 
-        FMA(lPartial1, sum2 * sWeights[c], numerator);
+        FMA(lPartial1, sum2 * weights[c], numerator);
 
 //        partials1 += totalPatterns * PADDED_STATE_COUNT;
 //        partials2 += totalPatterns * PADDED_STATE_COUNT;

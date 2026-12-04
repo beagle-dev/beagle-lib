@@ -13,7 +13,9 @@
  *     standard CPU one. Both sum over the padded states, which must stay zero in every partial. With MANUAL
  *     and more than 4 states the GPU follows the caller's transposes (as in hmctest5): it takes Q^T, and the
  *     standard implementation takes transposed matrices in pre-order operations (spectral transposes them itself).
- *     The state tip is neither the first edge nor the last, and is also a call's only edge;
+ *     The state tip is neither the first edge nor the last, and is also a call's only edge. The standard
+ *     implementations also at 70, 100, 150 and 256 states with 3, 4, 2 and 4 rate categories, more than the
+ *     MATRIX_BLOCK_SIZE of the table Apple GPUs use (2 at padded 80 and 128, 1 at 192 and 256);
  *   - getTransitionMatrix returns matrices set by setTransitionMatrices (and, with MANUAL, setDifferentialMatrix);
  *   - a dense read of an index without dense contents returns BEAGLE_ERROR_OUT_OF_RANGE: calculateEdgeDerivatives,
  *     and getTransitionMatrix of an index written only by updateTransitionMatrices or never written;
@@ -138,14 +140,15 @@ static bool callerTransposes(bool gpu, int n, long long transposeFlag) {
 }
 
 // the differential matrix of eigen-system 0, or its transpose (which swaps the circulant's two rates)
-static std::vector<double> qComplexMatrix(int n, bool transposed) {
-    return transposed ? circulantQ(n, 0.4, 1.0, 2) : circulantQ(n, 1.0, 0.4, 2);
+static std::vector<double> qComplexMatrix(int n, bool transposed, int categories) {
+    return transposed ? circulantQ(n, 0.4, 1.0, categories) : circulantQ(n, 1.0, 0.4, categories);
 }
 
 // tree ((0,1)4,(2,3)5)6 as in spectraldensetest; returns the instance, or a negative code. A standard instance has
 // 6 more matrices, kMatrixCount + i holding the transpose of branch i's matrix when callerTransposes.
-static int setUp(bool gpu, bool spectral, int resource, long long transposeFlag, int n, const char** implName) {
-    const int tips = 4, patterns = 7, categories = 2, nodes = 7, root = 6, preBase = nodes;
+static int setUp(bool gpu, bool spectral, int resource, long long transposeFlag, int n, int categories,
+                 const char** implName) {
+    const int tips = 4, patterns = 7, nodes = 7, root = 6, preBase = nodes;
     const long long requirements = (gpu ? BEAGLE_FLAG_PROCESSOR_GPU | BEAGLE_FLAG_PRECISION_SINGLE
                                    : BEAGLE_FLAG_PROCESSOR_CPU | BEAGLE_FLAG_PRECISION_DOUBLE) |
                               BEAGLE_FLAG_EIGEN_COMPLEX | BEAGLE_FLAG_SCALING_MANUAL |
@@ -165,10 +168,14 @@ static int setUp(bool gpu, bool spectral, int resource, long long transposeFlag,
 
     std::vector<double> frequencies(n, 1.0 / n);
     beagleSetStateFrequencies(instance, 0, frequencies.data());
-    const double rates[categories] = {0.6, 1.4};
-    const double weights[categories] = {0.5, 0.5};
-    beagleSetCategoryRates(instance, rates);
-    beagleSetCategoryWeights(instance, 0, weights);
+    // 2 categories: rates 0.6 and 1.4, weights 1/2; more: rates from 0.6 to 1.4, unequal weights
+    std::vector<double> rates(categories), weights(categories);
+    for (int c = 0; c < categories; ++c) {
+        rates[c] = 0.6 + 0.8 * c / (categories - 1);
+        weights[c] = categories == 2 ? 0.5 : 2.0 * (c + 1) / (categories * (categories + 1.0));
+    }
+    beagleSetCategoryRates(instance, rates.data());
+    beagleSetCategoryWeights(instance, 0, weights.data());
     std::vector<double> patternWeights(patterns, 1.0);
     beagleSetPatternWeights(instance, patternWeights.data());
 
@@ -226,9 +233,9 @@ static const int stateEdge = 2;
 
 // setDifferentialMatrix (Q, or Q^T when transposed) and calculateEdgeDerivatives; derivatives per edge and pattern,
 // then the per-edge sums and squared sums, then the state tip's sum from a call of its own
-static int derivatives(int instance, int n, bool transposed, std::vector<double>& out) {
-    const int categories = 2, patterns = 7;
-    const std::vector<double> qComplex = qComplexMatrix(n, transposed);
+static int derivatives(int instance, int n, int categories, bool transposed, std::vector<double>& out) {
+    const int patterns = 7;
+    const std::vector<double> qComplex = qComplexMatrix(n, transposed, categories);
     const std::vector<double> qReal = circulantQ(n, 0.7, 0.7, categories); // symmetric
     int code = beagleSetDifferentialMatrix(instance, kQComplex, qComplex.data());
     if (code == BEAGLE_SUCCESS) code = beagleSetDifferentialMatrix(instance, kQReal, qReal.data());
@@ -258,10 +265,11 @@ static int crossProducts(int instance, int n, std::vector<double>& out) {
 // edge derivatives (as BEAST's branch-rate gradient uses them) and cross products, GPU against CPU; returns the
 // relative differences {derivatives, cross products}
 static std::pair<double, double> compareDerivatives(int cpu, int gpu, const char* cpuName, const char* gpuName, int n,
-                                                    long long transposeFlag, const char* transpose) {
+                                                    int categories, long long transposeFlag, const char* transpose) {
     std::vector<double> cpuDerivatives, gpuDerivatives, cpuCross, gpuCross;
-    expect(derivatives(cpu, n, false, cpuDerivatives) == BEAGLE_SUCCESS, "CPU derivatives", cpuName, n, transpose);
-    expect(derivatives(gpu, n, callerTransposes(true, n, transposeFlag), gpuDerivatives) == BEAGLE_SUCCESS,
+    expect(derivatives(cpu, n, categories, false, cpuDerivatives) == BEAGLE_SUCCESS, "CPU derivatives", cpuName, n,
+           transpose);
+    expect(derivatives(gpu, n, categories, callerTransposes(true, n, transposeFlag), gpuDerivatives) == BEAGLE_SUCCESS,
            "setDifferentialMatrix, calculateEdgeDerivatives", gpuName, n, transpose);
     const double derivativeError = scaledDifference(gpuDerivatives, cpuDerivatives);
     expect(derivativeError < 1e-4, "edge derivatives differ from the CPU", gpuName, n, transpose);
@@ -277,8 +285,8 @@ static void runCase(int resource, int n, long long transposeFlag) {
     const int categories = 2, size = n * n * categories;
     const char* cpuName = "";
     const char* gpuName = "";
-    const int cpu = setUp(false, true, 0, transposeFlag, n, &cpuName);
-    const int gpu = setUp(true, true, resource, transposeFlag, n, &gpuName);
+    const int cpu = setUp(false, true, 0, transposeFlag, n, categories, &cpuName);
+    const int gpu = setUp(true, true, resource, transposeFlag, n, categories, &gpuName);
     if (cpu < 0 || gpu < 0) {
         printf("FAIL %d states, %s: instance creation returned %d (CPU) and %d (GPU)\n", n, transpose, cpu, gpu);
         ++failures;
@@ -299,8 +307,8 @@ static void runCase(int resource, int n, long long transposeFlag) {
            "getTransitionMatrix of an eigen-only index", gpuName, n, transpose);
 
     // the dense derivatives
-    const std::pair<double, double> errors = compareDerivatives(cpu, gpu, cpuName, gpuName, n, transposeFlag,
-                                                                transpose);
+    const std::pair<double, double> errors = compareDerivatives(cpu, gpu, cpuName, gpuName, n, categories,
+                                                                transposeFlag, transpose);
 
     // dense round trips
     std::vector<double> denseAB = stochastic(n, categories, 1);
@@ -321,7 +329,7 @@ static void runCase(int resource, int n, long long transposeFlag) {
     }
     if (transposeFlag == BEAGLE_FLAG_PREORDER_TRANSPOSE_MANUAL) { // with AUTO the differential matrix is stored as given
         // as derivatives() set it
-        const std::vector<double> qComplex = qComplexMatrix(n, callerTransposes(true, n, transposeFlag));
+        const std::vector<double> qComplex = qComplexMatrix(n, callerTransposes(true, n, transposeFlag), categories);
         if (beagleGetTransitionMatrix(gpu, kQComplex, matrix.data()) == BEAGLE_SUCCESS) {
             roundTrip = std::max(roundTrip, scaledDifference(matrix, qComplex));
         } else {
@@ -383,22 +391,22 @@ static void runCase(int resource, int n, long long transposeFlag) {
 }
 
 // the standard implementations on the same tree: edge derivatives and cross products only
-static void runStandardCase(int resource, int n, long long transposeFlag) {
+static void runStandardCase(int resource, int n, int categories, long long transposeFlag) {
     const char* transpose = transposeFlag == BEAGLE_FLAG_PREORDER_TRANSPOSE_AUTO ? "AUTO" : "MANUAL";
     const char* cpuName = "";
     const char* gpuName = "";
-    const int cpu = setUp(false, false, 0, transposeFlag, n, &cpuName);
-    const int gpu = setUp(true, false, resource, transposeFlag, n, &gpuName);
+    const int cpu = setUp(false, false, 0, transposeFlag, n, categories, &cpuName);
+    const int gpu = setUp(true, false, resource, transposeFlag, n, categories, &gpuName);
     if (cpu < 0 || gpu < 0) {
         printf("FAIL %d states, %s: standard instance creation returned %d (CPU) and %d (GPU)\n", n, transpose, cpu,
                gpu);
         ++failures;
         return;
     }
-    const std::pair<double, double> errors = compareDerivatives(cpu, gpu, cpuName, gpuName, n, transposeFlag,
-                                                                transpose);
-    printf("%-24s vs %-28s %2d states, %-6s: derivatives %.1e, cross products %.1e\n", gpuName, cpuName, n,
-           transpose, errors.first, errors.second);
+    const std::pair<double, double> errors = compareDerivatives(cpu, gpu, cpuName, gpuName, n, categories,
+                                                                transposeFlag, transpose);
+    printf("%-24s vs %-28s %2d states, %d categories, %-6s: derivatives %.1e, cross products %.1e\n", gpuName, cpuName,
+           n, categories, transpose, errors.first, errors.second);
     beagleFinalizeInstance(cpu);
     beagleFinalizeInstance(gpu);
 }
@@ -423,8 +431,13 @@ int main(int argc, const char* argv[]) {
     for (int n : {4, 17}) {
         for (long long transposeFlag : {BEAGLE_FLAG_PREORDER_TRANSPOSE_MANUAL, BEAGLE_FLAG_PREORDER_TRANSPOSE_AUTO}) {
             runCase(resource, n, transposeFlag);
-            runStandardCase(resource, n, transposeFlag);
+            runStandardCase(resource, n, 2, transposeFlag);
         }
+    }
+    // more categories than MATRIX_BLOCK_SIZE (padded 80, 128, 192 and 256; slow reweighing, so the GPU takes them)
+    const std::pair<int, int> categoryCases[] = {{70, 3}, {100, 4}, {150, 2}, {256, 4}};
+    for (const std::pair<int, int>& c : categoryCases) {
+        runStandardCase(resource, c.first, c.second, BEAGLE_FLAG_PREORDER_TRANSPOSE_MANUAL);
     }
 
     // BEAGLE's dynamic scaling passes transition matrices, which spectral never computes. Without scale buffers,

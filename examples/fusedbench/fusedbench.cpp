@@ -1354,6 +1354,11 @@ int resolveResource() {
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef __APPLE__
+    // Apple GPUs get the fused implementation for an ordinary request (BeagleGPUFusedImplFactory's fusedByDefault);
+    // BEAGLE_FUSED_DEFAULT=0 gives them the on-request selection that A, A2 and stress (j) expect
+    setenv("BEAGLE_FUSED_DEFAULT", "0", 1);
+#endif
     const std::vector<std::string> args(argv + 1, argv + argc);
     std::string statesArg, categoriesArg;
     for (const std::string& a : args) gOpt.args += " " + a;
