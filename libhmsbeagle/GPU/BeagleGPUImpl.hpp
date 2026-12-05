@@ -1222,6 +1222,12 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::createInstance(int tipCount,
     kLastCompactBufferIndex = -1;
     kLastTipPartialsBufferIndex = -1;
 
+    // before anything is allocated, as below. DYNAMIC's check-scale kernels exist for 4 states only (kernels4.cu), and
+    // KernelLauncher loads them only there: elsewhere its partials x partials operations would launch an unset handle
+    if ((kFlags & BEAGLE_FLAG_SCALING_DYNAMIC) && kPaddedStateCount != 4) {
+        return BEAGLE_ERROR_NO_IMPLEMENTATION;
+    }
+
 #ifdef FW_OPENCL
     // before anything is allocated: a failed creation is deleted without the destructor freeing anything
     if (kScaleBufferCount > 0 && (kFlags & BEAGLE_FLAG_SCALING_DYNAMIC)) {
@@ -11074,6 +11080,11 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::upPartials(bool byPartition,
         anyRescale = 1; // the multi-grid kernels only read scale factors; AUTO and ALWAYS write them, operation by operation
     }
 
+    // Each operation on its own stream only if all of its launches go there. Under ALWAYS (accumulating the children's
+    // factors), AUTO and DYNAMIC (the partials x partials kernels) some go through LaunchKernel, which on CUDA is
+    // cudaStreams[0], unordered against the other streams; so there every launch stays on cudaStreams[0], in order, as
+    // in OpenCL's one queue.
+    const bool opStreams = !(kFlags & (BEAGLE_FLAG_SCALING_ALWAYS | BEAGLE_FLAG_SCALING_AUTO | BEAGLE_FLAG_SCALING_DYNAMIC));
     int streamIndex = -1;
     int waitIndex = -1;
     if (!kUsingMultiGrid || (anyRescale == 1 && kPartitionsInitialised)) {
@@ -11104,7 +11115,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::upPartials(bool byPartition,
                 cumulativeScalingBuffer = 0;
         }
 
-        if (!kUsingMultiGrid || (anyRescale == 1 && kPartitionsInitialised)) {
+        if (opStreams && (!kUsingMultiGrid || (anyRescale == 1 && kPartitionsInitialised))) {
             int pOffset = currentPartition * kBufferCount;
             waitIndex = singleChild ? -1 : hStreamIndices[child2Index + pOffset];
             if (hStreamIndices[child1Index + pOffset] != -1) {
