@@ -13,10 +13,11 @@
  * set, then a whole post-order; by partition, node-major (each node's operation for every partition in turn); by
  * partition, partition-major (each partition's whole post-order in turn).
  *
- * Cases: CPU, CPU-SSE and CPU-Spectral-SSE (the 4-state classes at 4 states), double precision, 4 and 20 states,
- * without and with C++ threads (which update the partitions in parallel). Each case checks the implementation name.
- * The scalar spectral class (CPU-Spectral-Double, also at 4 states) is left out: its by-partition post-order is wrong
- * even without scaling (BEAGLE_ERROR_FLOATING_POINT node-major, wrong values with threads, a crash at 20 states).
+ * Cases: CPU, CPU-SSE, CPU-Spectral and CPU-Spectral-SSE (the 4-state classes at 4 states, except CPU-Spectral, which
+ * has none), double precision, 4 and 20 states, without and with C++ threads (which update the partitions in
+ * parallel). Each case checks the implementation name. CPU-Spectral also checks the per-partition scratch vectors its
+ * kernels index by partition: they used to keep the size of the partition count at creation, so by partition it wrote
+ * past them (BEAGLE_ERROR_FLOATING_POINT node-major, wrong values with threads, a crash at 20 states), even unscaled.
  * GPU axis: partitionscaletest --gpu <resource> runs the GPU cases instead, on that resource only: 4 states (GPU
  * instances set pattern partitions for 4 states only), single and double precision (double only if the resource has
  * it). It exits 77 (skipped) if the resource is not a GPU.
@@ -185,15 +186,14 @@ int main(int argc, char** argv) {
         if (gpu < 0) {
             for (bool spectral : {false, true}) {
                 for (bool sse : {false, true}) {
-                    if (spectral && !sse)
-                        continue; // the scalar spectral class: see above
                     for (bool threads : {false, true}) {
                         const long long requirements = BEAGLE_FLAG_PROCESSOR_CPU | BEAGLE_FLAG_PRECISION_DOUBLE |
                                                        BEAGLE_FLAG_SCALING_ALWAYS |
                                                        (sse ? BEAGLE_FLAG_VECTOR_SSE : BEAGLE_FLAG_VECTOR_NONE) |
                                                        (spectral ? BEAGLE_FLAG_SPECTRAL_REPRESENTATION : 0) |
                                                        (threads ? BEAGLE_FLAG_THREADING_CPP : 0);
-                        const std::string name = std::string("CPU-") + (states == 4 ? "4State-" : "") +
+                        const bool fourState = states == 4 && !(spectral && !sse);
+                        const std::string name = std::string("CPU-") + (fourState ? "4State-" : "") +
                                                  (spectral ? "Spectral-" : "") + (sse ? "SSE-" : "") + "Double";
                         runCase(d, 0, requirements, name, threads ? " threads" : "", 1e-9, reference);
                     }

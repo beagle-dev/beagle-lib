@@ -1182,6 +1182,9 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::setPatternPartitions(int partitionCount,
 
     kPartitionCount = partitionCount;
     gAdjointPartitionBuffers.resize(kStateCount * kStateCount * kPartitionCount, REALTYPE(0));
+    // one scratch vector per partition, indexed by partition (the spectral kernels, the adjoint cross products)
+    gPartialTmp1.resize(kPartialsPaddedStateCount * kPartitionCount);
+    gPartialTmp2.resize(kPartialsPaddedStateCount * kPartitionCount);
     free(grandDenominatorDerivTmp);
     free(grandNumeratorDerivTmp);
     free(firstDerivTmp);
