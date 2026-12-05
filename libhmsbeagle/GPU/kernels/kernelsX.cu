@@ -335,7 +335,6 @@
     int pattern = KW_GROUP_ID_0;\
     REAL tmpLogLike, tmpFirstDeriv;\
     KW_LOCAL_MEM REAL stateFreq[PADDED_STATE_COUNT];\
-    KW_LOCAL_MEM REAL matrixProp[MATRIX_BLOCK_SIZE];\
     KW_LOCAL_MEM REAL sum[PADDED_STATE_COUNT];\
     KW_LOCAL_MEM REAL sumD1[PADDED_STATE_COUNT];\
     KW_LOCAL_MEM REAL sumD2[PADDED_STATE_COUNT];\
@@ -343,18 +342,13 @@
     sum[state]   = 0;\
     sumD1[state] = 0;\
     sumD2[state] = 0;\
-    for(int matrixEdge = 0; matrixEdge < matrixCount; matrixEdge += PADDED_STATE_COUNT) {\
-        int x = matrixEdge + state;\
-        if (x < matrixCount)\
-            matrixProp[x] = dWeights[x];\
-    }\
-    KW_LOCAL_FENCE;\
     int u = state + pattern * PADDED_STATE_COUNT;\
     int delta = patternCount * PADDED_STATE_COUNT;\
+    /* weights from global memory, as in INTEGRATE_PARTIALS_X_GPU */\
     for(int r = 0; r < matrixCount; r++) {\
-        FMA(dRootPartials[   u + delta * r], matrixProp[r], sum[state]  );\
-        FMA(dRootFirstDeriv[ u + delta * r], matrixProp[r], sumD1[state]);\
-        FMA(dRootSecondDeriv[u + delta * r], matrixProp[r], sumD2[state]);\
+        FMA(dRootPartials[   u + delta * r], dWeights[r], sum[state]  );\
+        FMA(dRootFirstDeriv[ u + delta * r], dWeights[r], sumD1[state]);\
+        FMA(dRootSecondDeriv[u + delta * r], dWeights[r], sumD2[state]);\
     }\
     sum[state]   *= stateFreq[state];\
     sumD1[state] *= stateFreq[state];\
@@ -975,6 +969,10 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsEdgeLikelihoods(KW_GLOBAL_VAR REAL* 
 }
 
 
+// Half the peeling, at least 1: BLOCK_PEELING_SIZE/2 was 0 for the AMD table's BLOCK_PEELING_SIZE 1 (192 and 256
+// states, which Apple OpenCL uses on Apple GPUs), so the loop below never advanced
+#define DERIV_PEELING_SIZE ((BLOCK_PEELING_SIZE + 1) / 2)
+
 KW_GLOBAL_KERNEL void
 #ifdef CUDA
 __launch_bounds__(PATTERN_BLOCK_SIZE * PADDED_STATE_COUNT)
@@ -1013,9 +1011,9 @@ kernelPartialsPartialsEdgeLikelihoodsSecondDeriv(KW_GLOBAL_VAR REAL* KW_RESTRICT
     KW_GLOBAL_VAR REAL* KW_RESTRICT matrixFirstDeriv = dFirstDerivMatrix + deltaMatrix;
     KW_GLOBAL_VAR REAL* KW_RESTRICT matrixSecondDeriv = dSecondDerivMatrix + deltaMatrix;
     int y = deltaPartialsByState + deltaPartialsByMatrix;
-    KW_LOCAL_MEM REAL sMatrix1[BLOCK_PEELING_SIZE/2][PADDED_STATE_COUNT];
-    KW_LOCAL_MEM REAL sMatrixFirstDeriv[BLOCK_PEELING_SIZE/2][PADDED_STATE_COUNT];
-    KW_LOCAL_MEM REAL sMatrixSecondDeriv[BLOCK_PEELING_SIZE/2][PADDED_STATE_COUNT];
+    KW_LOCAL_MEM REAL sMatrix1[DERIV_PEELING_SIZE][PADDED_STATE_COUNT];
+    KW_LOCAL_MEM REAL sMatrixFirstDeriv[DERIV_PEELING_SIZE][PADDED_STATE_COUNT];
+    KW_LOCAL_MEM REAL sMatrixSecondDeriv[DERIV_PEELING_SIZE][PADDED_STATE_COUNT];
     KW_LOCAL_MEM REAL sPartials1[PATTERN_BLOCK_SIZE][PADDED_STATE_COUNT];
     KW_LOCAL_MEM REAL sPartials2[PATTERN_BLOCK_SIZE][PADDED_STATE_COUNT];
     if (pattern < totalPatterns) {
@@ -1030,18 +1028,18 @@ kernelPartialsPartialsEdgeLikelihoodsSecondDeriv(KW_GLOBAL_VAR REAL* KW_RESTRICT
     REAL sumSecondDeriv = 0;
     int i;
     KW_NO_UNROLL
-    for (i = 0; i < PADDED_STATE_COUNT; i += BLOCK_PEELING_SIZE/2) {
-        if (patIdx < BLOCK_PEELING_SIZE/2) {
+    for (i = 0; i < PADDED_STATE_COUNT; i += DERIV_PEELING_SIZE) {
+        if (patIdx < DERIV_PEELING_SIZE) {
             sMatrix1[patIdx][state] = matrix1[patIdx * PADDED_STATE_COUNT + state];
             sMatrixFirstDeriv[patIdx][state] = matrixFirstDeriv[patIdx * PADDED_STATE_COUNT + state];
             sMatrixSecondDeriv[patIdx][state] = matrixSecondDeriv[patIdx * PADDED_STATE_COUNT + state];
-            matrix1 += BLOCK_PEELING_SIZE/2 * PADDED_STATE_COUNT;
-            matrixFirstDeriv += BLOCK_PEELING_SIZE/2 * PADDED_STATE_COUNT;
-            matrixSecondDeriv += BLOCK_PEELING_SIZE/2 * PADDED_STATE_COUNT;
+            matrix1 += DERIV_PEELING_SIZE * PADDED_STATE_COUNT;
+            matrixFirstDeriv += DERIV_PEELING_SIZE * PADDED_STATE_COUNT;
+            matrixSecondDeriv += DERIV_PEELING_SIZE * PADDED_STATE_COUNT;
         }
         KW_LOCAL_FENCE;
         int j;
-        for(j = 0; j < BLOCK_PEELING_SIZE/2; j++) {
+        for(j = 0; j < DERIV_PEELING_SIZE; j++) {
             FMA(sMatrix1[j][state]          , sPartials1[patIdx][i + j], sum1          );
             FMA(sMatrixFirstDeriv[j][state] , sPartials1[patIdx][i + j], sumFirstDeriv );
             FMA(sMatrixSecondDeriv[j][state], sPartials1[patIdx][i + j], sumSecondDeriv);

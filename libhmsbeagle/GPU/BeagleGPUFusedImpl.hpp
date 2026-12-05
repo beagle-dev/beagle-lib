@@ -26,6 +26,8 @@ namespace gpu {
     namespace cuda {
 #elif defined(FW_TINYGPU)
     namespace tinygpu {
+#elif defined(FW_METAL)
+    namespace metal {
 #else
     namespace opencl {
 #endif
@@ -62,7 +64,7 @@ void BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::allocateOpTable(int capacity) {
     if (kFusedOpsBytes < ((size_t) 16 << 20))
         kFusedOpsBytes = (size_t) 16 << 20;
 #else
-    kFusedOpsBytes = tableBytes;        // TinyGPU's MemcpyHostToDevice has copied the table when it returns
+    kFusedOpsBytes = tableBytes;        // TinyGPU's and Metal's MemcpyHostToDevice have copied the table when they return
 #endif
     hFusedOps = (unsigned char*) this->gpu->MallocHost(kFusedOpsBytes);
     kFusedOpsPos = 0;
@@ -93,8 +95,8 @@ void BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::uploadOpTable(const unsigned int* t
     this->gpu->MemcpyHostToDeviceNoWait(dFusedOps, table, tableBytes);
     kFusedOpsPos += tableBytes;
 #else
-    // TinyGPU: copied into the staging ring at once, so the one host buffer is reused at the next call; the copy runs
-    // after the previous launch and before this one (GPUInterfaceTinyGPUNV.cpp's NvMemcpyHostToDevice)
+    // TinyGPU and Metal: copied into the staging ring at once, so the one host buffer is reused at the next call; the copy
+    // runs after the previous launch and before this one (GPUInterfaceTinyGPUNV.cpp's NvMemcpyHostToDevice, Metal's blit)
     this->gpu->MemcpyHostToDevice(dFusedOps, table, tableBytes);
 #endif
 }
@@ -143,7 +145,11 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::createInstance(
 
     fFused = this->gpu->GetFunction("kernelUpPartialsFused");
     const char* levels = getenv("BEAGLE_FUSED_LEVELS");
-    kLevelsMode = (levels != NULL ? atoi(levels) : 1);
+    // unset: 1, but -1 on Apple GPUs, where BEAST on an M1 Max (Metal and OpenCL) took up to 25% less time with it, on 4-state
+    // data with rate categories; on short paths the 4-state level kernel leaves the GPU few work-items
+    const BeagleDeviceImplementationCodes device = this->gpu->GetDeviceImplementationCode(pluginResourceNumber);
+    const bool appleGPU = (device == BEAGLE_METAL_DEVICE_APPLE_GPU || device == BEAGLE_OPENCL_DEVICE_APPLE_APPLE_GPU);
+    kLevelsMode = (levels != NULL ? atoi(levels) : appleGPU ? -1 : 1);
     if (kLevelsMode != 0) {
         const char* reciprocal = getenv("BEAGLE_FUSED_RECIPROCAL");
         kReciprocal = (reciprocal == NULL || atoi(reciprocal) != 0);
@@ -151,7 +157,7 @@ int BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>::createInstance(
         fPreLevels = this->gpu->GetFunction("kernelPrePartialsFusedLevels");
         const char* patterns = getenv("BEAGLE_FUSED_LEVELS_PATTERNS");
         kPatternsPerGroup = (patterns != NULL ? atoi(patterns) : 0);
-#ifdef FW_OPENCL
+#if defined(FW_OPENCL) || defined(FW_METAL)
         const int defaultGroup = (this->kPaddedStateCount == 4 ? 128 : 256);
 #else   // above 4 states and with fewer groups than an RTX 4060 has cores for, larger groups
         const int defaultGroup = (this->kPaddedStateCount == 4 ? 128 : this->kPaddedPatternCount < 24 ? 512 : 256);
@@ -557,6 +563,16 @@ template<>
 char* BeagleGPUFusedImpl<float>::getInstanceName() {
     return (char*) "TinyGPU-Single-Fused";
 }
+#elif defined(FW_METAL)
+template<>
+char* BeagleGPUFusedImpl<double>::getInstanceName() {
+    return (char*) "Metal-Double-Fused"; // not offered: Apple GPUs have no FP64
+}
+
+template<>
+char* BeagleGPUFusedImpl<float>::getInstanceName() {
+    return (char*) "Metal-Single-Fused";
+}
 #endif
 
 BEAGLE_GPU_TEMPLATE
@@ -588,8 +604,21 @@ BeagleImpl* BeagleGPUFusedImplFactory<BEAGLE_GPU_GENERIC>::createImpl(
         long long preferenceFlags,
         long long requirementFlags,
         int* errorCode) {
-    // only on request: otherwise this factory would outrank the standard one, and *errorCode stays as it is
-    if (!((preferenceFlags | requirementFlags) & BEAGLE_FLAG_PARALLELOPS_FUSED)) return NULL;
+    // only on request, or by default on Apple GPUs, where it was the faster implementation on every BEAST workload above
+    // 4 states and as fast or faster at 4 (M1 Max, Metal and OpenCL), and by default on AMD GPUs up to 32 states, where
+    // whole evaluations took 0.50-0.86 of the standard time at 4 and 20 states and 1.4-1.7 times it at 61 (fusedbench,
+    // OpenCL on an MI50): otherwise this factory would outrank the standard one, and *errorCode stays as it is. A scaling
+    // mode only the standard factory offers still goes to it, and BEAGLE_FUSED_DEFAULT=0 leaves these GPUs the standard
+    // implementation unless the fused one is asked for.
+    const long long asked = preferenceFlags | requirementFlags;
+    const char* fusedDefault = getenv("BEAGLE_FUSED_DEFAULT");
+    auto listed = [pluginResourceNumber](const std::vector<int>& v) {
+        return std::find(v.begin(), v.end(), pluginResourceNumber) != v.end();
+    };
+    const bool byDefault = !(fusedDefault != NULL && atoi(fusedDefault) == 0) &&
+                           (listed(kFusedByDefault) || (stateCount <= 32 && listed(kFusedByDefaultTo32States))) &&
+                           !(asked & (BEAGLE_FLAG_SCALING_ALWAYS | BEAGLE_FLAG_SCALING_AUTO | BEAGLE_FLAG_SCALING_DYNAMIC));
+    if (!(asked & BEAGLE_FLAG_PARALLELOPS_FUSED) && !byDefault) return NULL;
 
     BeagleImpl* impl = new BeagleGPUFusedImpl<BEAGLE_GPU_GENERIC>();
     try {
@@ -634,6 +663,16 @@ template<>
 const char* BeagleGPUFusedImplFactory<float>::getName() {
     return "GPU-SP-TinyGPU-Fused";
 }
+#elif defined(FW_METAL)
+template<>
+const char* BeagleGPUFusedImplFactory<double>::getName() {
+    return "DP-Metal-Fused";
+}
+
+template<>
+const char* BeagleGPUFusedImplFactory<float>::getName() {
+    return "SP-Metal-Fused";
+}
 #endif
 
 BEAGLE_GPU_TEMPLATE
@@ -657,6 +696,9 @@ const long long BeagleGPUFusedImplFactory<BEAGLE_GPU_GENERIC>::getFlags() {
              BEAGLE_FLAG_PROCESSOR_CPU | BEAGLE_FLAG_PROCESSOR_GPU | BEAGLE_FLAG_PROCESSOR_OTHER;
 #elif defined(FW_TINYGPU)
     flags |= BEAGLE_FLAG_FRAMEWORK_TINYGPU |
+             BEAGLE_FLAG_PROCESSOR_GPU;
+#elif defined(FW_METAL)
+    flags |= BEAGLE_FLAG_FRAMEWORK_METAL |
              BEAGLE_FLAG_PROCESSOR_GPU;
 #endif
 

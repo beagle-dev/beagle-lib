@@ -24,6 +24,7 @@
 
 #include <map>
 #include <string>
+#include <vector>
 
 #include "libhmsbeagle/GPU/GPUImplHelper.h"
 #include "libhmsbeagle/GPU/GPUImplDefs.h"
@@ -83,6 +84,15 @@
     typedef void*    GPUFunction;
 
     namespace tinygpu_device {
+#elif defined(FW_METAL)
+    // Metal (GPUInterfaceMetal.mm, PLAN-metal.md decision D4): a buffer's slot in the high bits, a byte offset in the low
+    // METAL_PTR_OFFSET_BITS, so a sub-pointer is an addition, as on CUDA and TinyGPU; 0 is no buffer. The kernels'
+    // text (kernels/BeagleMetal_kernels.h, arrays rather than macros) is included by GPUInterfaceMetal.mm only
+    typedef uint64_t GPUPtr;
+    typedef void*    GPUFunction;   // a MetalKernel (GPUInterfaceMetal.mm)
+    #define METAL_PTR_OFFSET_BITS 40
+
+    namespace metal_device {
 #endif
 
 #ifdef FW_OPENCL
@@ -119,6 +129,15 @@ private:
     std::map<int, cl_device_id> openClDeviceMap;
     bool openClGenericVendor;                // every sub-buffer is a new cl_mem and offsets are aligned (SetDevice)
     size_t openClBaseAlign;                  // CL_DEVICE_MEM_BASE_ADDR_ALIGN in bytes, when openClGenericVendor
+    // MemcpyHostToDevice stages small copies here and enqueues them without waiting: a blocking write waits for
+    // every command queued before it. The staging space is reused once the queue has drained.
+    char* openClStage;
+    size_t openClStageSize;
+    size_t openClStageUsed;
+    std::vector<cl_event> openClStageEvents; // the staged writes not yet known to have completed
+    void ReleaseStage();                     // after the queue has drained
+    int openClUnflushed;                     // commands enqueued since CountCommand last flushed
+    void CountCommand();                     // after each enqueue: a clFlush every few dozen commands
     const char* GetCLErrorDescription(int errorCode);
 #elif defined(FW_TINYGPU)
     // AMD dispatch (GPUInterfaceTinyGPUAMD.cpp) lives in free functions,
@@ -178,6 +197,8 @@ private:
     void* preOperationOwner = nullptr;
     bool inPreOperationHook = false;
     void RunPreOperationHook();
+#elif defined(FW_METAL)
+    void* metalState;   // a MetalState (GPUInterfaceMetal.mm): the Objective-C objects stay out of this header
 #endif
 #ifdef BEAGLE_DEBUG_MEMORY
     std::map<GPUPtr, size_t> debugBuffers;   // live allocations and their sizes

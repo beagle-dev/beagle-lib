@@ -793,7 +793,7 @@ KW_DEVICE_FUNC void fusedEdgeTile(const KW_GLOBAL_VAR REAL* partials,
                                   const KW_GLOBAL_VAR REAL* matrices,
                                   const KW_GLOBAL_VAR REAL* weights,
                                   const KW_GLOBAL_VAR unsigned int* r,
-                                  REAL* numerator, REAL* denominator,
+                                  KW_PRIVATE_VAR REAL* numerator, KW_PRIVATE_VAR REAL* denominator,
                                   int k, int tile, int totalPatterns, int partialsStride, int statesStride, int categoryCount) {
     const int isStates = (r[0] == 2);
     const POOL_OFFSET belowOffset = POOL_SLOT(r[1], isStates ? statesStride : partialsStride);

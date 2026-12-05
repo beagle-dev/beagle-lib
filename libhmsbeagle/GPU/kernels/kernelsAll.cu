@@ -2168,8 +2168,8 @@ KW_DEVICE_FUNC void bastaTiledDualMatVec(KW_GLOBAL_VAR REAL* KW_RESTRICT matrix1
                                          int patIdx,
                                          int sameTransIndex,
                                          int isCoalescent,
-                                         REAL* pSum1,
-                                         REAL* pSum2){
+                                         KW_PRIVATE_VAR REAL* pSum1,
+                                         KW_PRIVATE_VAR REAL* pSum2){
 
     KW_NO_UNROLL
     for (int i = 0; i < PADDED_STATE_COUNT; i += BLOCK_PEELING_SIZE_SCA) {
@@ -3051,8 +3051,8 @@ KW_DEVICE_FUNC void bastaTransposeDualMatVecSameMat(
     KW_LOCAL_VAR REAL* sVec1,
     KW_LOCAL_VAR REAL* sVec2,
     int state, int patIdx, int stateCount,
-    REAL* outTrans1,
-    REAL* outTrans2) {
+    KW_PRIVATE_VAR REAL* outTrans1,
+    KW_PRIVATE_VAR REAL* outTrans2) {
 
     REAL t1 = (REAL) 0.0;
     REAL t2 = (REAL) 0.0;
@@ -4207,8 +4207,8 @@ KW_GLOBAL_KERNEL void kernelCoalescentSlab(
 KW_DEVICE_FUNC void findEigenBlock(KW_GLOBAL_VAR int* KW_RESTRICT blockStarts,
                                    KW_GLOBAL_VAR int* KW_RESTRICT blockDims,
                                    int idx,
-                                   int* bs,
-                                   int* bd) {
+                                   KW_PRIVATE_VAR int* bs,
+                                   KW_PRIVATE_VAR int* bd) {
     for (int eb = 0; eb < PADDED_STATE_COUNT; ++eb) {
         int s0 = blockStarts[eb];
         int d = blockDims[eb];

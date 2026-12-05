@@ -170,6 +170,7 @@ enum BeagleFlags {
     BEAGLE_FLAG_FRAMEWORK_CUDA      = 1 << 22,   /**< Use CUDA implementation with GPU resources */
     BEAGLE_FLAG_FRAMEWORK_OPENCL    = 1 << 23,   /**< Use OpenCL implementation with GPU resources */
     BEAGLE_FLAG_FRAMEWORK_CPU       = 1 << 27,   /**< Use CPU implementation */
+    /*  BEAGLE_FLAG_FRAMEWORK_METAL         (1LL << 44), defined after this enum */
     /*  BEAGLE_FLAG_FRAMEWORK_TINYGPU       (1LL << 45), defined after this enum */
 
     BEAGLE_FLAG_PARALLELOPS_STREAMS = 1 << 28,   /**< Operations in updatePartials may be assigned to separate device streams */
@@ -239,6 +240,7 @@ enum BeagleFlags {
 #define BEAGLE_FLAG_ADJOINT_BATCHED           (1LL << 42)
 
 #define BEAGLE_FLAG_FRAMEWORK_TINYGPU         (1LL << 45) /**< Use TinyGPU USB4/Thunderbolt eGPU implementation */
+#define BEAGLE_FLAG_FRAMEWORK_METAL           (1LL << 44) /**< Use Metal implementation with Apple GPU resources */
 #define BEAGLE_FLAG_PARALLELOPS_FUSED         (1LL << 46) /**< TEST: updatePartials makes one kernel launch, with the operation loop inside the kernel (BUILD_FUSED plugins only) */
 
 

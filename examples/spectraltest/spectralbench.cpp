@@ -8,7 +8,8 @@
  * spectralbench: times a log likelihood and its adjoint gradient with one BEAGLE CPU implementation, the way an
  * MCMC step after a change of the substitution model computes them, and prints one CSV line. With --gpu R, the
  * implementation is a double-precision GPU one on resource R; there calls return before the GPU finishes, so the
- * phases' times move to the next call that waits (root, adjoint), and only likelihood and gradient compare.
+ * phases' times move to the next call that waits (root, adjoint), and only likelihood and gradient compare. With --gpu,
+ * --single asks for single precision (Apple GPUs have no other) and --fused for BEAGLE_FLAG_PARALLELOPS_FUSED.
  *
  * Phases of one evaluation:
  *   eigen     beagleSetEigenDecomposition
@@ -22,7 +23,7 @@
  * Usage:
  *   spectralbench --impl standard|spectral --states S --patterns C --categories K
  *                 [--vector sse|none] [--tips N] [--budget seconds] [--minreps n] [--seed n]
- *                 [--complex] [--tippartials] [--nogradient] [--header] [--gpu R]
+ *                 [--complex] [--tippartials] [--nogradient] [--header] [--gpu R [--single] [--fused]]
  *
  * The model is a random reversible (GTR-like) rate matrix, or with --complex a random asymmetric circulant rate
  * matrix, whose eigenvalues are complex conjugate pairs. Tips are random states (compact buffers), or random partials with --tippartials. The tree
@@ -50,13 +51,14 @@ struct Options {
     std::string vector = "sse";    // sse | none
     int states = 0, patterns = 0, categories = 1, tips = 64, minReps = 3, seed = 1, gpu = -1;
     double budget = 0.5;
-    bool complexModel = false, tipPartials = false, gradient = true, header = false;
+    bool complexModel = false, tipPartials = false, gradient = true, header = false, single = false, fused = false;
 };
 
 void usage() {
     fprintf(stderr, "usage: spectralbench --impl standard|spectral --states S --patterns C --categories K\n"
                     "                     [--vector sse|none] [--tips N] [--budget seconds] [--minreps n]\n"
-                    "                     [--seed n] [--complex] [--tippartials] [--nogradient] [--header] [--gpu R]\n");
+                    "                     [--seed n] [--complex] [--tippartials] [--nogradient] [--header]\n"
+                    "                     [--gpu R [--single] [--fused]]\n");
     exit(2);
 }
 
@@ -223,6 +225,8 @@ int main(int argc, char** argv) {
         else if (a == "--nogradient") o.gradient = false;
         else if (a == "--header") o.header = true;
         else if (a == "--gpu") o.gpu = atoi(next());
+        else if (a == "--single") o.single = true;
+        else if (a == "--fused") o.fused = true;
         else usage();
     }
     if (o.header) {
@@ -239,7 +243,9 @@ int main(int argc, char** argv) {
     const int nodes = 2 * N - 1;
     auto pre = [N](int node) { return 2 * N - 1 + node; }; // pre-order buffers follow the post-order ones
 
-    long long requirements = (o.gpu >= 0) ? BEAGLE_FLAG_PROCESSOR_GPU | BEAGLE_FLAG_PRECISION_DOUBLE
+    long long requirements = (o.gpu >= 0) ? BEAGLE_FLAG_PROCESSOR_GPU |
+                                            (o.single ? BEAGLE_FLAG_PRECISION_SINGLE : BEAGLE_FLAG_PRECISION_DOUBLE) |
+                                            (o.fused ? BEAGLE_FLAG_PARALLELOPS_FUSED : 0)
                                      : BEAGLE_FLAG_PROCESSOR_CPU | BEAGLE_FLAG_PRECISION_DOUBLE |
                                        (o.vector == "sse" ? BEAGLE_FLAG_VECTOR_SSE : BEAGLE_FLAG_VECTOR_NONE);
     if (o.gpu >= 0) o.vector = "gpu";
