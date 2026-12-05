@@ -133,9 +133,11 @@ public:
 BEAGLE_GPU_TEMPLATE
 class BeagleGPUFusedImplFactory : public BeagleImplFactory {
 public:
-    // fusedByDefault: the plugin's resource numbers (Apple GPUs) that get this implementation without asking for it
-    BeagleGPUFusedImplFactory(const std::vector<int>& fusedByDefault = std::vector<int>()) :
-        kFusedByDefault(fusedByDefault) {}
+    // fusedByDefault: the plugin's resource numbers (Apple GPUs) that get this implementation without asking for it;
+    // fusedByDefaultTo32States: those (AMD GPUs) that get it so only up to 32 states
+    BeagleGPUFusedImplFactory(const std::vector<int>& fusedByDefault = std::vector<int>(),
+                              const std::vector<int>& fusedByDefaultTo32States = std::vector<int>()) :
+        kFusedByDefault(fusedByDefault), kFusedByDefaultTo32States(fusedByDefaultTo32States) {}
 
     virtual BeagleImpl* createImpl(int tipCount,
                                    int partialsBufferCount,
@@ -157,6 +159,7 @@ public:
 
 private:
     std::vector<int> kFusedByDefault;
+    std::vector<int> kFusedByDefaultTo32States;
 };
 
 } // namespace cuda/tinygpu/opencl

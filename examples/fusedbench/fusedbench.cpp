@@ -46,6 +46,10 @@
 
 #include "libhmsbeagle/beagle.h"
 
+#ifdef _WIN32
+static int setenv(const char* name, const char* value, int) { return _putenv_s(name, value); }
+#endif
+
 namespace {
 
 const char* const kUsage =
@@ -1354,11 +1358,10 @@ int resolveResource() {
 } // namespace
 
 int main(int argc, char** argv) {
-#ifdef __APPLE__
-    // Apple GPUs get the fused implementation for an ordinary request (BeagleGPUFusedImplFactory's fusedByDefault);
-    // BEAGLE_FUSED_DEFAULT=0 gives them the on-request selection that A, A2 and stress (j) expect
+    // Apple GPUs, and AMD GPUs up to 32 states, get the fused implementation for an ordinary request
+    // (BeagleGPUFusedImplFactory's fusedByDefault); BEAGLE_FUSED_DEFAULT=0 gives them the on-request selection that A,
+    // A2 and stress (j) expect
     setenv("BEAGLE_FUSED_DEFAULT", "0", 1);
-#endif
     const std::vector<std::string> args(argv + 1, argv + argc);
     std::string statesArg, categoriesArg;
     for (const std::string& a : args) gOpt.args += " " + a;

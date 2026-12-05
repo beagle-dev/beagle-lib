@@ -19,6 +19,7 @@ Plugin("GPU-OpenCL-Fused", "GPU-OpenCL-Fused")
     bool anyGPUSupportsOpenCL = false;
     bool anyGPUSupportsDP = false;
     std::vector<int> appleGPUs;   // given the fused implementation by default (BeagleGPUFusedImplFactory)
+    std::vector<int> amdGPUs;     // the same, up to 32 states
     if (gpu.Initialize()) {
         int gpuDeviceCount = gpu.GetDeviceCount();
         anyGPUSupportsOpenCL = (gpuDeviceCount > 0);
@@ -56,6 +57,8 @@ Plugin("GPU-OpenCL-Fused", "GPU-OpenCL-Fused")
                 resource.supportFlags |= BEAGLE_FLAG_PARALLELOPS_FUSED;
                 if (gpu.GetDeviceImplementationCode(i) == BEAGLE_OPENCL_DEVICE_APPLE_APPLE_GPU)
                     appleGPUs.push_back(i);
+                if (gpu.GetDeviceImplementationCode(i) == BEAGLE_OPENCL_DEVICE_AMD_GPU)
+                    amdGPUs.push_back(i);
             }
 
             if (gpu.GetSupportsDoublePrecision(i)) {
@@ -76,9 +79,9 @@ Plugin("GPU-OpenCL-Fused", "GPU-OpenCL-Fused")
     if (anyGPUSupportsOpenCL) {
         using namespace opencl;
         if (anyGPUSupportsDP) {
-            beagleFactories.push_back(new BeagleGPUFusedImplFactory<double>(appleGPUs));
+            beagleFactories.push_back(new BeagleGPUFusedImplFactory<double>(appleGPUs, amdGPUs));
         }
-        beagleFactories.push_back(new BeagleGPUFusedImplFactory<float>(appleGPUs));
+        beagleFactories.push_back(new BeagleGPUFusedImplFactory<float>(appleGPUs, amdGPUs));
     }
 }
 
