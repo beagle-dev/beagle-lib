@@ -699,8 +699,12 @@ int BeagleGPUSpectralImpl<BEAGLE_GPU_GENERIC>::updatePartials(
     for (int op = 0; levels && op < operationCount; op++)
         if (manual && operations[op * BEAGLE_OP_COUNT + 1] >= 0)
             levels = false;
-    if (!levels || operationCount <= 0)
+    if (!levels || operationCount <= 0) {
+        // upload here, before upPartials's first sync: on CUDA its operations run on several streams, and an upload at
+        // the first operation (on stream 0) would not be ordered before the others
+        flushSpectralDistances();
         return BeagleGPUImpl<Real>::updatePartials(operations, operationCount, cumulativeScalingIndex, partialsType);
+    }
 
     // an operation reads its children; no operation here writes scale factors
     const int rc = setLevelBuffers(operations, operationCount);
