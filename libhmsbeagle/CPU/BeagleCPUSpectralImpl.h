@@ -76,6 +76,7 @@ namespace beagle {
             using BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeLogDerivatives;
 
             using BeagleCPUImpl<BEAGLE_CPU_GENERIC>::accumulateScaleFactors;
+            using BeagleCPUImpl<BEAGLE_CPU_GENERIC>::accumulateScaleFactorsByPartition;
             using BeagleCPUImpl<BEAGLE_CPU_GENERIC>::rescalePartials;
             using BeagleCPUImpl<BEAGLE_CPU_GENERIC>::rescalePartialsByPartition;
             using BeagleCPUImpl<BEAGLE_CPU_GENERIC>::autoRescalePartials;

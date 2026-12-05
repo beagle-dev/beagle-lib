@@ -321,6 +321,22 @@ if(BUILD_SSE AND BUILD_SPECTRAL)
             set_tests_properties(buffergrowthtest-gpu PROPERTIES ENVIRONMENT BEAGLE_DEBUG_OPENCL_ALIGN=128)
         endif(BEAGLE_DEBUG_MEMORY)
     endif(BUILD_OPENCL OR BUILD_CUDA)
+
+    # SCALING_ALWAYS with pattern partitions against an unscaled instance: by-partition operations add their own
+    # partition's scale factors only
+    add_executable(partitionscaletest
+            partitionscaletest/partitionscaletest.cpp)
+    target_link_libraries(partitionscaletest
+            hmsbeagle
+            hmsbeagle-cpu
+            hmsbeagle-cpu-sse
+            hmsbeagle-cpu-spectral
+            ${CMAKE_DL_LIBS})
+    add_test(partitionscaletest partitionscaletest)
+    if(BUILD_OPENCL OR BUILD_CUDA)
+        add_test(partitionscaletest-gpu partitionscaletest --gpu 1)
+        set_tests_properties(partitionscaletest-gpu PROPERTIES SKIP_RETURN_CODE 77)
+    endif(BUILD_OPENCL OR BUILD_CUDA)
 endif(BUILD_SSE AND BUILD_SPECTRAL)
 
 if(BUILD_TINYGPU)
@@ -402,7 +418,7 @@ foreach(GPU_PLUGIN hmsbeagle-opencl hmsbeagle-opencl-spectral hmsbeagle-cuda hms
 endforeach()
 if(ALL_GPU_PLUGIN_DIRS)
 	string(REPLACE ";" ":" ALL_GPU_PLUGIN_DIRS "${ALL_GPU_PLUGIN_DIRS}")
-	foreach(GPU_TEST buffergrowthtest-gpu gpuspectraltest gpudensetest gpudensetest-fused gpuspectraldensetest shortbranchtest adjointtest4-gpu bastav5test-gpu)
+	foreach(GPU_TEST buffergrowthtest-gpu partitionscaletest-gpu gpuspectraltest gpudensetest gpudensetest-fused gpuspectraldensetest shortbranchtest adjointtest4-gpu bastav5test-gpu)
 		if(TEST ${GPU_TEST})
 			set_property(TEST ${GPU_TEST} APPEND PROPERTY ENVIRONMENT
 				"DYLD_LIBRARY_PATH=${ALL_GPU_PLUGIN_DIRS}" "LD_LIBRARY_PATH=${ALL_GPU_PLUGIN_DIRS}")

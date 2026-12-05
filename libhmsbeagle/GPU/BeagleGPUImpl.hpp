@@ -11353,16 +11353,17 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::upPartials(bool byPartition,
             int parScalingIndex = parIndex - kTipCount;
             int child1ScalingIndex = child1Index - kTipCount;
             int child2ScalingIndex = child2Index - kTipCount;
-            if (child1ScalingIndex >= 0 && child2ScalingIndex >= 0) {
-                int scalingIndices[2] = {child1ScalingIndex, child2ScalingIndex};
-                accumulateScaleFactors(scalingIndices, 2, parScalingIndex);
-            } else if (child1ScalingIndex >= 0) {
-                int scalingIndices[1] = {child1ScalingIndex};
-                accumulateScaleFactors(scalingIndices, 1, parScalingIndex);
-            } else if (child2ScalingIndex >= 0) {
-                int scalingIndices[1] = {child2ScalingIndex};
-                accumulateScaleFactors(scalingIndices, 1, parScalingIndex);
-            }
+            int scalingIndices[2];
+            int scalingCount = 0;
+            if (child1ScalingIndex >= 0)
+                scalingIndices[scalingCount++] = child1ScalingIndex;
+            if (child2ScalingIndex >= 0)
+                scalingIndices[scalingCount++] = child2ScalingIndex;
+            // by partition, only this partition's patterns: each partition has its own operation on the node
+            if (scalingCount > 0 && byPartition)
+                accumulateScaleFactorsByPartition(scalingIndices, scalingCount, parScalingIndex, currentPartition);
+            else if (scalingCount > 0)
+                accumulateScaleFactors(scalingIndices, scalingCount, parScalingIndex);
         }
 
 #ifdef BEAGLE_DEBUG_VALUES
