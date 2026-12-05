@@ -15,7 +15,8 @@
  *     standard implementation takes transposed matrices in pre-order operations (spectral transposes them itself).
  *     The state tip is neither the first edge nor the last, and is also a call's only edge. The standard
  *     implementations also at 70, 100, 150 and 256 states with 3, 4, 2 and 4 rate categories, more than the
- *     MATRIX_BLOCK_SIZE of the table Apple GPUs use (2 at padded 80 and 128, 1 at 192 and 256);
+ *     MATRIX_BLOCK_SIZE of the table Apple GPUs use (2 at padded 80 and 128, 1 at 192 and 256), and at 100 and 150
+ *     states with 9, more than the default table's 8;
  *   - getTransitionMatrix returns matrices set by setTransitionMatrices (and, with MANUAL, setDifferentialMatrix);
  *   - a dense read of an index without dense contents returns BEAGLE_ERROR_OUT_OF_RANGE: calculateEdgeDerivatives,
  *     and getTransitionMatrix of an index written only by updateTransitionMatrices or never written;
@@ -434,8 +435,9 @@ int main(int argc, const char* argv[]) {
             runStandardCase(resource, n, 2, transposeFlag);
         }
     }
-    // more categories than MATRIX_BLOCK_SIZE (padded 80, 128, 192 and 256; slow reweighing, so the GPU takes them)
-    const std::pair<int, int> categoryCases[] = {{70, 3}, {100, 4}, {150, 2}, {256, 4}};
+    // more categories than MATRIX_BLOCK_SIZE (padded 80, 128, 192 and 256; slow reweighing, so the GPU takes them):
+    // the table Apple GPUs use, then the default table's 8
+    const std::pair<int, int> categoryCases[] = {{70, 3}, {100, 4}, {150, 2}, {256, 4}, {100, 9}, {150, 9}};
     for (const std::pair<int, int>& c : categoryCases) {
         runStandardCase(resource, c.first, c.second, BEAGLE_FLAG_PREORDER_TRANSPOSE_MANUAL);
     }
