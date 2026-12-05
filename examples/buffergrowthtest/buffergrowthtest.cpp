@@ -57,8 +57,9 @@
  * pool moved, from counts below the reservation for 2 x the partials tips and grown past it), with and without
  * reordered partitions after them; scale growth from 0 scale buffers; PARALLELOPS_STREAMS; DYNAMIC (off CUDA only
  * multi-grid, without scale buffers, where more of them are BEAGLE_ERROR_NO_IMPLEMENTATION: the per-operation DYNAMIC
- * kernels read scale buffer -1 when there are none, and crash; on CUDA, from 0 scale buffers G grows them before its
- * first post-order). Single and double precision (double is skipped if the resource has none);
+ * kernels read scale buffer -1 when there are none, and crash; on CUDA also 17 states from 0 scale buffers, a skip:
+ * DYNAMIC has kernels for 4 states only, so creation is BEAGLE_ERROR_NO_IMPLEMENTATION). Single and double precision
+ * (double is skipped if the resource has none);
  * a creation that fails other than with BEAGLE_ERROR_NO_IMPLEMENTATION is a failure. Spectral instances (if the
  * resource has BEAGLE_FLAG_SPECTRAL_REPRESENTATION, else a skip line per precision), at 4 and 17 states with two eigen decompositions, matrices on both, MANUAL scaling and a TOP
  * pre-order: G grows by a probe and by one before its dense matrix pool exists (a dense read of the new index is
