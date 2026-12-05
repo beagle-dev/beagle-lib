@@ -21,6 +21,9 @@
 #include "libhmsbeagle/config.h"
 #endif
 
+#include <algorithm>
+#include <vector>
+
 #include "libhmsbeagle/GPU/BeagleGPUImpl.h"
 
 namespace beagle {
@@ -30,6 +33,8 @@ namespace gpu {
     namespace cuda {
 #elif defined(FW_TINYGPU)
     namespace tinygpu {
+#elif defined(FW_METAL)
+    namespace metal {
 #else
     namespace opencl {
 #endif
@@ -45,7 +50,8 @@ private:
     GPUFunction    fFused;
     /* kernelUpPartialsFusedLevels, which runs the operations of a call by level of their forest in one launch; a call takes
      * it whenever it can, and otherwise the fused kernel above.
-     * BEAGLE_FUSED_LEVELS = 0 never, -1 when the list is wide or the patterns many (takesLevels), otherwise 1 (the default). */
+     * BEAGLE_FUSED_LEVELS = 0 never, -1 when the list is wide or the patterns many (takesLevels), otherwise 1; unset: 1, but -1 on
+     * Apple GPUs (Metal, Apple OpenCL). */
     GPUFunction    fFusedLevels;
     GPUFunction    fPreLevels;          // kernelPrePartialsFusedLevels: updatePrePartials, one launch (BEAGLE_FUSED_LEVELS = 0: off)
     /* kernelEdgeDerivativesFused: calculateEdgeDerivatives' sums over the patterns, one launch for all branches
@@ -127,6 +133,12 @@ public:
 BEAGLE_GPU_TEMPLATE
 class BeagleGPUFusedImplFactory : public BeagleImplFactory {
 public:
+    // fusedByDefault: the plugin's resource numbers (Apple GPUs) that get this implementation without asking for it;
+    // fusedByDefaultTo32States: those (AMD GPUs) that get it so only up to 32 states
+    BeagleGPUFusedImplFactory(const std::vector<int>& fusedByDefault = std::vector<int>(),
+                              const std::vector<int>& fusedByDefaultTo32States = std::vector<int>()) :
+        kFusedByDefault(fusedByDefault), kFusedByDefaultTo32States(fusedByDefaultTo32States) {}
+
     virtual BeagleImpl* createImpl(int tipCount,
                                    int partialsBufferCount,
                                    int compactBufferCount,
@@ -144,6 +156,10 @@ public:
 
     virtual const char* getName();
     virtual const long long getFlags();
+
+private:
+    std::vector<int> kFusedByDefault;
+    std::vector<int> kFusedByDefaultTo32States;
 };
 
 } // namespace cuda/tinygpu/opencl

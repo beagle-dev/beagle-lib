@@ -147,7 +147,7 @@ __attribute__((noinline)) void adjointAtomicAddGpuSPHelper(__global int* _anp, f
  * get_local_id(0) corruption documented in CLUSTER_AGENT_FINDINGS.md §3. */
 KW_DEVICE_FUNC KW_NOINLINE void adjointAccumRowRaw(
         int tid, KW_LOCAL_VAR REAL* evectCol, bool isStates,
-        REAL* regOp, KW_LOCAL_VAR REAL* rawRow,
+        KW_PRIVATE_VAR REAL* regOp, KW_LOCAL_VAR REAL* rawRow,
         KW_GLOBAL_VAR REAL* prePartials, KW_GLOBAL_VAR REAL* postPartials,
         KW_GLOBAL_VAR int* tipStates, KW_GLOBAL_VAR REAL* patternWeights, REAL sCatW,
         KW_GLOBAL_VAR REAL* perSiteLikelihoods, KW_LOCAL_VAR REAL* sRedBuf,
@@ -562,7 +562,7 @@ KW_DEVICE_FUNC KW_NOINLINE int adjointLowRankUnitClass(
 /* Unit u of a region: its row l and column r (a pair's leader), from the unit
  * lists U = {nr, np, R[nr], P[np]}. Rows are the slow index. */
 KW_DEVICE_FUNC void adjointLowRankUnitCell(
-        KW_GLOBAL_VAR REAL* U, int region, int u, int* l, int* r) {
+        KW_GLOBAL_VAR REAL* U, int region, int u, KW_PRIVATE_VAR int* l, KW_PRIVATE_VAR int* r) {
     const int nr = (int)U[0], np = (int)U[1];
     KW_GLOBAL_VAR REAL* R = U + 2;
     KW_GLOBAL_VAR REAL* P = R + nr;

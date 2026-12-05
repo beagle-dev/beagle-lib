@@ -73,6 +73,10 @@ GPUInterface::GPUInterface() {
     openClProgram = NULL;
     openClGenericVendor = false;
     openClBaseAlign = 1;
+    openClStage = NULL;
+    openClStageSize = 0;
+    openClStageUsed = 0;
+    openClUnflushed = 0;
 
     supportDoublePrecision = true;
 
@@ -93,6 +97,12 @@ GPUInterface::~GPUInterface() {
 #endif
 
     // TODO: cleanup kernels
+
+    if (openClCommandQueues != NULL && !openClStageEvents.empty()) {
+        SAFE_CL(clFinish(openClCommandQueues[0]));
+        ReleaseStage();
+    }
+    free(openClStage);
 
 #ifdef BEAGLE_DEBUG_MEMORY
     if (debugPeakBytes > 0 || debugErrors > 0)
@@ -552,10 +562,29 @@ void GPUInterface::SynchronizeHost() {
     // }
 
     SAFE_CL(clFinish(openClCommandQueues[0]));
+    ReleaseStage();
 
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr,"\t\t\tLeaving  GPUInterface::SynchronizeHost\n");
 #endif
+}
+
+void GPUInterface::ReleaseStage() {
+    for (size_t i = 0; i < openClStageEvents.size(); i++)
+        SAFE_CL(clReleaseEvent(openClStageEvents[i]));
+    openClStageEvents.clear();
+    openClStageUsed = 0;
+}
+
+// Apple's OpenCL (M1 Max) delivered another write's bytes for a non-blocking write left unsubmitted while some 150-200
+// later fused calls (a write and a launch each) were queued behind it (fusedbench --check, stress (a)). A flush every
+// few dozen commands bounds that queue (every 128 passed, 512 failed); a flush after every write cost fused BEAST runs
+// 11-20%, one every 16-64 commands at most 2%.
+void GPUInterface::CountCommand() {
+    if (++openClUnflushed >= 32) {
+        SAFE_CL(clFlush(openClCommandQueues[0]));
+        openClUnflushed = 0;
+    }
 }
 
 void GPUInterface::SynchronizeDevice() {
@@ -704,6 +733,7 @@ void GPUInterface::LaunchKernel(GPUFunction deviceFunction,
         SAFE_CL(clEnqueueNDRangeKernel(openClCommandQueues[0], deviceFunction, 3, NULL,
                                        globalWorkSize, localWorkSize, 0, NULL, NULL));
     }
+    CountCommand();
 
     if (debugArgs) {
         fprintf(stderr, "[LaunchKernel] %s: enqueued OK, calling clFinish\n", kernelNameBuf);
@@ -840,6 +870,7 @@ void GPUInterface::LaunchKernelConcurrent(GPUFunction deviceFunction,
                                        globalWorkSize, localWorkSize,
                                        0, NULL, NULL));
     // }
+    CountCommand();
     if (debugArgs) {
         fprintf(stderr, "[LaunchKernelConcurrent] %s: enqueued OK, calling clFinish\n", kernelNameBuf);
         fflush(stderr);
@@ -943,6 +974,7 @@ void GPUInterface::UnmapMemory(GPUPtr dPtr, void* hPtr) {
 #endif
 
     SAFE_CL(clEnqueueUnmapMemObject(openClCommandQueues[0], dPtr, hPtr, 0, NULL, NULL));
+    CountCommand();
 
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr,"\t\t\tLeaving GPUInterface::UnmapMemory\n");
@@ -1176,8 +1208,35 @@ void GPUInterface::MemcpyHostToDevice(GPUPtr dest,
     fprintf(stderr, "\t\t\tEntering GPUInterface::MemcpyHostToDevice\n");
 #endif
 
-    SAFE_CL(clEnqueueWriteBuffer(openClCommandQueues[0], dest, CL_TRUE, 0, memSize, src, 0,
-                                 NULL, NULL));
+    // Large copies (initial data) stay blocking; small ones (operations, branch lengths, eigen systems) are
+    // staged, so the host does not wait for the work queued before them
+    const size_t stageLimit = 1 << 20;
+    if (memSize > stageLimit) {
+        SAFE_CL(clEnqueueWriteBuffer(openClCommandQueues[0], dest, CL_TRUE, 0, memSize, src, 0,
+                                     NULL, NULL));
+    } else {
+        if (openClStage == NULL) {
+            openClStageSize = 4 * stageLimit;
+            openClStage = (char*) malloc(openClStageSize);
+            if (openClStage == NULL) {
+                fprintf(stderr, "\nOpenCL error: failed to allocate %lu bytes of staging memory\n",
+                        (unsigned long) openClStageSize);
+                exit(-1);
+            }
+        }
+        if (openClStageUsed + memSize > openClStageSize) { // full: wait for the staged writes, then reuse
+            SAFE_CL(clWaitForEvents((cl_uint) openClStageEvents.size(), openClStageEvents.data()));
+            ReleaseStage();
+        }
+        char* staged = openClStage + openClStageUsed;
+        memcpy(staged, src, memSize);
+        openClStageUsed += (memSize + 63) & ~((size_t) 63);
+        cl_event written;
+        SAFE_CL(clEnqueueWriteBuffer(openClCommandQueues[0], dest, CL_FALSE, 0, memSize, staged, 0,
+                                     NULL, &written));
+        openClStageEvents.push_back(written);
+        CountCommand();
+    }
 
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr, "\t\t\tLeaving  GPUInterface::MemcpyHostToDevice\n");
@@ -1193,6 +1252,7 @@ void GPUInterface::MemcpyHostToDeviceNoWait(GPUPtr dest,
 
     SAFE_CL(clEnqueueWriteBuffer(openClCommandQueues[0], dest, CL_FALSE, 0, memSize, src, 0,
                                  NULL, NULL));
+    CountCommand();
 
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr, "\t\t\tLeaving  GPUInterface::MemcpyHostToDeviceNoWait\n");
@@ -1208,6 +1268,7 @@ void GPUInterface::MemcpyDeviceToHost(void* dest,
 
     SAFE_CL(clEnqueueReadBuffer(openClCommandQueues[0], src, CL_TRUE, 0, memSize, dest, 0,
                                 NULL, NULL));
+    ReleaseStage(); // the queue is in order: every write staged before this read has completed
 
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr, "\t\t\tLeaving  GPUInterface::MemcpyDeviceToHost\n");
@@ -1225,6 +1286,7 @@ void GPUInterface::MemcpyDeviceToDevice(GPUPtr dest,
 
     SAFE_CL(clEnqueueCopyBuffer(openClCommandQueues[0], src, dest, 0, 0, memSize, 0,
                                  NULL, NULL));
+    CountCommand();
 
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr, "\t\t\tLeaving  GPUInterface::MemcpyDeviceToDevice\n");
