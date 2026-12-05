@@ -1208,6 +1208,9 @@ void GPUInterface::MemcpyHostToDevice(GPUPtr dest,
     fprintf(stderr, "\t\t\tEntering GPUInterface::MemcpyHostToDevice\n");
 #endif
 
+    if (memSize == 0) // e.g. upPartials' multi-grid pointers for a call of 0 operations; ROCm rejects it (CL_INVALID_VALUE)
+        return;
+
     // Large copies (initial data) stay blocking; small ones (operations, branch lengths, eigen systems) are
     // staged, so the host does not wait for the work queued before them
     const size_t stageLimit = 1 << 20;
