@@ -605,18 +605,14 @@ BeagleImpl* BeagleGPUFusedImplFactory<BEAGLE_GPU_GENERIC>::createImpl(
         long long requirementFlags,
         int* errorCode) {
     // only on request, or by default on Apple GPUs, where it was the faster implementation on every BEAST workload above
-    // 4 states and as fast or faster at 4 (M1 Max, Metal and OpenCL), and by default on AMD GPUs up to 32 states, where
-    // whole evaluations took 0.50-0.86 of the standard time at 4 and 20 states and 1.4-1.7 times it at 61 (fusedbench,
-    // OpenCL on an MI50): otherwise this factory would outrank the standard one, and *errorCode stays as it is. A scaling
-    // mode only the standard factory offers still goes to it, and BEAGLE_FUSED_DEFAULT=0 leaves these GPUs the standard
-    // implementation unless the fused one is asked for.
+    // 4 states and as fast or faster at 4 (M1 Max, Metal and OpenCL): otherwise this factory would outrank the standard
+    // one, and *errorCode stays as it is. A scaling mode only the standard factory offers still goes to it, and
+    // BEAGLE_FUSED_DEFAULT=0 leaves Apple GPUs the standard implementation unless the fused one is asked for.
     const long long asked = preferenceFlags | requirementFlags;
     const char* fusedDefault = getenv("BEAGLE_FUSED_DEFAULT");
-    auto listed = [pluginResourceNumber](const std::vector<int>& v) {
-        return std::find(v.begin(), v.end(), pluginResourceNumber) != v.end();
-    };
     const bool byDefault = !(fusedDefault != NULL && atoi(fusedDefault) == 0) &&
-                           (listed(kFusedByDefault) || (stateCount <= 32 && listed(kFusedByDefaultTo32States))) &&
+                           std::find(kFusedByDefault.begin(), kFusedByDefault.end(), pluginResourceNumber) !=
+                           kFusedByDefault.end() &&
                            !(asked & (BEAGLE_FLAG_SCALING_ALWAYS | BEAGLE_FLAG_SCALING_AUTO | BEAGLE_FLAG_SCALING_DYNAMIC));
     if (!(asked & BEAGLE_FLAG_PARALLELOPS_FUSED) && !byDefault) return NULL;
 
