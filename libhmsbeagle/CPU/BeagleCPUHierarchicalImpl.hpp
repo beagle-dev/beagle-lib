@@ -315,6 +315,29 @@ void BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::finishPattern(REALTYPE* dest
     }
 }
 
+inline int hierarchicalGroupBlock(int categoryCount) {
+    static const int blockEnv = getenv("BEAGLE_HRATE_GROUP_BLOCK") ? atoi(getenv("BEAGLE_HRATE_GROUP_BLOCK")) : 0;
+    return blockEnv > 0 ? blockEnv : std::max(8, 128 / categoryCount);
+}
+
+inline int hierarchicalGroupBudget() {
+    static const int v = getenv("BEAGLE_HRATE_GROUP_BUDGET") ? atoi(getenv("BEAGLE_HRATE_GROUP_BUDGET")) : (1 << 30);
+    return v;
+}
+
+inline int hierarchicalGroupMin() {
+    static const int v = getenv("BEAGLE_HRATE_GROUP_MIN") ? atoi(getenv("BEAGLE_HRATE_GROUP_MIN")) : 4;
+    return v;
+}
+
+inline int hierarchicalGroupMode() {
+    static const int mode = [] {
+        const char* v = getenv("BEAGLE_HRATE_GROUP");
+        return v == NULL ? 2 : atoi(v);
+    }();
+    return mode;
+}
+
 BEAGLE_CPU_TEMPLATE
 void BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::aggregatedPartials(int parIndex,
                                                                        int child1Index,
@@ -340,6 +363,269 @@ void BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::aggregatedPartials(int parIn
                          ? gTipRow[child1Index].data() : NULL;
     const int* tipRow2 = states2 && (size_t) child2Index < gTipRow.size() && !gTipRow[child2Index].empty()
                          ? gTipRow[child2Index].data() : NULL;
+    if (hierarchicalGroupMode() >= 4) {
+        const int C = kCategoryCount, S = kStateCount;
+        if (startPattern == 0 && endPattern == kPatternCount) {
+            const int Bmax = hierarchicalGroupBlock(C);
+            const size_t need = (size_t) 3 * S * C * Bmax + Bmax;
+            if (gGroupScratch.size() < need)
+                gGroupScratch.resize(need);
+            REALTYPE* U = gGroupScratch.data();
+            REALTYPE* T = U + (size_t) 2 * S * C * Bmax;
+            REALTYPE* mx = T + (size_t) S * C * Bmax;
+            const int nb = (int) gBlockClass.size();
+            for (int b = 0; b < nb; b++) {
+                const HierarchicalReduced<REALTYPE>& red = gClasses[gBlockClass[b]].reduced[live];
+                const int Sc = red.stateCount, n = gBlockSize[b], rowsPer = Sc * C;
+                const size_t base = gBlockBase[b];
+                const int* ks = gBlockPatterns.data() + gBlockFirst[b];
+                REALTYPE* out = destRagged + base;
+                if (n == 1 && Sc > 1) {
+                    const int k = ks[0];
+                    const int s1 = states1 ? states1[k] : -1;
+                    const int s2 = states2 ? states2[k] : -1;
+                    const int row1 = s1 < 0 || s1 >= S ? -1 : (tipRow1 ? tipRow1[k] : hierarchicalLaneRow(red, s1));
+                    const int row2 = s2 < 0 || s2 >= S ? -1 : (tipRow2 ? tipRow2[k] : hierarchicalLaneRow(red, s2));
+                    const REALTYPE* rows1 = ragged1 ? ragged1 + base : NULL;
+                    const REALTYPE* rows2 = ragged2 ? ragged2 + base : NULL;
+                    if (C == 1) {
+                        hierarchicalLaneChild<false, 1>(slot1, red, S, 1, s1, row1, rows1, out, U);
+                        if (!singleChild)
+                            hierarchicalLaneChild<true, 1>(*slot2, red, S, 1, s2, row2, rows2, out, U);
+                    } else {
+                        hierarchicalLaneChild<false, 0>(slot1, red, S, C, s1, row1, rows1, out, U);
+                        if (!singleChild)
+                            hierarchicalLaneChild<true, 0>(*slot2, red, S, C, s2, row2, rows2, out, U);
+                    }
+                    finishPattern(out, rowsPer, rescale, fixedScaleFactors, scaleFactors, cumulativeScaleFactors, k);
+                    continue;
+                }
+                if (Sc == 1) {
+                    for (int i = 0; i < C * n; i++)
+                        out[i] = (ragged1 ? ragged1[base + i] : REALTYPE(1)) * (ragged2 ? ragged2[base + i] : REALTYPE(1));
+                } else {
+                    for (int child = 0; child < (singleChild ? 1 : 2); child++) {
+                        const REALTYPE* ragged = child == 0 ? ragged1 : ragged2;
+                        const int* states = child == 0 ? states1 : states2;
+                        const int* tipRow = child == 0 ? tipRow1 : tipRow2;
+                        const HierarchicalSlot<REALTYPE>& slot = child == 0 ? slot1 : *slot2;
+                        const REALTYPE* in = ragged ? ragged + base : T;
+                        if (!ragged) {
+                            std::fill(T, T + (size_t) rowsPer * n, REALTYPE(0));
+                            for (int p = 0; p < n; p++) {
+                                const int k = ks[p];
+                                const int st = states ? states[k] : S;
+                                if (st >= S) {
+                                    for (int i = 0; i < rowsPer; i++)
+                                        T[(size_t) i * n + p] = REALTYPE(1);
+                                    continue;
+                                }
+                                const int r = st < 0 ? -1 : (tipRow ? tipRow[k] : hierarchicalLaneRow(red, st));
+                                if (r < 0)
+                                    continue;
+                                for (int l = 0; l < C; l++)
+                                    T[((size_t) r * C + l) * n + p] = REALTYPE(1);
+                            }
+                        }
+                        if (child == 0) {
+                            if (C == 1)
+                                hierarchicalBlockLaneSweep<false, 1>(slot, red, S, C, n, in, out, U);
+                            else
+                                hierarchicalBlockLaneSweep<false, 0>(slot, red, S, C, n, in, out, U);
+                        } else {
+                            if (C == 1)
+                                hierarchicalBlockLaneSweep<true, 1>(slot, red, S, C, n, in, out, U);
+                            else
+                                hierarchicalBlockLaneSweep<true, 0>(slot, red, S, C, n, in, out, U);
+                        }
+                    }
+                }
+                const int m = Sc * C;
+                if (rescale == 0) {
+                    for (int p = 0; p < n; p++)
+                        mx[p] = REALTYPE(1.0) / fixedScaleFactors[ks[p]];
+                    for (int i = 0; i < m; i++)
+                        for (int p = 0; p < n; p++)
+                            out[(size_t) i * n + p] *= mx[p];
+                } else if (rescale == 1) {
+                    for (int p = 0; p < n; p++)
+                        mx[p] = 0;
+                    for (int i = 0; i < m; i++)
+                        for (int p = 0; p < n; p++)
+                            mx[p] = out[(size_t) i * n + p] > mx[p] ? out[(size_t) i * n + p] : mx[p];
+                    for (int p = 0; p < n; p++) {
+                        const REALTYPE v = mx[p] == 0 ? REALTYPE(1.0) : mx[p];
+                        const REALTYPE logMax = log(v);
+                        const int k = ks[p];
+                        scaleFactors[k] = (kFlags & BEAGLE_FLAG_SCALERS_LOG) ? logMax : v;
+                        if (cumulativeScaleFactors != NULL)
+                            cumulativeScaleFactors[k] += logMax;
+                        mx[p] = REALTYPE(1.0) / v;
+                    }
+                    for (int i = 0; i < m; i++)
+                        for (int p = 0; p < n; p++)
+                            out[(size_t) i * n + p] *= mx[p];
+                }
+            }
+            return;
+        }
+        std::vector<REALTYPE> in1(2 * S * C), in2(2 * S * C), o(S * C), Uk(2 * S * C);
+        for (int k = startPattern; k < endPattern; k++) {
+            const HierarchicalReduced<REALTYPE>& red = gClasses[gClassOfPattern[k]].reduced[live];
+            const int Sc = red.stateCount, m = Sc * C;
+            const size_t off = gPatternOffset[k], st = gPatternStride[k];
+            for (int i = 0; i < m; i++) {
+                if (ragged1)
+                    in1[i] = ragged1[off + i * st];
+                if (ragged2)
+                    in2[i] = ragged2[off + i * st];
+            }
+            const int s1 = states1 ? states1[k] : -1;
+            const int s2 = states2 ? states2[k] : -1;
+            const int row1 = s1 < 0 || s1 >= S ? -1 : (tipRow1 ? tipRow1[k] : hierarchicalLaneRow(red, s1));
+            const int row2 = s2 < 0 || s2 >= S ? -1 : (tipRow2 ? tipRow2[k] : hierarchicalLaneRow(red, s2));
+            if (Sc == 1) {
+                for (int l = 0; l < C; l++)
+                    o[l] = (ragged1 ? in1[l] : REALTYPE(1)) * (ragged2 ? in2[l] : REALTYPE(1));
+            } else {
+                hierarchicalLaneChild<false, 0>(slot1, red, S, C, s1, row1, ragged1 ? in1.data() : NULL, o.data(),
+                                                Uk.data());
+                if (!singleChild)
+                    hierarchicalLaneChild<true, 0>(*slot2, red, S, C, s2, row2, ragged2 ? in2.data() : NULL,
+                                                   o.data(), Uk.data());
+            }
+            finishPattern(o.data(), m, rescale, fixedScaleFactors, scaleFactors, cumulativeScaleFactors, k);
+            for (int i = 0; i < m; i++)
+                destRagged[off + i * st] = o[i];
+        }
+        return;
+    }
+    if (hierarchicalGroupMode() >= 2 && startPattern == 0 && endPattern == kPatternCount) {
+        const int nc = (int) gClasses.size();
+        if (gGroupGeneration != gClassGeneration || gGroupOrder.size() != (size_t) kPatternCount ||
+            gGroupStart.size() != (size_t) nc + 1) {
+            gGroupStart.assign(nc + 1, 0);
+            for (int k = 0; k < kPatternCount; k++)
+                gGroupStart[gClassOfPattern[k] + 1]++;
+            for (int c = 0; c < nc; c++)
+                gGroupStart[c + 1] += gGroupStart[c];
+            std::vector<int> fill(gGroupStart.begin(), gGroupStart.end() - 1);
+            gGroupOrder.resize(kPatternCount);
+            for (int k = 0; k < kPatternCount; k++)
+                gGroupOrder[fill[gClassOfPattern[k]]++] = k;
+            gGroupGeneration = gClassGeneration;
+        }
+        static const int blockEnv = getenv("BEAGLE_HRATE_GROUP_BLOCK") ? atoi(getenv("BEAGLE_HRATE_GROUP_BLOCK")) : 0;
+        const int C = kCategoryCount, S = kStateCount;
+        const int B = blockEnv > 0 ? blockEnv : std::max(8, 512 / C);
+        const size_t need = (size_t) 4 * S * C * B;
+        if (gGroupScratch.size() < need)
+            gGroupScratch.resize(need);
+        REALTYPE* T0 = gGroupScratch.data();
+        REALTYPE* T1 = T0 + (size_t) S * C * B;
+        REALTYPE* W = T1 + (size_t) S * C * B;
+        for (int c = 0; c < nc; c++) {
+            const HierarchicalReduced<REALTYPE>& red = gClasses[c].reduced[live];
+            const int Sc = red.stateCount;
+            for (int b0 = gGroupStart[c]; b0 < gGroupStart[c + 1]; b0 += B) {
+                const int n = std::min(B, gGroupStart[c + 1] - b0);
+                const int* ks = gGroupOrder.data() + b0;
+                if (Sc == 1) {
+                    for (int p = 0; p < n; p++) {
+                        const size_t off = gPatternOffset[ks[p]];
+                        for (int l = 0; l < C; l++)
+                            destRagged[off + l] = (ragged1 ? ragged1[off + l] : REALTYPE(1)) *
+                                                  (ragged2 ? ragged2[off + l] : REALTYPE(1));
+                    }
+                    continue;
+                }
+                const int rowsPer = Sc * C;
+                for (int child = 0; child < (singleChild ? 1 : 2); child++) {
+                    const REALTYPE* ragged = child == 0 ? ragged1 : ragged2;
+                    const int* states = child == 0 ? states1 : states2;
+                    const int* tipRow = child == 0 ? tipRow1 : tipRow2;
+                    const HierarchicalSlot<REALTYPE>& slot = child == 0 ? slot1 : *slot2;
+                    REALTYPE* T = child == 0 ? T0 : T1;
+                    if (!ragged && hierarchicalGroupMode() >= 3) {
+                        for (int p = 0; p < n; p++) {
+                            const int k = ks[p];
+                            const size_t off = gPatternOffset[k];
+                            const int st = states ? states[k] : S;
+                            const int r = st < 0 || st >= S ? -1 : (tipRow ? tipRow[k] : hierarchicalLaneRow(red, st));
+                            REALTYPE* U = gRaggedW + 2 * off;
+                            if (child == 0) {
+                                if (C == 1)
+                                    hierarchicalLaneChild<false, 1>(slot, red, S, 1, st, r, (const REALTYPE*) NULL,
+                                                                    destRagged + off, U);
+                                else
+                                    hierarchicalLaneChild<false, 0>(slot, red, S, C, st, r, (const REALTYPE*) NULL,
+                                                                    destRagged + off, U);
+                            } else {
+                                if (C == 1)
+                                    hierarchicalLaneChild<true, 1>(slot, red, S, 1, st, r, (const REALTYPE*) NULL,
+                                                                   destRagged + off, U);
+                                else
+                                    hierarchicalLaneChild<true, 0>(slot, red, S, C, st, r, (const REALTYPE*) NULL,
+                                                                   destRagged + off, U);
+                            }
+                        }
+                        continue;
+                    }
+                    if (ragged) {
+                        for (int p = 0; p < n; p++) {
+                            const REALTYPE* src = ragged + gPatternOffset[ks[p]];
+                            for (int i = 0; i < rowsPer; i++)
+                                T[(size_t) i * n + p] = src[i];
+                        }
+                    } else {
+                        std::fill(T, T + (size_t) rowsPer * n, REALTYPE(0));
+                        for (int p = 0; p < n; p++) {
+                            const int k = ks[p];
+                            const int st = states ? states[k] : S;
+                            if (st >= S) {
+                                for (int i = 0; i < rowsPer; i++)
+                                    T[(size_t) i * n + p] = REALTYPE(1);
+                                continue;
+                            }
+                            const int r = st < 0 ? -1 : (tipRow ? tipRow[k] : hierarchicalLaneRow(red, st));
+                            if (r < 0)
+                                continue;
+                            for (int l = 0; l < C; l++)
+                                T[((size_t) r * C + l) * n + p] = REALTYPE(1);
+                        }
+                    }
+                    if (C == 1)
+                        hierarchicalGroupLaneSweep<1>(slot, red, S, C, n, T, W);
+                    else
+                        hierarchicalGroupLaneSweep<0>(slot, red, S, C, n, T, W);
+                    if (hierarchicalGroupMode() >= 3)
+                        for (int p = 0; p < n; p++) {
+                            REALTYPE* dst = destRagged + gPatternOffset[ks[p]];
+                            if (child == 0)
+                                for (int i = 0; i < rowsPer; i++)
+                                    dst[i] = T[(size_t) i * n + p];
+                            else
+                                for (int i = 0; i < rowsPer; i++)
+                                    dst[i] *= T[(size_t) i * n + p];
+                        }
+                }
+                if (hierarchicalGroupMode() < 3) {
+                    if (!singleChild)
+                        for (size_t i = 0; i < (size_t) rowsPer * n; i++)
+                            T0[i] *= T1[i];
+                    for (int p = 0; p < n; p++) {
+                        REALTYPE* dst = destRagged + gPatternOffset[ks[p]];
+                        for (int i = 0; i < rowsPer; i++)
+                            dst[i] = T0[(size_t) i * n + p];
+                    }
+                }
+            }
+        }
+        for (int k = 0; k < kPatternCount; k++)
+            finishPattern(destRagged + gPatternOffset[k], gClasses[gClassOfPattern[k]].reduced[live].stateCount * C,
+                          rescale, fixedScaleFactors, scaleFactors, cumulativeScaleFactors, k);
+        return;
+    }
     for (int k = startPattern; k < endPattern; k++) {
         const HierarchicalReduced<REALTYPE>& red = gClasses[gClassOfPattern[k]].reduced[live];
         const int Sc = red.stateCount;
@@ -624,9 +910,10 @@ int BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::setRootPrePartials(const int*
         for (int k = 0; k < kPatternCount; k++) {
             const HierarchicalReduced<REALTYPE>& red = gClasses[gClassOfPattern[k]].reduced[gCurrentLive];
             REALTYPE* p = ragged + gPatternOffset[k];
+            const size_t st = gPatternStride[k];
             for (int x = 0; x < red.stateCount; x++)
                 for (int l = 0; l < kCategoryCount; l++)
-                    p[x * kCategoryCount + l] = (REALTYPE) piNode[red.localToFull[x]];
+                    p[(x * kCategoryCount + l) * st] = (REALTYPE) piNode[red.localToFull[x]];
         }
         gRaggedGeneration[bufferIndex] = gClassGeneration;
         gRaggedPre[bufferIndex] = 1;
@@ -658,10 +945,11 @@ int BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::getPartials(int bufferIndex,
                 cached = c;
             }
             const REALTYPE* p = ragged + gPatternOffset[k];
+            const size_t st = gPatternStride[k];
             for (int l = 0; l < kCategoryCount; l++) {
                 double* out = outPartials + ((size_t) l * kPatternCount + k) * kStateCount;
                 for (int i = 0; i < kStateCount; i++)
-                    out[i] = (double) p[rowOf[i] * kCategoryCount + l];
+                    out[i] = (double) p[(rowOf[i] * kCategoryCount + l) * st];
             }
         }
     } else {
@@ -976,11 +1264,12 @@ double BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::rootLogLikelihoodRange(con
         for (int k = startPattern; k < endPattern; k++) {
             const HierarchicalReduced<REALTYPE>& red = gClasses[gClassOfPattern[k]].reduced[live];
             const REALTYPE* p = ragged + gPatternOffset[k];
+            const size_t st = gPatternStride[k];
             REALTYPE sum = 0.0;
             for (int x = 0; x < red.stateCount; x++) {
-                REALTYPE row = p[x * kCategoryCount] * wt[0];
+                REALTYPE row = p[x * kCategoryCount * st] * wt[0];
                 for (int l = 1; l < kCategoryCount; l++)
-                    row += p[x * kCategoryCount + l] * wt[l];
+                    row += p[(x * kCategoryCount + l) * st] * wt[l];
                 sum += (REALTYPE) piNode[red.localToFull[x]] * row;
             }
             site[k] = log(sum);
@@ -1429,9 +1718,10 @@ void BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::compressRange(const REALTYPE
     for (int k = startPattern; k < endPattern; k++) {
         const HierarchicalReduced<REALTYPE>& red = gClasses[gClassOfPattern[k]].reduced[live];
         REALTYPE* p = ragged + gPatternOffset[k];
+        const size_t st = gPatternStride[k];
         for (int x = 0; x < red.stateCount; x++)
             for (int l = 0; l < kCategoryCount; l++)
-                p[x * kCategoryCount + l] = dense[pIdx(l, k, red.repOfRow[x])];
+                p[(x * kCategoryCount + l) * st] = dense[pIdx(l, k, red.repOfRow[x])];
     }
 }
 
@@ -1512,10 +1802,11 @@ void BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::expandRagged(int topologyId)
             }
             for (int b : buffers) {
                 const REALTYPE* p = gRagged[b] + gPatternOffset[k];
+                const size_t st = gPatternStride[k];
                 REALTYPE* dense = gPartials[b];
                 for (int l = 0; l < kCategoryCount; l++)
                     for (int i = 0; i < kStateCount; i++)
-                        dense[pIdx(l, k, i)] = p[rowOf[i] * kCategoryCount + l];
+                        dense[pIdx(l, k, i)] = p[(rowOf[i] * kCategoryCount + l) * st];
             }
         }
         for (int b : buffers)
@@ -1582,6 +1873,8 @@ bool BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::buildClasses(const Hierarchi
     invalidateClasses(true);
     std::vector<int> offsets, values;
     observedSets(offsets, values);
+    if (hierarchicalGroupMode() >= 1)
+        hierarchicalCloseObserved(ops, kStateCount, kPatternCount, offsets, values);
     hierarchicalClassify(offsets, values, kPatternCount, gClasses, gClassOfPattern);
     const double* piNode = nodeFrequencies(0, ops);
     for (auto& c : gClasses)
@@ -1658,8 +1951,54 @@ bool BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::layoutRagged(std::vector<int
         return true;
     }
     std::vector<size_t> offset(kPatternCount + 1);
+    std::vector<int> stride(kPatternCount, 1);
     size_t total = 0;
-    for (int k = 0; k < kPatternCount; k++) {
+    gBlockClass.clear();
+    gBlockSize.clear();
+    gBlockBase.clear();
+    gBlockPatterns.clear();
+    gBlockFirst.assign(1, 0);
+    if (hierarchicalGroupMode() >= 4) {
+        const int B = hierarchicalGroupBlock(kCategoryCount);
+        std::vector<int> byClass(kPatternCount);
+        for (int k = 0; k < kPatternCount; k++)
+            byClass[k] = k;
+        std::stable_sort(byClass.begin(), byClass.end(),
+                         [this](int a, int b) { return gClassOfPattern[a] < gClassOfPattern[b]; });
+        for (int j0 = 0; j0 < kPatternCount;) {
+            const int c = gClassOfPattern[byClass[j0]];
+            int j1 = j0;
+            while (j1 < kPatternCount && gClassOfPattern[byClass[j1]] == c)
+                j1++;
+            const int Bc = std::max(8, std::min(B, hierarchicalGroupBudget() / (need[byClass[j0]] * kCategoryCount)));
+            if (j1 - j0 < hierarchicalGroupMin())
+                j1 = j0 + 1;
+            else
+                j1 = std::min(j1, j0 + Bc);
+            const int n = j1 - j0;
+            gBlockClass.push_back(c);
+            gBlockSize.push_back(n);
+            gBlockBase.push_back(total);
+            for (int j = j0; j < j1; j++) {
+                const int k = byClass[j];
+                offset[k] = total + (j - j0);
+                stride[k] = n;
+                gBlockPatterns.push_back(k);
+            }
+            gBlockFirst.push_back((int) gBlockPatterns.size());
+            const size_t size = (size_t) kCategoryCount * need[byClass[j0]] * n;
+            total += (size + kHierarchicalRaggedAlign - 1) / kHierarchicalRaggedAlign * kHierarchicalRaggedAlign;
+            j0 = j1;
+        }
+    }
+    std::vector<int> layoutOrder(kPatternCount);
+    for (int k = 0; k < kPatternCount; k++)
+        layoutOrder[k] = k;
+    if (hierarchicalGroupMode() >= 2)
+        std::stable_sort(layoutOrder.begin(), layoutOrder.end(),
+                         [this](int a, int b) { return gClassOfPattern[a] < gClassOfPattern[b]; });
+    for (int j = 0; j < (hierarchicalGroupMode() >= 4 ? 0 : kPatternCount); j++) {
+        const int k = layoutOrder[j];
         offset[k] = total;
         const size_t size = (size_t) kCategoryCount * need[k];
         total += (size + kHierarchicalRaggedAlign - 1) / kHierarchicalRaggedAlign * kHierarchicalRaggedAlign;
@@ -1687,9 +2026,13 @@ bool BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::layoutRagged(std::vector<int
         for (size_t j = 0; j < buffers.size(); j++) {
             const int b = buffers[j];
             const int s = liveSlotOf(gRaggedTopology[b]);
-            for (int k = 0; k < kPatternCount; k++)
-                std::memcpy(moved[j] + offset[k], gRagged[b] + gPatternOffset[k],
-                            sizeof(REALTYPE) * kCategoryCount * gClasses[gClassOfPattern[k]].reduced[s].stateCount);
+            for (int k = 0; k < kPatternCount; k++) {
+                const int m = kCategoryCount * gClasses[gClassOfPattern[k]].reduced[s].stateCount;
+                const REALTYPE* from = gRagged[b] + gPatternOffset[k];
+                REALTYPE* to = moved[j] + offset[k];
+                for (int i = 0; i < m; i++)
+                    to[(size_t) i * stride[k]] = from[(size_t) i * gPatternStride[k]];
+            }
             free(gRagged[b]);
             gRagged[b] = moved[j];
             gRaggedCapacity[b] = total;
@@ -1697,6 +2040,7 @@ bool BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::layoutRagged(std::vector<int
     }
     gPatternCapacity = need;
     gPatternOffset = offset;
+    gPatternStride = stride;
     gRaggedSize = total;
     if (!ensureRaggedScratch())
         return false;
