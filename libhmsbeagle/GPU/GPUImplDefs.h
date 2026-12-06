@@ -391,7 +391,14 @@ enum BeagleDeviceImplementationCodes {
     #define KW_NUM_GROUPS_1  get_num_groups(1)
     #define KW_NUM_GROUPS_2  get_num_groups(2)
     #define KW_RESTRICT      restrict
+#ifdef FW_OPENCL_AMDGPU // AMD GPUs, and Apple GPUs, which build with the same define
+    // As under FW_TINYGPU_AMD: ROCm 5.7's OpenCL compiler unrolls the peeled loops over the states fully and spills.
+    // On an MI50, kernelPartialsPartialsNoScale at 64 states in double used 256 VGPRs plus 266 spilled, against 45 and
+    // none with unroll 1; ROCm 4.0.1's 20-state kernels are faster with it too. Apple GPU times are unchanged.
+    #define KW_NO_UNROLL     _Pragma("unroll 1")
+#else
     #define KW_NO_UNROLL
+#endif
     #define KW_NOINLINE      __attribute__((noinline))
 #endif
 
