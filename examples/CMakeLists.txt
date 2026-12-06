@@ -209,6 +209,8 @@ if(BUILD_HIERARCHICAL)
             hmsbeagle-cpu-hierarchical
             ${CMAKE_DL_LIBS})
     add_test(hrateaggregationtest hrateaggregationtest)
+    add_test(hrateaggregationtest-group4 hrateaggregationtest)
+    set_tests_properties(hrateaggregationtest-group4 PROPERTIES ENVIRONMENT "BEAGLE_HRATE_GROUP=4")
     add_executable(hrateblocktest
             hratetest/hrateblocktest.cpp)
     add_test(hrateblocktest hrateblocktest)

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -49,6 +50,7 @@ struct Probe : public Hier {
     const std::vector<int>& classOf() const { return this->gClassOfPattern; }
     const std::vector<int>& capacity() const { return this->gPatternCapacity; }
     const std::vector<size_t>& offset() const { return this->gPatternOffset; }
+    const std::vector<int>& stride() const { return this->gPatternStride; }
     size_t raggedSize() const { return this->gRaggedSize; }
     int tipState(int t, int k) const { return this->gTipStates[t][k]; }
     Real tipValue(int t, int l, int k, int i) const { return this->gPartials[t][this->pIdx(l, k, i)]; }
@@ -374,10 +376,20 @@ static void classCase(const char* label, int S, std::mt19937_64& rng) {
         fullClass = fullClass || h.classList()[h.classOf()[k]].reduced[0].stateCount == S;
     report(name + " a non-constant column without zeros gives the full class", fullClass, "");
 
-    bool offsetsOk = h.offset().size() == (size_t) K + 1 && h.offset()[K] == h.raggedSize();
-    for (int k = 0; k < K && offsetsOk; ++k)
-        offsetsOk = h.offset()[k] % 8 == 0 && h.offset()[k + 1] >= h.offset()[k] + (size_t) C * h.capacity()[k] &&
+    bool offsetsOk = h.offset().size() == (size_t) K + 1 && h.offset()[K] == h.raggedSize() &&
+                     h.stride().size() == (size_t) K;
+    std::vector<char> used(offsetsOk ? h.raggedSize() : 0, 0);
+    for (int k = 0; k < K && offsetsOk; ++k) {
+        const size_t st = (size_t) h.stride()[k];
+        offsetsOk = st >= 1 && (st > 1 || h.offset()[k] % 8 == 0) &&
                     h.capacity()[k] == h.classList()[h.classOf()[k]].reduced[0].stateCount;
+        for (size_t i = 0; offsetsOk && i < (size_t) C * h.capacity()[k]; ++i) {
+            const size_t a = h.offset()[k] + i * st;
+            offsetsOk = a < h.raggedSize() && !used[a];
+            if (offsetsOk)
+                used[a] = 1;
+        }
+    }
     report(name + " ragged offsets", offsetsOk, "size " + std::to_string(h.raggedSize()));
 
     const auto* before = h.classList().data();
@@ -400,8 +412,12 @@ static void classCase(const char* label, int S, std::mt19937_64& rng) {
         changed[k] = (int) ((k * 5 + 1) % S);
     h.setTipStates(0, changed.data());
     h.classes(ops, 1);
-    report(name + " tip change rebuilds", roundTripMismatches(h, full0, S, K, tips) == 0 &&
-           h.classList()[h.classOf()[3]].observed.size() == 1, "");
+    const HierarchicalClass<Real>& rebuilt = h.classList()[h.classOf()[3]];
+    bool leavesOk = std::find(rebuilt.observed.begin(), rebuilt.observed.end(), changed[3]) != rebuilt.observed.end();
+    for (int x : rebuilt.observed)
+        leavesOk = leavesOk && std::find(rebuilt.reduced[0].tipOf.begin(), rebuilt.reduced[0].tipOf.end(), x) !=
+                               rebuilt.reduced[0].tipOf.end();
+    report(name + " tip change rebuilds", roundTripMismatches(h, full0, S, K, tips) == 0 && leavesOk, "");
 
     std::vector<int> partitions(K);
     for (int k = 0; k < K; ++k)
@@ -642,7 +658,7 @@ static void entryCase(const char* label, int S, bool partitioned, std::mt19937_6
             const HierarchicalReduced<Real>& r = b.h.classList()[b.h.classOf()[k]].reduced[0];
             for (int x = 0; x < r.stateCount; ++x)
                 for (int l = 0; l < C; ++l)
-                    if (b.h.ragged(t)[b.h.offset()[k] + x * C + l] != b.h.denseValue(t, l, k, r.repOfRow[x]))
+                    if (b.h.ragged(t)[b.h.offset()[k] + (size_t) (x * C + l) * b.h.stride()[k]] != b.h.denseValue(t, l, k, r.repOfRow[x]))
                         ++tipBad;
         }
     }
@@ -680,7 +696,7 @@ static void entryCase(const char* label, int S, bool partitioned, std::mt19937_6
         const HierarchicalReduced<Real>& r = b.h.classList()[b.h.classOf()[k]].reduced[0];
         for (int x = 0; x < r.stateCount; ++x)
             for (int l = 0; l < C; ++l)
-                if (b.h.ragged(spare)[b.h.offset()[k] + x * C + l] != (Real) piNode[r.localToFull[x]])
+                if (b.h.ragged(spare)[b.h.offset()[k] + (size_t) (x * C + l) * b.h.stride()[k]] != (Real) piNode[r.localToFull[x]])
                     ++preBad;
     }
     report(name + " setRootPrePartials writes piNode per row, getPartials stays dense", preBad == 0,
@@ -730,7 +746,7 @@ static void entryCase(const char* label, int S, bool partitioned, std::mt19937_6
             const HierarchicalReduced<Real>& r = b.h.classList()[b.h.classOf()[k]].reduced[0];
             for (int x = 0; x < r.stateCount; ++x)
                 for (int l = 0; l < C; ++l)
-                    if (b.h.ragged(n)[b.h.offset()[k] + x * C + l] != b.h.denseValue(n, l, k, r.repOfRow[x]))
+                    if (b.h.ragged(n)[b.h.offset()[k] + (size_t) (x * C + l) * b.h.stride()[k]] != b.h.denseValue(n, l, k, r.repOfRow[x]))
                         ++childBad;
         }
     report(name + " turning it back on compresses the dense children", a.rc == 0 && b.rc == 0 && b.h.aggregated() &&
