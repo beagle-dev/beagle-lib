@@ -546,8 +546,12 @@ void KernelLauncher::LoadKernels() {
     fTiledSingleGemmABt = gpu->GetFunction("kernelTiledSingleGemmABt");
     fAccumulateMatrixAdjoints = gpu->GetFunction("kernelAccumulateMatrixAdjoints");
     fAccumulateMatrixAdjointsSlabEigen = gpu->GetFunction("kernelAccumulateMatrixAdjointsSlabEigen");
-#ifdef CUDA
-    if ((kFlags & BEAGLE_FLAG_PRECISION_DOUBLE) && kPaddedStateCount <= MTBD_MAX_PADDED_STATE_COUNT) {
+#if defined(CUDA) || defined(FW_OPENCL)
+    bool mtbd = (kFlags & BEAGLE_FLAG_PRECISION_DOUBLE) && kPaddedStateCount <= MTBD_MAX_PADDED_STATE_COUNT;
+#ifdef FW_OPENCL
+    mtbd = mtbd && gpu->GetDeviceImplementationCode(-1) == BEAGLE_OPENCL_DEVICE_NVIDA_GPU;
+#endif
+    if (mtbd) {
         fMtbdPartialsGradSeeds = gpu->GetFunction("kernelMtbdPartialsGradSeeds");
         fMtbdAdjointRows = gpu->GetFunction("kernelMtbdAdjointRows");
         fMtbdCopy = gpu->GetFunction("kernelMtbdCopy");
@@ -585,6 +589,11 @@ void KernelLauncher::LoadKernels() {
         fMtbdCostateStages = gpu->GetFunction("kernelMtbdCostateStages");
         fMtbdCostateRates = gpu->GetFunction("kernelMtbdCostateRates");
         fMtbdCostateTotals = gpu->GetFunction("kernelMtbdCostateTotals");
+#ifdef FW_OPENCL
+        if (kPaddedStateCount != 4) {
+            fResetFactorsDynamicScalingByPartition = gpu->GetFunction("kernelResetFactorsByPartition");
+        }
+#endif
     }
 #endif
 
@@ -3554,7 +3563,7 @@ void KernelLauncher::AccumulateMatrixAdjointsSlabEigen(
                       intervalCount);
 }
 
-#ifdef CUDA
+#if defined(CUDA) || defined(FW_OPENCL)
 void KernelLauncher::MtbdPartialsGradSeeds(GPUPtr density, GPUPtr adjoint, GPUPtr forward, GPUPtr inverse,
                                            GPUPtr trees, GPUPtr priors, GPUPtr priorOffsets, GPUPtr branches, GPUPtr weights,
                                            GPUPtr entries, GPUPtr blockLast, GPUPtr scratchYBar, GPUPtr scratchX,
@@ -3591,9 +3600,9 @@ static inline unsigned int mtbdTileCells(unsigned int T) {
 
 void KernelLauncher::SetupMtbdBlocks(int stateCount) {
     const int d = stateCount;
-    const int tiles = (d + 31) / 32;
+    const int tiles = (d + MTBD_MAX_TILE_EDGE - 1) / MTBD_MAX_TILE_EDGE;
     const int T = (d + tiles - 1) / tiles;
-    const int nodeTiles = 2 * ((d + 31) / 32);
+    const int nodeTiles = 2 * tiles;
     const int nodeT = T > 28 ? (d + nodeTiles - 1) / nodeTiles : T;
     kMtbdTileEdge = T;
     kMtbdNodesGradTileEdge = nodeT;
@@ -3626,31 +3635,34 @@ void KernelLauncher::MtbdCopyList(GPUPtr dst, GPUPtr src, GPUPtr srcOffsets, uns
                       dst, src, srcOffsets, rowLength);
 }
 
-void KernelLauncher::MtbdRatesRead(GPUPtr frequencies, GPUPtr migration, GPUPtr crossBirth, GPUPtr saved,
-                                   GPUPtr mapped, unsigned int frequencyCount, unsigned int matrixCount,
-                                   unsigned int crossCount) {
+void KernelLauncher::MtbdRatesRead(GPUPtr frequencies, GPUPtr matrices, GPUPtr saved, GPUPtr mapped,
+                                   unsigned int frequencyCount, unsigned int matrixCount, unsigned int crossCount,
+                                   unsigned int frequencyOffset, unsigned int migrationOffset,
+                                   unsigned int crossOffset) {
     Dim3Int block(256, 1);
     Dim3Int grid((frequencyCount + matrixCount + crossCount + 255) / 256, 1);
-    int parameterCountV = 5;
-    int totalParameterCount = 8;
+    int parameterCountV = 4;
+    int totalParameterCount = 10;
     gpu->LaunchKernel(fMtbdRatesRead,
                       block, grid,
                       parameterCountV, totalParameterCount,
-                      frequencies, migration, crossBirth, saved, mapped, frequencyCount, matrixCount, crossCount);
+                      frequencies, matrices, saved, mapped, frequencyCount, matrixCount, crossCount,
+                      frequencyOffset, migrationOffset, crossOffset);
 }
 
-void KernelLauncher::MtbdRatesSame(GPUPtr frequencies, GPUPtr migration, GPUPtr crossBirth, GPUPtr saved, GPUPtr flag,
+void KernelLauncher::MtbdRatesSame(GPUPtr frequencies, GPUPtr matrices, GPUPtr saved, GPUPtr flag,
                                    unsigned int frequencyCount, unsigned int matrixCount, unsigned int crossCount,
-                                   unsigned int d, unsigned int matrixStride) {
+                                   unsigned int frequencyOffset, unsigned int migrationOffset,
+                                   unsigned int crossOffset, unsigned int d, unsigned int matrixStride) {
     Dim3Int block(256, 1);
     Dim3Int grid((frequencyCount + matrixCount + crossCount + 255) / 256, 1);
-    int parameterCountV = 5;
-    int totalParameterCount = 10;
+    int parameterCountV = 4;
+    int totalParameterCount = 12;
     gpu->LaunchKernel(fMtbdRatesSame,
                       block, grid,
                       parameterCountV, totalParameterCount,
-                      frequencies, migration, crossBirth, saved, flag, frequencyCount, matrixCount, crossCount, d,
-                      matrixStride);
+                      frequencies, matrices, saved, flag, frequencyCount, matrixCount, crossCount,
+                      frequencyOffset, migrationOffset, crossOffset, d, matrixStride);
 }
 
 void KernelLauncher::MtbdForwardSteps(GPUPtr partials, GPUPtr density, GPUPtr top, GPUPtr scale, GPUPtr branchX,
@@ -3709,8 +3721,7 @@ void KernelLauncher::MtbdReverseSteps(GPUPtr density, GPUPtr scales, GPUPtr tops
                                       unsigned int levelStride, unsigned int derivatives, unsigned int cladogenetic,
                                       unsigned int chunkCount, unsigned int width) {
     if (chunkCount == 0) return;
-    const unsigned int slotThreads = 2 * (derivatives + 1) * d;
-    Dim3Int block(d > 8 && d < 16 ? (slotThreads + 15) / 16 * 16 : slotThreads, 1, width);
+    Dim3Int block(MTBD_REVERSE_THREADS(d, 2 * (derivatives + 1) * d), 1, width);
     Dim3Int grid(chunkCount, 1);
     int parameterCountV = 21;
     int totalParameterCount = 26;

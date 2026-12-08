@@ -163,7 +163,7 @@ private:
 	GPUFunction fTiledSingleGemmABt;
 	GPUFunction fAccumulateMatrixAdjoints;
 	GPUFunction fAccumulateMatrixAdjointsSlabEigen;
-#ifdef CUDA
+#if defined(CUDA) || defined(FW_OPENCL)
 	GPUFunction fMtbdPartialsGradSeeds;
 	GPUFunction fMtbdForwardTips;
 	GPUFunction fMtbdReverseTips;
@@ -255,7 +255,7 @@ private:
 	Dim3Int bgHazardEigenBlock;
 	Dim3Int bgSlabSegLocalBlock;
 	Dim3Int bgSlabSegApplyBlock;
-#ifdef CUDA
+#if defined(CUDA) || defined(FW_OPENCL)
 	Dim3Int bgMtbdTileBlock;
 	Dim3Int bgMtbdNodesGradBlock;
 	unsigned int kMtbdTileEdge;
@@ -1057,7 +1057,7 @@ public:
         GPUPtr opInBufOff,
         GPUPtr intervalOpStart, GPUPtr intervalOpList,
         GPUPtr matrixAdj, unsigned int intervalCount);
-#ifdef CUDA
+#if defined(CUDA) || defined(FW_OPENCL)
     void SetupMtbdBlocks(int stateCount);
 
     void MtbdPartialsGradSeeds(GPUPtr density, GPUPtr adjoint, GPUPtr forward, GPUPtr inverse,
@@ -1073,12 +1073,14 @@ public:
 
     void MtbdCopyList(GPUPtr dst, GPUPtr src, GPUPtr srcOffsets, unsigned int rowCount, unsigned int rowLength);
 
-    void MtbdRatesRead(GPUPtr frequencies, GPUPtr migration, GPUPtr crossBirth, GPUPtr saved, GPUPtr mapped,
-                       unsigned int frequencyCount, unsigned int matrixCount, unsigned int crossCount);
+    void MtbdRatesRead(GPUPtr frequencies, GPUPtr matrices, GPUPtr saved, GPUPtr mapped,
+                       unsigned int frequencyCount, unsigned int matrixCount, unsigned int crossCount,
+                       unsigned int frequencyOffset, unsigned int migrationOffset, unsigned int crossOffset);
 
-    void MtbdRatesSame(GPUPtr frequencies, GPUPtr migration, GPUPtr crossBirth, GPUPtr saved, GPUPtr flag,
-                       unsigned int frequencyCount, unsigned int matrixCount, unsigned int crossCount, unsigned int d,
-                       unsigned int matrixStride);
+    void MtbdRatesSame(GPUPtr frequencies, GPUPtr matrices, GPUPtr saved, GPUPtr flag,
+                       unsigned int frequencyCount, unsigned int matrixCount, unsigned int crossCount,
+                       unsigned int frequencyOffset, unsigned int migrationOffset, unsigned int crossOffset,
+                       unsigned int d, unsigned int matrixStride);
 
     void MtbdForwardSteps(GPUPtr partials, GPUPtr density, GPUPtr top, GPUPtr scale, GPUPtr branchX, GPUPtr tableF,
                           GPUPtr tableG, GPUPtr opInts, GPUPtr opReals, GPUPtr opCoef, GPUPtr epoch, GPUPtr blockLast,

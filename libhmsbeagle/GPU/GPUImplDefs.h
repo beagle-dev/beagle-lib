@@ -61,11 +61,10 @@ enum BeagleDeviceImplementationCodes {
 
 #define BEAGLE_CACHED_MATRICES_COUNT 3 // max number of matrices that can be cached for a single memcpy to device operation
 
-#ifdef CUDA
+#if defined(CUDA) || defined(FW_OPENCL)
 #define MTBD_KERNEL_OFFSET_LIMIT ((size_t) 2147483647)
 #define BEAGLE_MTBD_STAGE_FIRST 64
 #define BEAGLE_MTBD_STAGE_KERNEL_LIMIT ((size_t) 4 << 20)
-#define MTBD_MAX_PADDED_STATE_COUNT 80
 #define MTBD_PASS_OP_INTS        20
 #define MTBD_PASS_OP_REALS       24
 #define MTBD_PASS_STEP_INTS      6
@@ -81,6 +80,15 @@ enum BeagleDeviceImplementationCodes {
 #define MTBD_EPOCH_LENGTH(d)     (5 * (d) + 4 * (d) * (d))
 #define MTBD_CELL_WORK_SLOTS     18
 #define MTBD_CELL_POWERS(s)      (7 + 2 * (s))
+#ifdef FW_OPENCL
+#define MTBD_MAX_PADDED_STATE_COUNT 64
+#define MTBD_MAX_TILE_EDGE       16
+#else
+#define MTBD_MAX_PADDED_STATE_COUNT 80
+#define MTBD_MAX_TILE_EDGE       32
+#endif
+#define MTBD_MAX_BLOCK_SIZE      (MTBD_MAX_TILE_EDGE * MTBD_MAX_TILE_EDGE)
+#define MTBD_REVERSE_THREADS(d, threads) ((d) > 8 && (d) < 16 ? ((threads) + 15) / 16 * 16 : (threads))
 #endif
 
 /* Definition of REAL can be switched between 'double' and 'float' */

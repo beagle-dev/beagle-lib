@@ -31,7 +31,7 @@
 #include "libhmsbeagle/GPU/GPUImplDefs.h"
 #include "libhmsbeagle/GPU/GPUInterface.h"
 #include "libhmsbeagle/GPU/KernelLauncher.h"
-#ifdef CUDA
+#if defined(CUDA) || defined(FW_OPENCL)
 #include "libhmsbeagle/MtbdDefinitions.h"
 #endif
 
@@ -57,7 +57,7 @@ namespace gpu {
 	namespace opencl {
 #endif
 
-#ifdef CUDA
+#if defined(CUDA) || defined(FW_OPENCL)
 struct MtbdKernelRates {
     int d;
     int ld;
@@ -522,7 +522,7 @@ private:
 	long kForwardGraphRebuildCount;
 	long kForwardGraphFallbackCount;
 
-#ifdef CUDA
+#if defined(CUDA) || defined(FW_OPENCL)
     struct MtbdOperationRecord {
         int kind = BEAGLE_MTBD_NODE_TIP;
         int node = -1;
@@ -1552,7 +1552,7 @@ private:
 						  int totalCount,
 						  double *outCrossProducts);
 
-#ifdef CUDA
+#if defined(CUDA) || defined(FW_OPENCL)
     int updateMtbdExtinction(const MtbdExtinctionGrid* grid,
                              const double* pieceAges,
                              const int* pieceSteps,
@@ -1582,7 +1582,7 @@ private:
 
     void freeMtbdBuffers();
 
-#ifdef CUDA
+#if defined(CUDA) || defined(FW_OPENCL)
     void dropMtbdPasses();
 
     void dropMtbdTable();

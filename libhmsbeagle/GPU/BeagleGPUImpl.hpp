@@ -400,7 +400,7 @@ namespace gpu {
     kDebugAllocationCount = 0;
 #endif
 
-#ifdef CUDA
+#if defined(CUDA) || defined(FW_OPENCL)
     kMtbdAllocated = false;
     dMtbdDensity = dMtbdTop = dMtbdAdjoint = dMtbdLogNorm = dMtbdScale = (GPUPtr)NULL;
     dMtbdTableF = dMtbdTableG = dMtbdTableFBar = dMtbdTableGBar = (GPUPtr)NULL;
@@ -6131,7 +6131,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::accumulateBastaPartialsGrad(const int *op
     return BEAGLE_ERROR_NO_IMPLEMENTATION;
 }
 
-#ifdef CUDA
+#if defined(CUDA) || defined(FW_OPENCL)
 
 BEAGLE_MTBD_FP_BEGIN
 
@@ -6549,7 +6549,12 @@ void BeagleGPUImpl<BEAGLE_GPU_GENERIC>::freeMtbdBuffers() {
     kMtbdReverseSourcesBytes = kMtbdReverseGradientsBytes = kMtbdReverseYBarBytes = kMtbdReverseXBytes = 0;
     kMtbdReverseGatheredBytes = kMtbdReverseSlotsBytes = kMtbdReverseStemsBytes = kMtbdReversePlanIntsBytes = 0;
     kMtbdReversePlanRealsBytes = 0;
+#ifdef FW_OPENCL
+    if (hMtbdStage != NULL) gpu->FreeHostMemory(hMtbdStage);
+    if (dMtbdStage != (GPUPtr) NULL) gpu->FreeMemory(dMtbdStage);
+#else
     if (hMtbdStage != NULL) gpu->FreePinnedHostMemory(hMtbdStage);
+#endif
     hMtbdStage = NULL;
     dMtbdStage = (GPUPtr) NULL;
     kMtbdStageBytes = kMtbdStageUsed = 0;
@@ -6577,12 +6582,23 @@ bool BeagleGPUImpl<BEAGLE_GPU_GENERIC>::ensureMtbdStage(size_t bytes) {
     if (kMtbdStageHeld) return false;
     synchronizeMtbdStage();
     if (kMtbdStageUsed + bytes > kMtbdStageBytes) {
+#ifdef FW_OPENCL
+        int flag;
+        gpu->MemcpyDeviceToHost(&flag, dMtbdStage, sizeof(int));
+        gpu->FreeHostMemory(hMtbdStage);
+        gpu->FreeMemory(dMtbdStage);
+        kMtbdStageBytes = 2 * (kMtbdStageUsed + bytes);
+        hMtbdStage = gpu->MallocHost(kMtbdStageBytes);
+        dMtbdStage = gpu->AllocateMemory(kMtbdStageBytes);
+        gpu->MemcpyHostToDevice(dMtbdStage, &flag, sizeof(int));
+#else
         const int flag = *static_cast<int*>(hMtbdStage);
         gpu->FreePinnedHostMemory(hMtbdStage);
         kMtbdStageBytes = 2 * (kMtbdStageUsed + bytes);
         hMtbdStage = gpu->AllocatePinnedHostMemory(kMtbdStageBytes, false, true);
         dMtbdStage = gpu->GetDeviceHostPointer(hMtbdStage);
         *static_cast<int*>(hMtbdStage) = flag;
+#endif
     }
     return true;
 }
@@ -6590,6 +6606,9 @@ bool BeagleGPUImpl<BEAGLE_GPU_GENERIC>::ensureMtbdStage(size_t bytes) {
 BEAGLE_GPU_TEMPLATE
 void BeagleGPUImpl<BEAGLE_GPU_GENERIC>::uploadMtbdStaged(GPUPtr dst, const void* src, size_t bytes) {
     if (bytes == 0) return;
+#ifdef FW_OPENCL
+    gpu->MemcpyHostToDevice(dst, src, bytes);
+#else
     const size_t whole = calcMtbdAlignedBytes(bytes);
     if (!ensureMtbdStage(whole)) {
         gpu->MemcpyHostToDevice(dst, src, bytes);
@@ -6606,6 +6625,7 @@ void BeagleGPUImpl<BEAGLE_GPU_GENERIC>::uploadMtbdStaged(GPUPtr dst, const void*
         kernels->MtbdCopy(dst, stagedView, (unsigned int) (whole / sizeof(double)));
         gpu->ReleaseSubPointer(stagedView, dMtbdStage);
     }
+#endif
 }
 
 BEAGLE_GPU_TEMPLATE
@@ -6628,9 +6648,13 @@ void* BeagleGPUImpl<BEAGLE_GPU_GENERIC>::downloadMtbdStaged(GPUPtr src, size_t b
     kMtbdStageUsed += whole;
     kMtbdStageHeld = true;
     if (bytes > 0) {
+#ifdef FW_OPENCL
+        gpu->MemcpyDeviceToHost(static_cast<char*>(hMtbdStage) + at, src, bytes);
+#else
         const GPUPtr stagedView = gpu->CreateSubPointer(dMtbdStage, at, whole);
         kernels->MtbdCopy(stagedView, src, (unsigned int) (whole / sizeof(double)));
         gpu->ReleaseSubPointer(stagedView, dMtbdStage);
+#endif
     }
     return static_cast<char*>(hMtbdStage) + at;
 }
@@ -6658,7 +6682,13 @@ void* BeagleGPUImpl<BEAGLE_GPU_GENERIC>::downloadMtbdStagedRows(GPUPtr src, cons
     std::memcpy(staged, offsets, sizeof(int) * (size_t) rowCount);
     const GPUPtr rowsView = gpu->CreateSubPointer(dMtbdStage, at + list, bytes);
     const GPUPtr listView = gpu->CreateSubPointer(dMtbdStage, at, list);
+#ifdef FW_OPENCL
+    gpu->MemcpyHostToDevice(listView, staged, sizeof(int) * (size_t) rowCount);
+#endif
     kernels->MtbdCopyList(rowsView, src, listView, (unsigned int) rowCount, (unsigned int) rowLength);
+#ifdef FW_OPENCL
+    gpu->MemcpyDeviceToHost(staged + list, rowsView, bytes);
+#endif
     gpu->ReleaseSubPointer(rowsView, dMtbdStage);
     gpu->ReleaseSubPointer(listView, dMtbdStage);
     return staged + list;
@@ -6737,10 +6767,14 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::readMtbdRates(const MtbdRateBuffers* rate
     ensureMtbdStage(bytes);
     const size_t at = kMtbdStageUsed;
     const GPUPtr stagedView = gpu->CreateSubPointer(dMtbdStage, at, bytes);
-    kernels->MtbdRatesRead(dFrequencies[rates->rateFrequencyBase], dMatrices[rates->migrationMatrixBase],
-                           dMatrices[clado ? rates->crossBirthMatrixBase : rates->migrationMatrixBase],
-                           dMtbdRatesSaved, stagedView,
-                           (unsigned int) frequencyCount, (unsigned int) matrixCount, (unsigned int) crossCount);
+    kernels->MtbdRatesRead(dFrequenciesOrigin, dMatricesOrigin, dMtbdRatesSaved, stagedView,
+                           (unsigned int) frequencyCount, (unsigned int) matrixCount, (unsigned int) crossCount,
+                           kFrequenciesOffset * rates->rateFrequencyBase, kIndexOffsetMat * rates->migrationMatrixBase,
+                           clado ? kIndexOffsetMat * rates->crossBirthMatrixBase : 0);
+#ifdef FW_OPENCL
+    gpu->MemcpyDeviceToHost(static_cast<char*>(hMtbdStage) + at, stagedView, bytes);
+    gpu->MemsetZero(dMtbdStage, sizeof(int));
+#endif
     gpu->ReleaseSubPointer(stagedView, dMtbdStage);
     synchronizeMtbdStage();
     *static_cast<int*>(hMtbdStage) = 0;
@@ -7004,19 +7038,26 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::checkMtbdRates(const MtbdRateBuffers* rat
     const bool clado = rates->cladogenetic == 1;
     const size_t frequencyCount = (size_t) (4 * rates->epochCount + 1) * kFrequenciesOffset;
     const size_t matrixCount = (size_t) rates->epochCount * kIndexOffsetMat;
-    kernels->MtbdRatesSame(dFrequencies[rates->rateFrequencyBase], dMatrices[rates->migrationMatrixBase],
-                           dMatrices[clado ? rates->crossBirthMatrixBase : rates->migrationMatrixBase],
-                           dMtbdRatesSaved, dMtbdStage, (unsigned int) frequencyCount, (unsigned int) matrixCount,
-                           (unsigned int) (clado ? matrixCount : 0), (unsigned int) kStateCount,
-                           (unsigned int) kIndexOffsetMat);
+    kernels->MtbdRatesSame(dFrequenciesOrigin, dMatricesOrigin, dMtbdRatesSaved, dMtbdStage,
+                           (unsigned int) frequencyCount, (unsigned int) matrixCount,
+                           (unsigned int) (clado ? matrixCount : 0),
+                           kFrequenciesOffset * rates->rateFrequencyBase, kIndexOffsetMat * rates->migrationMatrixBase,
+                           clado ? kIndexOffsetMat * rates->crossBirthMatrixBase : 0, (unsigned int) kStateCount,
+                           kIndexOffsetMat);
     return BEAGLE_SUCCESS;
 }
 
 BEAGLE_GPU_TEMPLATE
 int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::readMtbdRateFlag() {
     int* flag = static_cast<int*>(hMtbdStage);
+#ifdef FW_OPENCL
+    gpu->MemcpyDeviceToHost(flag, dMtbdStage, sizeof(int));
+#endif
     if (*flag == 0) return BEAGLE_SUCCESS;
     *flag = 0;
+#ifdef FW_OPENCL
+    gpu->MemsetZero(dMtbdStage, sizeof(int));
+#endif
     return BEAGLE_ERROR_OUT_OF_RANGE;
 }
 
@@ -7050,18 +7091,16 @@ BEAGLE_GPU_TEMPLATE
 void BeagleGPUImpl<BEAGLE_GPU_GENERIC>::copyMtbdPartials(const std::vector<int>& rows, double* values) {
     if (rows.empty()) return;
     const int d = kStateCount;
-    int lo = rows[0];
-    size_t from = hPartialsOffsets[lo], to = from;
+    size_t from = hPartialsOffsets[rows[0]], to = from;
     for (size_t k = 1; k < rows.size(); k++) {
         const size_t at = hPartialsOffsets[rows[k]];
-        if (at < from) {
-            from = at;
-            lo = rows[k];
-        }
+        if (at < from) from = at;
         if (at > to) to = at;
     }
     const size_t span = to + d - from;
-    const Real* staged = static_cast<const Real*>(downloadMtbdStaged(dPartials[lo], sizeof(Real) * span));
+    const GPUPtr rowsView = gpu->CreateSubPointer(dPartialsOrigin, sizeof(Real) * from, sizeof(Real) * span);
+    const Real* staged = static_cast<const Real*>(downloadMtbdStaged(rowsView, sizeof(Real) * span));
+    gpu->ReleaseSubPointer(rowsView, dPartialsOrigin);
     synchronizeMtbdStage();
     for (size_t k = 0; k < rows.size(); k++) {
         const Real* row = staged + (hPartialsOffsets[rows[k]] - from);
@@ -7276,7 +7315,10 @@ void BeagleGPUImpl<BEAGLE_GPU_GENERIC>::downloadMtbdFrequencies(const std::vecto
     hMtbdPriorList.resize(indices.size());
     for (size_t k = 0; k < indices.size(); k++) hMtbdPriorList[k] = indices[k] - lo;
     hMtbdPriorOut = out;
-    hMtbdPriorStaged = static_cast<const Real*>(downloadMtbdStaged(dFrequencies[lo], sizeof(Real) * span));
+    const GPUPtr priorsView = gpu->CreateSubPointer(dFrequenciesOrigin, sizeof(Real) * kFrequenciesOffset * lo,
+                                                    sizeof(Real) * span);
+    hMtbdPriorStaged = static_cast<const Real*>(downloadMtbdStaged(priorsView, sizeof(Real) * span));
+    gpu->ReleaseSubPointer(priorsView, dFrequenciesOrigin);
 }
 
 BEAGLE_GPU_TEMPLATE
@@ -7447,10 +7489,15 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::getMtbdPassWidth() {
     const int d = kStateCount;
     const int T = 2 * (hMtbdLayout.derivatives + 1);
     const int arrays = T + (kMtbdCladogenetic ? 5 : 2);
+#ifdef FW_OPENCL
+    int w = MTBD_MAX_BLOCK_SIZE / MTBD_REVERSE_THREADS(d, d * T);
+    if (w > 8) w = 8;
+#else
     const int passThreads = 480;
     int w = passThreads / (d * T);
     if (w > 8) w = 8;
     if (w < 2 && d * T <= 320) w = 2;
+#endif
     const int room = (MTBD_PASS_SHARED - 8) / (arrays * d);
     if (w > room) w = room;
     return w < 1 ? 1 : w;
@@ -7643,8 +7690,10 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::dispatchMtbdForward(
     const GPUPtr reals = dMtbdReversePlanReals;
     const GPUPtr order = gpu->CreateSubPointer(ints, sizeof(int) * orderAt, sizeof(int) * count);
     const GPUPtr chunks = gpu->CreateSubPointer(ints, sizeof(int) * chunksAt, sizeof(int) * hMtbdPassChunks.size());
-    const GPUPtr steps = gpu->CreateSubPointer(ints, sizeof(int) * stepsAt, sizeof(int) * hMtbdPassSteps.size());
-    const GPUPtr coef = gpu->CreateSubPointer(reals, sizeof(Real) * coefAt, sizeof(Real) * hMtbdOpCoef.size());
+    const GPUPtr steps = hMtbdPassSteps.empty() ? ints
+                         : gpu->CreateSubPointer(ints, sizeof(int) * stepsAt, sizeof(int) * hMtbdPassSteps.size());
+    const GPUPtr coef = hMtbdOpCoef.empty() ? reals
+                        : gpu->CreateSubPointer(reals, sizeof(Real) * coefAt, sizeof(Real) * hMtbdOpCoef.size());
     const bool scaling = kScaleBufferCount > 0 && !(kFlags & (BEAGLE_FLAG_SCALING_AUTO | BEAGLE_FLAG_SCALING_DYNAMIC));
     const GPUPtr scaleBuffers = scaling ? scalingFactorsOrigin() : dMtbdScale;
     const unsigned int levelStride = (unsigned int) ((size_t) kMtbdNodeCapacity * kStateCount * kStateCount);
@@ -7916,6 +7965,11 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::allocateMtbdBuffers(int extinctionPointCa
     if (plan->levelCount != levels || (plan->diagonalSlope != 0 && plan->diagonalSlope != 1)) {
         return BEAGLE_ERROR_OUT_OF_RANGE;
     }
+#ifdef FW_OPENCL
+    if (kDeviceCode != BEAGLE_OPENCL_DEVICE_NVIDA_GPU || 2 * levels * kStateCount > MTBD_MAX_BLOCK_SIZE) {
+        return BEAGLE_ERROR_NO_IMPLEMENTATION;
+    }
+#endif
     const long long nodes = tableNodeCapacity;
     if (plan->eigenIndexBase < 0 || plan->eigenIndexBase + nodes > kEigenDecompCount) return BEAGLE_ERROR_OUT_OF_RANGE;
     const long long start[4] = {plan->propagatorMatrixBase, plan->forwardProductMatrixBase,
@@ -7994,16 +8048,40 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::allocateMtbdBuffers(int extinctionPointCa
     if (stage < real * 3 * grid * d) stage = real * 3 * grid * d;
     const size_t stageMinimum = (size_t) 8 << 20;
     stage = 2 * stage > stageMinimum ? 2 * stage : stageMinimum;
+#ifdef FW_OPENCL
+    if (node * MTBD_CELL_WORK_SLOTS * dd > MTBD_KERNEL_OFFSET_LIMIT) {
+        return BEAGLE_ERROR_OUT_OF_MEMORY;
+    }
+#else
     size_t total = stage;
     for (size_t k = 0; k < fixedCount; k++) total += fixed[k].bytes;
     if (node * MTBD_CELL_WORK_SLOTS * dd > MTBD_KERNEL_OFFSET_LIMIT || total > gpu->GetAvailableMemory()) {
         return BEAGLE_ERROR_OUT_OF_MEMORY;
     }
+#endif
     for (size_t k = 0; k < fixedCount; k++) {
+#ifdef FW_OPENCL
+        *fixed[k].buffer = tryAllocate(calcMtbdAlignedBytes(fixed[k].bytes));
+        if (*fixed[k].buffer == (GPUPtr) NULL) {
+            freeMtbdBuffers();
+            return BEAGLE_ERROR_OUT_OF_MEMORY;
+        }
+#else
         *fixed[k].buffer = gpu->AllocateMemory(calcMtbdAlignedBytes(fixed[k].bytes));
+#endif
     }
+#ifdef FW_OPENCL
+    hMtbdStage = gpu->MallocHost(stage);
+    dMtbdStage = tryAllocate(stage);
+    if (hMtbdStage == NULL || dMtbdStage == (GPUPtr) NULL) {
+        freeMtbdBuffers();
+        return BEAGLE_ERROR_OUT_OF_MEMORY;
+    }
+    gpu->MemsetZero(dMtbdStage, sizeof(int));
+#else
     hMtbdStage = gpu->AllocatePinnedHostMemory(stage, false, true);
     dMtbdStage = gpu->GetDeviceHostPointer(hMtbdStage);
+#endif
     kMtbdStageBytes = stage;
     kMtbdStageUsed = BEAGLE_MTBD_STAGE_FIRST;
     kMtbdStageHeld = false;
@@ -8973,11 +9051,14 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::reverseMtbdPartials(const int* operations
     const GPUPtr planReals = dMtbdReversePlanReals;
     const GPUPtr opEntries = gpu->CreateSubPointer(ints, sizeof(int) * partAt[0], sizeof(int) * parts[0]->size());
     const GPUPtr entries = gpu->CreateSubPointer(ints, sizeof(int) * partAt[1], sizeof(int) * parts[1]->size());
-    const GPUPtr segments = gpu->CreateSubPointer(ints, sizeof(int) * partAt[2], sizeof(int) * parts[2]->size());
-    const GPUPtr segmentOps = gpu->CreateSubPointer(ints, sizeof(int) * partAt[3], sizeof(int) * parts[3]->size());
+    const GPUPtr segments = parts[2]->empty() ? ints
+                            : gpu->CreateSubPointer(ints, sizeof(int) * partAt[2], sizeof(int) * parts[2]->size());
+    const GPUPtr segmentOps = parts[3]->empty() ? ints
+                              : gpu->CreateSubPointer(ints, sizeof(int) * partAt[3], sizeof(int) * parts[3]->size());
     const GPUPtr treeInts = gpu->CreateSubPointer(ints, sizeof(int) * partAt[4], sizeof(int) * parts[4]->size());
     const GPUPtr priorOffsets = gpu->CreateSubPointer(ints, sizeof(int) * partAt[5], sizeof(int) * parts[5]->size());
-    const GPUPtr branches = gpu->CreateSubPointer(ints, sizeof(int) * partAt[6], sizeof(int) * parts[6]->size());
+    const GPUPtr branches = parts[6]->empty() ? ints
+                            : gpu->CreateSubPointer(ints, sizeof(int) * partAt[6], sizeof(int) * parts[6]->size());
     const GPUPtr scheduleParent = kMtbdRevOwnSchedule ? ints : planInts;
     const size_t orderAt = sizeof(int) * (kMtbdRevOwnSchedule ? partAt[8] : kMtbdPlanOrderAt);
     const size_t chunksAt = sizeof(int) * (kMtbdRevOwnSchedule ? partAt[9] : kMtbdPlanChunksAt);
@@ -8986,10 +9067,12 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::reverseMtbdPartials(const int* operations
                                               ? sizeof(int) * parts[8]->size() : kMtbdReversePlanIntsBytes - orderAt);
     const GPUPtr chunks = gpu->CreateSubPointer(scheduleParent, chunksAt, kMtbdRevOwnSchedule
                                                ? sizeof(int) * parts[9]->size() : kMtbdReversePlanIntsBytes - chunksAt);
-    const GPUPtr steps = gpu->CreateSubPointer(scheduleParent, stepsAt, kMtbdRevOwnSchedule
-                                              ? sizeof(int) * parts[10]->size() : kMtbdReversePlanIntsBytes - stepsAt);
-    const GPUPtr stemWeights = gpu->CreateSubPointer(dMtbdReverseValues, real * hMtbdRevValues.size(),
-                                                     real * hMtbdRevWeights.size());
+    const size_t stepsBytes = kMtbdRevOwnSchedule ? sizeof(int) * parts[10]->size()
+                                                  : kMtbdReversePlanIntsBytes - stepsAt;
+    const GPUPtr steps = stepsBytes == 0 ? scheduleParent : gpu->CreateSubPointer(scheduleParent, stepsAt, stepsBytes);
+    const GPUPtr stemWeights = hMtbdRevWeights.empty() ? dMtbdReverseValues
+                               : gpu->CreateSubPointer(dMtbdReverseValues, real * hMtbdRevValues.size(),
+                                                       real * hMtbdRevWeights.size());
 
     const unsigned int levelStride = (unsigned int) ((size_t) kMtbdNodeCapacity * d * d);
     for (size_t s = 0; s + 3 < hMtbdRevLaunches.size(); s += 4) {
@@ -9120,8 +9203,13 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::gatherMtbdDeposits(int matrixAdjointBuffe
         hMtbdGatherSent = hMtbdGatherPlan;
     }
     if (kMtbdGatherFirst) {
+#ifdef FW_OPENCL
+        kernels->ResetFactorsDynamicScalingByPartition(dMtbdTableFBar, 0, (int) tableEnd);
+        kernels->ResetFactorsDynamicScalingByPartition(dMtbdTableGBar, 0, (int) tableEnd);
+#else
         gpu->MemsetZeroAsync(dMtbdTableFBar, sizeof(Real) * tableEnd);
         gpu->MemsetZeroAsync(dMtbdTableGBar, sizeof(Real) * tableEnd);
+#endif
         kMtbdGatherFirst = false;
     }
     if (used == 0) return BEAGLE_SUCCESS;
@@ -9765,6 +9853,9 @@ void BeagleGPUImpl<BEAGLE_GPU_GENERIC>::uploadMtbdTableInputs(const MtbdTableLay
         if (k != 1) ends[end++] = (unsigned int) (used / real);
     }
     const GPUPtr stagedView = gpu->CreateSubPointer(dMtbdStage, at, total);
+#ifdef FW_OPENCL
+    gpu->MemcpyHostToDevice(stagedView, staged, total);
+#endif
     kernels->MtbdTableUpload(stagedView, dMtbdEpoch, dMtbdEGrid, dMtbdEPieces, dMtbdAges,
                              dMtbdBlockH, dMtbdNodeInfo, dMtbdBlocks, dMtbdCellBlock, dMtbdBlockLast, ends);
     gpu->ReleaseSubPointer(stagedView, dMtbdStage);
@@ -9884,7 +9975,7 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::prepareMtbdSink() {
             gaussAt = gaussEnd;
         }
         const int sinkSlots = 8;
-        kMtbdSinkSlots = std::min(sinkSlots, 1024 / d);
+        kMtbdSinkSlots = std::min(sinkSlots, MTBD_MAX_BLOCK_SIZE / d);
     } else {
         const int sinkOwnerReads = 8;
         const int sinkOwners = 4096;
@@ -10402,6 +10493,9 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::sweepMtbdCostate(double* rateGradient) {
     const GPUPtr stagedView = gpu->CreateSubPointer(dMtbdStage, at, bytes);
     kernels->MtbdCostateTotals(dMtbdCostateSums, dMtbdCostateSegments, stagedView,
                                (unsigned int) segments, (unsigned int) entries, (unsigned int) epochs);
+#ifdef FW_OPENCL
+    gpu->MemcpyDeviceToHost(static_cast<char*>(hMtbdStage) + at, stagedView, bytes);
+#endif
     gpu->ReleaseSubPointer(stagedView, dMtbdStage);
     synchronizeMtbdStage();
     const Real* totals = reinterpret_cast<const Real*>(static_cast<const char*>(hMtbdStage) + at);

@@ -4959,8 +4959,11 @@ KW_GLOBAL_KERNEL void kernelForwardCoalescentSlab(
 
 
 
-#if defined(CUDA) && defined(DOUBLE_PRECISION) && PADDED_STATE_COUNT <= MTBD_MAX_PADDED_STATE_COUNT
+#if (defined(CUDA) || (defined(FW_OPENCL) && defined(cl_nv_pragma_unroll))) && defined(DOUBLE_PRECISION) && \
+    PADDED_STATE_COUNT <= MTBD_MAX_PADDED_STATE_COUNT
 
+#ifdef CUDA
+#define MTBD_CONSTANT          static const
 #if PADDED_STATE_COUNT > 16
 #define MTBD_BOUNDS_TILE       __launch_bounds__(1024, 1)
 #define MTBD_BOUNDS_NODES_GRAD __launch_bounds__(784, 1)
@@ -4972,6 +4975,13 @@ KW_GLOBAL_KERNEL void kernelForwardCoalescentSlab(
 #if 8 * PADDED_STATE_COUNT > 256
 #define MTBD_BOUNDS_DEPOSIT    __launch_bounds__(8 * PADDED_STATE_COUNT, 1)
 #else
+#define MTBD_BOUNDS_DEPOSIT
+#endif
+#else
+#define MTBD_CONSTANT          __constant
+#define MTBD_BOUNDS_TILE
+#define MTBD_BOUNDS_NODES_GRAD
+#define MTBD_BOUNDS_PASS
 #define MTBD_BOUNDS_DEPOSIT
 #endif
 
@@ -5237,31 +5247,35 @@ KW_GLOBAL_KERNEL void kernelMtbdCopyList(KW_GLOBAL_VAR REAL* KW_RESTRICT dst,
 }
 
 KW_GLOBAL_KERNEL void kernelMtbdRatesRead(KW_GLOBAL_VAR REAL* KW_RESTRICT frequencies,
-                                          KW_GLOBAL_VAR REAL* KW_RESTRICT migration,
-                                          KW_GLOBAL_VAR REAL* KW_RESTRICT crossBirth,
+                                          KW_GLOBAL_VAR REAL* KW_RESTRICT matrices,
                                           KW_GLOBAL_VAR REAL* KW_RESTRICT saved,
                                           KW_GLOBAL_VAR REAL* KW_RESTRICT mapped,
                                           int frequencyCount,
                                           int matrixCount,
-                                          int crossCount) {
+                                          int crossCount,
+                                          int frequencyOffset,
+                                          int migrationOffset,
+                                          int crossOffset) {
     const int at = KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0;
     const int matrixAt = at - frequencyCount;
     const int crossAt = matrixAt - matrixCount;
     if (crossAt >= crossCount) return;
-    const REAL value = at < frequencyCount ? frequencies[at]
-                       : (matrixAt < matrixCount ? migration[matrixAt] : crossBirth[crossAt]);
+    const REAL value = at < frequencyCount ? frequencies[frequencyOffset + at]
+                       : matrices[matrixAt < matrixCount ? migrationOffset + matrixAt : crossOffset + crossAt];
     saved[at] = value;
     mapped[at] = value;
 }
 
 KW_GLOBAL_KERNEL void kernelMtbdRatesSame(KW_GLOBAL_VAR REAL* KW_RESTRICT frequencies,
-                                          KW_GLOBAL_VAR REAL* KW_RESTRICT migration,
-                                          KW_GLOBAL_VAR REAL* KW_RESTRICT crossBirth,
+                                          KW_GLOBAL_VAR REAL* KW_RESTRICT matrices,
                                           KW_GLOBAL_VAR REAL* KW_RESTRICT saved,
                                           KW_GLOBAL_VAR int* KW_RESTRICT flag,
                                           int frequencyCount,
                                           int matrixCount,
                                           int crossCount,
+                                          int frequencyOffset,
+                                          int migrationOffset,
+                                          int crossOffset,
                                           int d,
                                           int matrixStride) {
     const int at = KW_GROUP_ID_0 * KW_LOCAL_SIZE_0 + KW_LOCAL_ID_0;
@@ -5271,21 +5285,21 @@ KW_GLOBAL_KERNEL void kernelMtbdRatesSame(KW_GLOBAL_VAR REAL* KW_RESTRICT freque
     KW_GLOBAL_VAR REAL* value;
     int used;
     if (at < frequencyCount) {
-        value = frequencies + at;
+        value = frequencies + frequencyOffset + at;
         used = at % PADDED_STATE_COUNT < d;
     } else {
         const int inMatrix = (matrixAt < matrixCount ? matrixAt : crossAt) % matrixStride;
         const int i = inMatrix / PADDED_STATE_COUNT;
         const int j = inMatrix - i * PADDED_STATE_COUNT;
-        value = matrixAt < matrixCount ? migration + matrixAt : crossBirth + crossAt;
+        value = matrices + (matrixAt < matrixCount ? migrationOffset + matrixAt : crossOffset + crossAt);
         used = i < d && j < d && i != j;
     }
-    KW_GLOBAL_VAR const long long* bits = (KW_GLOBAL_VAR const long long*) value;
-    KW_GLOBAL_VAR const long long* kept = (KW_GLOBAL_VAR const long long*) (saved + at);
-    if (used && *bits != *kept) flag[0] = 1;
+    KW_GLOBAL_VAR const int* bits = (KW_GLOBAL_VAR const int*) value;
+    KW_GLOBAL_VAR const int* kept = (KW_GLOBAL_VAR const int*) (saved + at);
+    if (used && (bits[0] != kept[0] || bits[1] != kept[1])) flag[0] = 1;
 }
 
-#if PADDED_STATE_COUNT <= 16
+#if PADDED_STATE_COUNT <= 16 || MTBD_MAX_TILE_EDGE <= 16
     #define MTBD_TILE_SHARED 384
 #else
     #define MTBD_TILE_SHARED 1056
@@ -6040,7 +6054,7 @@ kernelMtbdCellExponents(KW_GLOBAL_VAR REAL* KW_RESTRICT epoch,
     }
     if (KW_GROUP_ID_0 * KW_LOCAL_SIZE_2 >= cellCount) return;
     enum { AL1, AL2, AL3, AB, BA, MR, MP, MQ, A0, A1 };
-    static const int steps[] = {
+    MTBD_CONSTANT int steps[] = {
         MTBD_TABLE_STEP(AB, AL1, AL2), MTBD_TABLE_STEP(BA, AL2, AL1),
         MTBD_TABLE_STEP(AB, AL1, MR), MTBD_TABLE_STEP(BA, MR, AL1),
         MTBD_TABLE_STEP(AB, MP, MQ), MTBD_TABLE_STEP(BA, MQ, MP),
@@ -6115,10 +6129,10 @@ kernelMtbdCellExponents(KW_GLOBAL_VAR REAL* KW_RESTRICT epoch,
         } else {
             KW_GLOBAL_VAR REAL* out = omega + index * dd;
             const REAL h = blockH[block];
-            const REAL half = 0.5 * h;
+            const REAL halfH = 0.5 * h;
             const REAL kappa = MTBD_ROOT_3 * h * h / 12.0;
             MTBD_TILE_ELEMENTS(at) {
-                out[at] = half * (gauss[A0 * dd + at] + gauss[A1 * dd + at])
+                out[at] = halfH * (gauss[A0 * dd + at] + gauss[A1 * dd + at])
                           + kappa * (MTBD_TABLE_SLOT(AB) - MTBD_TABLE_SLOT(BA));
             }
         }
@@ -6146,7 +6160,7 @@ kernelMtbdCellExponentials(KW_GLOBAL_VAR REAL* KW_RESTRICT omega,
     if (cell >= cellCount) return;
     const int dd = d * d;
     enum { BC2, BT2, EVEN, S, XS, Y, Y2, Y3, Y4, P1C, P1T, ODD, X };
-    static const int steps[] = {
+    MTBD_CONSTANT int steps[] = {
         MTBD_TABLE_STEP(Y, X, X), MTBD_TABLE_STEP(Y2, Y, Y), MTBD_TABLE_STEP(Y3, Y2, Y), MTBD_TABLE_STEP(Y4, Y2, Y2),
         MTBD_TABLE_STEP(P1C, BC2, Y4), MTBD_TABLE_STEP(P1T, BT2, Y4),
         MTBD_TABLE_STEP(EVEN, P1C, Y4), MTBD_TABLE_STEP(ODD, P1T, Y4),
@@ -6537,7 +6551,7 @@ kernelMtbdTableChainGrad(KW_GLOBAL_VAR REAL* KW_RESTRICT m,
     const int stride = MTBD_SWEEP_SLOTS * dd;
     const int first = blocks[3 * KW_GROUP_ID_0];
     const int cells = blocks[3 * KW_GROUP_ID_0 + 1];
-#if PADDED_STATE_COUNT <= 32
+#if PADDED_STATE_COUNT <= MTBD_MAX_TILE_EDGE
     KW_LOCAL_MEM REAL sF[MTBD_TILE_SHARED];
     KW_LOCAL_MEM REAL sG[MTBD_TILE_SHARED];
     const int pitch = (T & (T - 1)) != 0 ? T : T + 1;
@@ -6642,7 +6656,7 @@ kernelMtbdCellExponentialsGrad(KW_GLOBAL_VAR REAL* KW_RESTRICT omega,
     const int ty = KW_LOCAL_ID_1;
     const int dd = d * d;
     enum { CB, SB, XB, TB, P1CB, P1TB, Y4B, BC2B, BT2B, YB, Y2B, Y3B, U, V, Q, BC2, BT2, XS, Y, Y2, Y3, Y4, P1C, P1T, ODD, X };
-    static const int steps[] = {
+    MTBD_CONSTANT int steps[] = {
         MTBD_CA_STEP(2, XB, SB, ODD), MTBD_CA_STEP(1, TB, X, SB), MTBD_CA_STEP(2, P1CB, CB, Y4), MTBD_CA_STEP(1, Y4B, P1C, CB),
         MTBD_CA_STEP(2, BC2B, P1CB, Y4), MTBD_CA_STEP(1, U, BC2, P1CB), MTBD_CA_STEP(2, P1TB, TB, Y4), MTBD_CA_STEP(1, V, P1T, TB),
         MTBD_CA_STEP(2, BT2B, P1TB, Y4), MTBD_CA_STEP(1, Q, BT2, P1TB),
@@ -6766,7 +6780,7 @@ kernelMtbdMagnusGrad(KW_GLOBAL_VAR REAL* KW_RESTRICT gaussA,
     const REAL over60 = 1.0 / 60.0;
     const REAL over240 = 1.0 / 240.0;
     enum { U, V, W, Z, AL1, AL2, AL3, R, P, Q, AL1B, AL2B, AL3B, CB, BAR, A0, A1 };
-    static const int steps[] = {
+    MTBD_CONSTANT int steps[] = {
         MTBD_CA_STEP(0, U, AL1, AL2), MTBD_CA_STEP(0, V, AL2, AL1),
         MTBD_CA_STEP(0, U, AL1, R), MTBD_CA_STEP(0, V, R, AL1),
         MTBD_CA_STEP(2, U, BAR, Q), MTBD_CA_STEP(1, V, Q, BAR), MTBD_CA_STEP(1, W, P, BAR), MTBD_CA_STEP(2, Z, BAR, P),
@@ -6834,10 +6848,10 @@ kernelMtbdMagnusGrad(KW_GLOBAL_VAR REAL* KW_RESTRICT gaussA,
     }
     KW_GLOBAL_VAR REAL* out = gaussBar + cell * points * dd;
     if (points == 2) {
-        const REAL half = 0.5 * h;
+        const REAL halfH = 0.5 * h;
         const REAL kappa = MTBD_ROOT_3 * h * h / 12.0;
         MTBD_TILE_ELEMENTS(at) {
-            const REAL linear = half * bar[at];
+            const REAL linear = halfH * bar[at];
             out[at] = linear + kappa * (MTBD_TABLE_SLOT(W) - MTBD_TABLE_SLOT(Z));
             out[dd + at] = linear + kappa * (MTBD_TABLE_SLOT(U) - MTBD_TABLE_SLOT(V));
         }
@@ -7239,7 +7253,7 @@ KW_GLOBAL_KERNEL void kernelMtbdCostateSegments(KW_GLOBAL_VAR REAL* KW_RESTRICT 
     const int count = segments[4 * segment + 1];
     KW_GLOBAL_VAR REAL* a0 = epoch + segments[4 * segment + 2] * MTBD_EPOCH_LENGTH(d) + 5 * d + 2 * d * d;
     KW_GLOBAL_VAR REAL* r = a0 + d * d;
-    REAL* u = sU + KW_LOCAL_ID_1 * (d | 1);
+    KW_LOCAL_VAR REAL* u = sU + KW_LOCAL_ID_1 * (d | 1);
     const int copies = KW_LOCAL_SIZE_1 * (d | 1);
     int at = 0;
     REAL y = column == i ? (REAL) 1.0 : (REAL) 0.0;
@@ -7250,18 +7264,18 @@ KW_GLOBAL_KERNEL void kernelMtbdCostateSegments(KW_GLOBAL_VAR REAL* KW_RESTRICT 
         KW_LOCAL_FENCE;
         const REAL h = stepH[step];
         if (h > (REAL) 0.0) {
-            const REAL half = 0.5 * h;
+            const REAL halfH = 0.5 * h;
             KW_GLOBAL_VAR REAL* e = stepE + 3 * step * d;
             KW_GLOBAL_VAR REAL* diagonal = stepShift + 3 * step * d + i;
             REAL k = mtbdCostateProduct(a0, r, e, u + at, diagonal[0], d, i, cladogenetic);
             REAL sum = k;
             at = copies - at;
-            u[at + i] = y + half * k;
+            u[at + i] = y + halfH * k;
             KW_LOCAL_FENCE;
             k = mtbdCostateProduct(a0, r, e + d, u + at, diagonal[d], d, i, cladogenetic);
             sum += 2.0 * k;
             at = copies - at;
-            u[at + i] = y + half * k;
+            u[at + i] = y + halfH * k;
             KW_LOCAL_FENCE;
             k = mtbdCostateProduct(a0, r, e + d, u + at, diagonal[d], d, i, cladogenetic);
             sum += 2.0 * k;
@@ -7287,7 +7301,7 @@ KW_GLOBAL_KERNEL void kernelMtbdCostateMerge(KW_GLOBAL_VAR REAL* KW_RESTRICT q,
     if (column > d) return;
     const int first = KW_GROUP_ID_0 * groupSize;
     const int end = first + groupSize < segmentCount ? first + groupSize : segmentCount;
-    REAL* p = sP + KW_LOCAL_ID_1 * (d | 1);
+    KW_LOCAL_VAR REAL* p = sP + KW_LOCAL_ID_1 * (d | 1);
     const int copies = KW_LOCAL_SIZE_1 * (d | 1);
     int at = 0;
     p[i] = column == i ? (REAL) 1.0 : (REAL) 0.0;
@@ -7379,21 +7393,21 @@ KW_GLOBAL_KERNEL void kernelMtbdCostateStages(KW_GLOBAL_VAR REAL* KW_RESTRICT st
         if (step == top && topRow >= 0) slopeSources[topRow * d + i] = (REAL) 0.0;
         const REAL h = stepH[step];
         if (h > (REAL) 0.0) {
-            const REAL half = 0.5 * h;
+            const REAL halfH = 0.5 * h;
             const REAL sixth = (1.0 / 6.0) * h;
             KW_GLOBAL_VAR REAL* e = stepE + 3 * step * d;
             KW_GLOBAL_VAR REAL* diagonal = stepShift + 3 * step * d + i;
             FMA(sixth, state, z0);
             REAL k = mtbdCostateProduct(a0, r, e, sU + at, diagonal[0], d, i, cladogenetic);
             REAL sum = k;
-            REAL stage = state + half * k;
+            REAL stage = state + halfH * k;
             z1 = stage;
             at = PADDED_STATE_COUNT - at;
             sU[at + i] = stage;
             KW_LOCAL_FENCE;
             k = mtbdCostateProduct(a0, r, e + d, sU + at, diagonal[d], d, i, cladogenetic);
             sum += 2.0 * k;
-            stage = state + half * k;
+            stage = state + halfH * k;
             z1 = 2.0 * sixth * (z1 + stage);
             at = PADDED_STATE_COUNT - at;
             sU[at + i] = stage;
@@ -7495,6 +7509,7 @@ KW_GLOBAL_KERNEL void kernelMtbdCostateTotals(KW_GLOBAL_VAR REAL* KW_RESTRICT su
 #undef MTBD_BOUNDS_NODES_GRAD
 #undef MTBD_BOUNDS_PASS
 #undef MTBD_BOUNDS_DEPOSIT
+#undef MTBD_CONSTANT
 #undef MTBD_TILE_SHARED
 #undef MTBD_POLY_C0
 #undef MTBD_POLY_C1
