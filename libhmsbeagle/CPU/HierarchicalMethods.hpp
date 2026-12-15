@@ -1155,6 +1155,16 @@ void hierarchicalSweep(const HierarchicalSlot<REALTYPE>& slot,
     }
 }
 
+template <typename REALTYPE>
+static inline REALTYPE* hierarchicalGroupScratch(size_t size) {
+    static thread_local std::vector<REALTYPE> scratch;
+    const size_t line = 64 / sizeof(REALTYPE);
+    if (scratch.size() < size + line)
+        scratch.resize(size + line);
+    const size_t past = (size_t) (reinterpret_cast<uintptr_t>(scratch.data()) % 64) / sizeof(REALTYPE);
+    return scratch.data() + (past == 0 ? 0 : line - past);
+}
+
 template <typename REALTYPE, typename Source>
 static inline void hierarchicalGroupW(const HierarchicalOps& ops, int S, const REALTYPE* pi, const Source& source,
                                       int k, REALTYPE* __restrict__ W, int G, int n) {
@@ -1220,9 +1230,10 @@ void hierarchicalGroupSweepPair(const HierarchicalSlot<REALTYPE>& slot1,
                                 int G,
                                 int k0,
                                 int k1) {
-    alignas(64) REALTYPE W[kHierarchicalGroupScratchBytes / sizeof(REALTYPE)];
-    alignas(64) REALTYPE V1[kHierarchicalGroupScratchBytes / sizeof(REALTYPE)];
-    alignas(64) REALTYPE V2[kHierarchicalGroupScratchBytes / sizeof(REALTYPE)];
+    const size_t scratch = (size_t) (S - 1) * G;
+    REALTYPE* W = hierarchicalGroupScratch<REALTYPE>(3 * scratch);
+    REALTYPE* V1 = W + scratch;
+    REALTYPE* V2 = V1 + scratch;
     alignas(64) REALTYPE inv[kHierarchicalGroupMaxLanes];
     const int blockLength = hierarchicalBlockLength(S);
     const REALTYPE* H1 = slot1.values.data() + (size_t) category * blockLength;
@@ -1258,8 +1269,9 @@ void hierarchicalGroupSweepSingle(const HierarchicalSlot<REALTYPE>& slot,
                                   int G,
                                   int k0,
                                   int k1) {
-    alignas(64) REALTYPE W[kHierarchicalGroupScratchBytes / sizeof(REALTYPE)];
-    alignas(64) REALTYPE V[kHierarchicalGroupScratchBytes / sizeof(REALTYPE)];
+    const size_t scratch = (size_t) (S - 1) * G;
+    REALTYPE* W = hierarchicalGroupScratch<REALTYPE>(2 * scratch);
+    REALTYPE* V = W + scratch;
     alignas(64) REALTYPE inv[kHierarchicalGroupMaxLanes];
     const int blockLength = hierarchicalBlockLength(S);
     const REALTYPE* H = slot.values.data() + (size_t) category * blockLength;
@@ -1292,8 +1304,9 @@ void hierarchicalGroupSweepColumn(const HierarchicalSlot<REALTYPE>& slot,
                                   int G,
                                   int k0,
                                   int k1) {
-    alignas(64) REALTYPE W[kHierarchicalGroupScratchBytes / sizeof(REALTYPE)];
-    alignas(64) REALTYPE V[kHierarchicalGroupScratchBytes / sizeof(REALTYPE)];
+    const size_t scratch = (size_t) (S - 1) * G;
+    REALTYPE* W = hierarchicalGroupScratch<REALTYPE>(2 * scratch);
+    REALTYPE* V = W + scratch;
     alignas(64) REALTYPE inv[kHierarchicalGroupMaxLanes];
     const int width = S + 1;
     const int blockLength = hierarchicalBlockLength(S);

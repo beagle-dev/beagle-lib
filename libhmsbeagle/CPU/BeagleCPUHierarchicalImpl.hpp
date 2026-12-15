@@ -139,12 +139,11 @@ int BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::createInstance(int tipCount,
         kKernel = kHierarchicalKernelDense;
     else if (kernel != NULL && std::strcmp(kernel, "fused") == 0)
         kKernel = kHierarchicalKernelFused;
-    kGroupLanes = hierarchicalGroupLanes(kStateCount, sizeof(REALTYPE));
+    kGroupLanes = kStateCount <= kHierarchicalGroupMaxStates ? kHierarchicalGroupLanes : 0;
     if (const char* groupEnv = getenv("BEAGLE_HRATE_GROUP")) {
         const int g = atoi(groupEnv);
         const int line = (int) (128 / sizeof(REALTYPE));
-        if (g >= line && g <= kHierarchicalGroupMaxLanes && g % line == 0 &&
-            (size_t) (kStateCount - 1) * g * sizeof(REALTYPE) <= kHierarchicalGroupScratchBytes)
+        if (kGroupLanes > 0 && g >= line && g <= kHierarchicalGroupMaxLanes && g % line == 0)
             kGroupLanes = g;
     }
     kGroupOrder = kHierarchicalOrderCategory;

@@ -35,11 +35,10 @@ const int kHierarchicalShapeBandLimit = 8;
 inline bool hierarchicalShapeCompiled(int stateCount) {
     return (stateCount >= 2 && stateCount <= 6) || stateCount == 8;
 }
-const size_t kHierarchicalGroupBudget = 48 * 1024;
-const size_t kHierarchicalGroupScratchBytes = 16 * 1024;
+const int kHierarchicalGroupLanes = 128;
 const int kHierarchicalGroupMaxLanes = 256;
 const int kHierarchicalGroupMaxStates = 128;
-const int kHierarchicalColumnMaxStates = 64;
+const int kHierarchicalColumnMaxStates = 128;
 const int kHierarchicalFusedDefaultMinStates = 5;
 const size_t kHierarchicalTableBudget = 64 * 1024 * 1024;
 const int kHierarchicalAggregateMinStates = 9;
@@ -81,18 +80,6 @@ enum HierarchicalGroupOrder {
     kHierarchicalOrderCategory = 0,
     kHierarchicalOrderGroup = 1
 };
-
-inline int hierarchicalGroupLanes(int stateCount, size_t realSize) {
-    if (stateCount > kHierarchicalGroupMaxStates)
-        return 0;
-    const int floorLanes = (int) (128 / realSize);
-    for (int G = (int) (1024 / realSize); G > floorLanes; G /= 2) {
-        if ((size_t) (6 * stateCount - 3) * G * realSize <= kHierarchicalGroupBudget &&
-            (size_t) (stateCount - 1) * G * realSize <= kHierarchicalGroupScratchBytes)
-            return G;
-    }
-    return (size_t) (stateCount - 1) * floorLanes * realSize <= kHierarchicalGroupScratchBytes ? floorLanes : 0;
-}
 
 enum HierarchicalSmallPlan {
     kHierarchicalSmallNone = 0,
