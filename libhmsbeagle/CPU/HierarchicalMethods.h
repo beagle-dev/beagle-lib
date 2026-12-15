@@ -40,7 +40,6 @@ const int kHierarchicalGroupMaxLanes = 256;
 const int kHierarchicalGroupMaxStates = 128;
 const int kHierarchicalColumnMaxStates = 64;
 const int kHierarchicalFusedDefaultMinStates = 5;
-const int kHierarchicalFusedMinPatterns = 1000;
 const size_t kHierarchicalTableBudget = 64 * 1024 * 1024;
 const int kHierarchicalAggregateMinStates = 9;
 const size_t kHierarchicalTopologyCacheSize = 8;

@@ -149,7 +149,8 @@ static void instanceCase(const char* label, int S, const char* env, std::mt19937
     }
     const char* kernel = getenv("BEAGLE_HRATE_KERNEL");
     const bool fused = kernel != NULL && std::string(kernel) == "fused";
-    const bool may = (env && std::string(env) == "1") || (!env && S >= 9 && !fused);
+    const bool sweep = kernel != NULL && (std::string(kernel) == "tiled" || std::string(kernel) == "dense");
+    const bool may = (env && std::string(env) == "1") || (!env && S >= 9 && !fused && (S > 128 || sweep));
     report(name + " may aggregate", h.mayAggregate() == may, may ? "expected true" : "expected false");
     if (h.mayAggregate() != may)
         return;
@@ -1348,7 +1349,8 @@ int main() {
     setenv("BEAGLE_HRATE_BLOCKS", "0", 1);
     ruleCase<double, BeagleCPUHierarchicalImpl<double, 1, 0>>("double", 8, 200, "1", NULL, true, rng);
     unsetenv("BEAGLE_HRATE_BLOCKS");
-    ruleCase<double, BeagleCPUHierarchicalImpl<double, 1, 0>>("double", 64, 200, NULL, NULL, true, rng);
+    ruleCase<double, BeagleCPUHierarchicalImpl<double, 1, 0>>("double", 64, 200, NULL, NULL, false, rng);
+    ruleCase<double, BeagleCPUHierarchicalImpl<double, 1, 0>>("double", 64, 200, NULL, "tiled", true, rng);
     ruleCase<double, BeagleCPUHierarchicalImpl<double, 1, 0>>("double", 64, 200, "1", NULL, true, rng);
     ruleCase<double, BeagleCPUHierarchicalImpl<double, 1, 0>>("double", 64, 200, "0", NULL, false, rng);
     ruleCase<double, BeagleCPUHierarchicalImpl<double, 1, 0>>("double", 64, 1200, NULL, NULL, false, rng);
@@ -1358,7 +1360,8 @@ int main() {
     ruleCase<float, BeagleCPUHierarchicalImpl<float, 1, 0>>("single", 256, 200, NULL, NULL, true, rng);
     for (bool inPreference : { false, true }) {
         flagCase<double, BeagleCPUHierarchicalImpl<double, 1, 0>>(8, 0, inPreference, NULL, 0, false);
-        flagCase<double, BeagleCPUHierarchicalImpl<double, 1, 0>>(64, 0, inPreference, NULL, 0, true);
+        flagCase<double, BeagleCPUHierarchicalImpl<double, 1, 0>>(64, 0, inPreference, NULL, 0, false);
+        flagCase<double, BeagleCPUHierarchicalImpl<double, 1, 0>>(256, 0, inPreference, NULL, 0, true);
         flagCase<double, BeagleCPUHierarchicalImpl<double, 1, 0>>(8, kAggregateOn, inPreference, NULL, kAggregateOn, true);
         flagCase<double, BeagleCPUHierarchicalImpl<double, 1, 0>>(64, kAggregateOff, inPreference, NULL, kAggregateOff, false);
         flagCase<double, BeagleCPUHierarchicalImpl<double, 1, 0>>(64, kAggregateOn | kAggregateOff, inPreference, NULL, -1, false);

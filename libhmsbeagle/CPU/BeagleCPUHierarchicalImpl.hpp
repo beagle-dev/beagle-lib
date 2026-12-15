@@ -151,8 +151,7 @@ int BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::createInstance(int tipCount,
     if (const char* orderEnv = getenv("BEAGLE_HRATE_ORDER"))
         if (std::strcmp(orderEnv, "group") == 0)
             kGroupOrder = kHierarchicalOrderGroup;
-    const bool fusedDefault = kKernel == kHierarchicalKernelShape && kStateCount >= kHierarchicalFusedDefaultMinStates &&
-                              kPatternCount >= kHierarchicalFusedMinPatterns;
+    const bool fusedDefault = kKernel == kHierarchicalKernelShape && kStateCount >= kHierarchicalFusedDefaultMinStates;
     kFusedBand = (kKernel == kHierarchicalKernelFused || fusedDefault) && kGroupLanes > 0;
     const char* gatherEnv = getenv("BEAGLE_HRATE_GATHER");
     kColumnGather = kFusedBand && kStateCount <= kHierarchicalColumnMaxStates &&
