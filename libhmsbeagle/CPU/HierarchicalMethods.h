@@ -102,6 +102,7 @@ struct HierarchicalOps {
     std::vector<int> tipOfSlot;
     std::vector<int> intOfSlot;
     std::vector<int> mrca;
+    std::vector<int> mrcaParentOf;
     int topologyId = -1;
 };
 

@@ -961,26 +961,27 @@ inline std::string hierarchicalCanonNode(const std::vector<int>& left,
 
 inline void hierarchicalComputeMrca(HierarchicalOps& ops, int stateCount) {
     const int S = stateCount;
-    const int n = S - 1;
-    std::vector<int> depth(2 * S - 1, 0);
-    for (int t = 0; t < n; t++) {
-        const int p = ops.preOps[3 * t];
-        depth[ops.preOps[3 * t + 1]] = depth[p] + 1;
-        depth[ops.preOps[3 * t + 2]] = depth[p] + 1;
-    }
-    ops.mrca.assign((size_t) S * S, 0);
+    if (ops.mrca.size() == (size_t) S * S && ops.mrcaParentOf == ops.parentOf)
+        return;
+    ops.mrca.resize((size_t) S * S);
+    std::vector<std::vector<int> > leaves(2 * S - 1);
     for (int x = 0; x < S; x++) {
-        for (int y = 0; y < S; y++) {
-            int a = x, b = y;
-            while (depth[a] > depth[b]) a = ops.parentOf[a];
-            while (depth[b] > depth[a]) b = ops.parentOf[b];
-            while (a != b) {
-                a = ops.parentOf[a];
-                b = ops.parentOf[b];
-            }
-            ops.mrca[x * S + y] = a;
-        }
+        leaves[x].push_back(x);
+        ops.mrca[(size_t) x * S + x] = x;
     }
+    for (int t = 0; t < S - 1; t++) {
+        const int p = ops.postOps[3 * t];
+        std::vector<int>& left = leaves[ops.postOps[3 * t + 1]];
+        std::vector<int>& right = leaves[ops.postOps[3 * t + 2]];
+        for (int x : left)
+            for (int y : right)
+                ops.mrca[(size_t) x * S + y] = ops.mrca[(size_t) y * S + x] = p;
+        if (left.size() < right.size())
+            left.swap(right);
+        left.insert(left.end(), right.begin(), right.end());
+        leaves[p].swap(left);
+    }
+    ops.mrcaParentOf = ops.parentOf;
 }
 
 inline void hierarchicalDetectShape(HierarchicalOps& ops, int stateCount) {
