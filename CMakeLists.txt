@@ -44,8 +44,18 @@ option(BUILD_METAL "Build beagle with Metal library (Apple GPUs, macOS only)" ${
 option(BUILD_JNI "Build beagle with JNI library" ON)
 option(BUILD_OPENMP "Build beagle with OpenMP library" OFF)
 option(BUILD_SSE "Build beagle with SSE library" ON)
+# the BLAS of the CPU plugins on Linux and Windows (libhmsbeagle/CPU/CMakeLists.txt); macOS always uses Accelerate
+set(BEAGLE_CPU_BLAS "AUTO" CACHE STRING "CPU BLAS: AUTO (MKL on Intel, else OpenBLAS), MKL, OPENBLAS or NONE")
+set_property(CACHE BEAGLE_CPU_BLAS PROPERTY STRINGS AUTO MKL OPENBLAS NONE)
 option(BUILD_SPECTRAL "Build beagle with spectral representation" ON)
-option(BUILD_HIERARCHICAL "Build beagle with hierarchical representation" ON)
+# The hierarchical plugin and its tests are written for GCC and clang (__restrict__, __attribute__, setenv) and
+# have not been ported to MSVC, so it is off by default there
+if(MSVC)
+	set(BUILD_HIERARCHICAL_DEFAULT OFF)
+else()
+	set(BUILD_HIERARCHICAL_DEFAULT ON)
+endif()
+option(BUILD_HIERARCHICAL "Build beagle with hierarchical representation (GCC and clang only)" ${BUILD_HIERARCHICAL_DEFAULT})
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
 	set(BUILD_FUSED_DEFAULT ON)
 else()
