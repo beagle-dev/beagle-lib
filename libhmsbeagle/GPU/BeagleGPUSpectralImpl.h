@@ -28,6 +28,10 @@ namespace gpu {
 
 #ifdef CUDA
     namespace cuda {
+#elif defined(FW_TINYGPU)
+    namespace tinygpu {
+#elif defined(FW_METAL)
+    namespace metal {
 #else
     namespace opencl {
 #endif
@@ -36,6 +40,8 @@ BEAGLE_GPU_TEMPLATE
 class BeagleGPUSpectralImpl : public BeagleGPUImpl<Real> {
 private:
     GPUPtr  dSpectralDistancesOrigin;
+    int     kSpectralDistancePoolCapacity; // matrix slots in dSpectralDistancesOrigin; ensureBufferCounts may leave
+                                           // more than kMatrixCount, and dSpectralDistances that many handles
     GPUPtr* dSpectralDistances;
     int*    hEigenIndexForMatrix;
     /* Per-matrix element stride within dSpectralDistancesOrigin, i.e.
@@ -44,12 +50,18 @@ private:
      * that indexes into the pooled origin buffer by matrix index (e.g. the
      * adjoint offset-queue) must multiply by this, not by kCategoryCount. */
     unsigned int kSpectralDistanceStrideElements;
-    /* Host-side mirror of dSpectralDistancesOrigin (same layout/size:
-     * kMatrixCount * kSpectralDistanceStrideElements elements), kept
+    /* Host-side mirror of the first kMatrixCount * kSpectralDistanceStrideElements
+     * elements of dSpectralDistancesOrigin (same per-matrix layout). After
+     * ensureBufferCounts either buffer may be longer (the pool has
+     * kSpectralDistancePoolCapacity slots), and only that kMatrixCount prefix
+     * is uploaded by flushSpectralDistances. Kept
      * persistent across calls so updateTransitionMatrices can patch just the
-     * touched matrices' entries and then push the whole pooled buffer to the
-     * device in a single MemcpyHostToDevice call. */
+     * touched matrices' entries and mark the mirror dirty; the first kernel
+     * that reads distances afterwards pushes the whole pooled buffer in a
+     * single MemcpyHostToDevice call (flushSpectralDistances), however many
+     * updateTransitionMatrices calls (e.g. one per eigen index) came before. */
     Real*   hSpectralDistances;
+    bool    hSpectralDistancesDirty;
 
     /* Backward eigenvector buffers for the parent branch in pre-order.
      * dEvecT[ei]  = U   stored row-major (dEvecT[j*S+k] = U[j,k]).
@@ -69,21 +81,32 @@ private:
     GPUPtr* dGradient;
     bool*   hEigenDecompIsAllReal;
 
-    /* Offset-queue for the batched adjoint kernel: one 9-unsigned-int record
-     * per branch (see STATUS.md for the field layout), addressed via
-     * integer offsets into the pooled partials/states/evec/ievc/eigenvalue/
-     * distance/gradient origins — never per-branch device pointers. Grown
-     * lazily since branch count varies per calculateAdjointCrossProducts
-     * call and isn't known at createInstance time. */
-    static const int kAdjointQueueFieldsPerBranch = 9;
-    GPUPtr        dAdjointQueue;
-    unsigned int* hAdjointQueue;
-    int           kAdjointQueueCapacity;
-
     /* BeagleGPUImpl::kEigenDecompCount is private to the base class; kept
      * here too so calculateAdjointCrossProducts can size a "seen ei" set
      * for the dGradient zero-fill without re-deriving it. */
     int kSpectralEigenDecompCount;
+
+    /* Level-batched traversals (more than 4 states): updatePartials and updatePrePartials group a call's operations
+     * into levels (scheduleLevels) and launch each level's operations of one kind as one kernel, from one upload per
+     * call of their records (SPECTRAL_LEVEL_QUEUE_STRIDE, GPUImplDefs.h), as the adjoint queue's.
+     * Every upload is ordered after the launches before it, so one queue serves both traversals. */
+    GPUPtr        dLevelQueue;
+    unsigned int* hLevelQueue;
+    int           kLevelQueueCapacity;   // records
+    // scheduleLevels' input (per operation: the two buffers it reads, child 2 BEAGLE_OP_NONE in degree 2, and the one
+    // it writes) and
+    // its output (hLevelOrder: the operations by level, each level in call order from hLevelStart[level])
+    std::vector<int> hLevelReads, hLevelWrites, hLevelOf, hLevelStart, hLevelOrder;
+    std::vector<int> hLevelLastWrite, hLevelLastRead;   // per buffer index
+
+    /* TEST (BEAGLE_FLAG_PARALLELOPS_FUSED, more than 4 states): a call's operations by level in one launch (kernelsSpectralFused.cu)
+     * when they all have the same eigen decomposition and none is of degree 2; else the level-batched launches above.
+     * BEAGLE_FUSED_LEVELS = 1: always; -1: only with 24 patterns or more, but on OpenCL always; 0 or unset: never, as the
+     * level-batched launches are faster (measured with BEAST on an RX 7900 XT). */
+    GPUFunction fProductLevels, fBottomLevels;
+    // The launch of a call whose levels scheduleLevels has made: POST, TOP or BOTTOM. False, nothing launched: not such a call.
+    enum FusedKind { FUSED_POST, FUSED_TOP, FUSED_BOTTOM };
+    bool launchFusedLevels(FusedKind kind, const int* operations, int count, int levelCount);
 
 public:
     BeagleGPUSpectralImpl();
@@ -100,8 +123,8 @@ public:
                        int scaleBufferCount,
                        int resourceNumber,
                        int pluginResourceNumber,
-                       long preferenceFlags,
-                       long requirementFlags) override;
+                       long long preferenceFlags,
+                       long long requirementFlags) override;
 
     int setEigenDecomposition(int eigenIndex,
                               const double* inEigenVectors,
@@ -119,6 +142,13 @@ public:
                           int operationCount,
                           int cumulativeScaleIndex,
                           BeaglePartialsType partialsType) override;
+
+    // level-batched with more than 4 states, MANUAL scaling (or none) and no operation writing scale factors; else
+    // BeagleGPUImpl's, one launch per operation
+    int updatePartials(const int* operations,
+                       int operationCount,
+                       int cumulativeScalingIndex,
+                       BeaglePartialsType partialsType) override;
 
     int updatePrePartialsByPartition(const int* operations,
                                      int operationCount,
@@ -190,23 +220,15 @@ public:
                                                double* outSumSecondDerivativeByPartition,
                                                double* outSumSecondDerivative) override;
 
-    int calculateAdjointCrossProducts(const int* postBufferIndices,
-                                      const int* preBufferIndices,
-                                      const int* eigenIndices,
-                                      const int* categoryRatesIndices,
-                                      const int* categoryWeightsIndices,
-                                      const int  rootPostOrderIndex,
-                                      const int  stateFrequenciesIndex,
-                                      int        count,
-                                      double*    outSumDerivatives,
-                                      double*    outSumSquaredDerivatives,
-                                      const int* postScaleIndices = nullptr,
-                                      const int* preScaleIndices = nullptr,
-                                      const int  cumulativeScaleIndex = BEAGLE_OP_NONE) override;
-
 protected:
     // matrices hold eigen-systems; the dense pool exists only once a setter writes a matrix
     bool denseMatricesOnDemand() const override { return true; }
+
+    int adjointBuffers(typename BeagleGPUImpl<Real>::AdjointBuffers& buffers) override;
+
+    // ensureBufferCounts: the distances and eigen indices by matrix
+    int growDerivedHostArrays(int newMatrixCount) override;
+    int growDerivedPools(int newMatrixCount) override;
 
     void dispatchPrunePP(GPUPtr p1, GPUPtr p2, GPUPtr p3,
                           int c1MatIdx, int c2MatIdx,
@@ -224,11 +246,40 @@ protected:
                           unsigned int startPattern, unsigned int endPattern,
                           int rescale, int streamIndex, int waitIndex) override;
 
+    // degree-2 operations are computed: post-order by dispatchPruneDegree2, pre-order in updatePrePartials
+    int checkSingleChild(const int* operations, int operationCount, int numOps) override { return BEAGLE_SUCCESS; }
+    void dispatchPruneDegree2(GPUPtr c1, bool c1IsStates, GPUPtr p3,
+                              int c1MatIdx,
+                              GPUPtr scalingFactors, GPUPtr cumulativeScaling,
+                              unsigned int startPattern, unsigned int endPattern,
+                              int rescale, int streamIndex, int waitIndex) override;
+
 private:
+    void flushSpectralDistances();
+
     void dispatchGrowingSpectral(bool isTop, bool isRoot,
                                   GPUPtr partials1, GPUPtr c2, bool sibIsStates,
                                   GPUPtr partials3,
                                   int c1MatIdx, int c2MatIdx);
+
+    // one pre-order operation (7 ints), with its own launch or copy
+    void dispatchPrePartialsOperation(const int* operation, bool isTop);
+
+    // Gives each of count operations (hLevelReads and hLevelWrites, buffer indices checked by the caller) a level from
+    // 0: one past every earlier operation of the call that writes a buffer it reads or writes, or reads the buffer it
+    // writes. So a level's operations may run together, after the levels before it. Fills hLevelOf, hLevelStart and
+    // hLevelOrder; returns the number of levels.
+    int scheduleLevels(int count);
+
+    // hLevelReads (child 1, child 2) and hLevelWrites (the destination) of count operations (7 ints, post- or
+    // pre-order alike); BEAGLE_ERROR_OUT_OF_RANGE for a buffer index that is not one
+    int setLevelBuffers(const int* operations, int count);
+
+    // room for count records in hLevelQueue and dLevelQueue
+    void ensureLevelQueue(int count);
+
+    // the queue's offsets of a branch through matrix index matIndex: eigenvectors, eigenvalues, distances
+    void fillLevelBranch(unsigned int* fields, int matIndex);
 };
 
 BEAGLE_GPU_TEMPLATE
@@ -245,15 +296,15 @@ public:
                                    int scaleBufferCount,
                                    int resourceNumber,
                                    int pluginResourceNumber,
-                                   long preferenceFlags,
-                                   long requirementFlags,
+                                   long long preferenceFlags,
+                                   long long requirementFlags,
                                    int* errorCode);
 
     virtual const char* getName();
-    virtual const long getFlags();
+    virtual const long long getFlags();
 };
 
-} // namespace cuda/opencl
+} // namespace cuda/tinygpu/opencl
 } // namespace gpu
 } // namespace beagle
 

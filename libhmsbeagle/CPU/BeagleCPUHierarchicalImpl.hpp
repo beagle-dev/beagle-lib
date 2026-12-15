@@ -42,8 +42,8 @@ template<>
 inline const char* getBeagleCPUHierarchicalName<float>(){ return "CPU-Hierarchical-Single"; };
 
 BEAGLE_CPU_FACTORY_TEMPLATE
-inline const long getBeagleCPUHierarchicalFlags() {
-    long flags = BEAGLE_FLAG_COMPUTATION_SYNCH |
+inline const long long getBeagleCPUHierarchicalFlags() {
+    long long flags = BEAGLE_FLAG_COMPUTATION_SYNCH |
                  BEAGLE_FLAG_SCALING_MANUAL | BEAGLE_FLAG_SCALING_ALWAYS | BEAGLE_FLAG_SCALING_DYNAMIC |
                  BEAGLE_FLAG_THREADING_NONE | BEAGLE_FLAG_THREADING_CPP |
                  BEAGLE_FLAG_PROCESSOR_CPU |
@@ -79,7 +79,7 @@ const char* BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::getName() {
 }
 
 BEAGLE_CPU_TEMPLATE
-const long BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::getFlags() {
+const long long BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::getFlags() {
     return getBeagleCPUHierarchicalFlags<BEAGLE_CPU_FACTORY_GENERIC>() &
            ~(BEAGLE_FLAG_HIERARCHICAL_AGGREGATE_ON | BEAGLE_FLAG_HIERARCHICAL_AGGREGATE_OFF);
 }
@@ -96,13 +96,13 @@ int BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::createInstance(int tipCount,
                                                                   int scaleBufferCount,
                                                                   int resourceNumber,
                                                                   int pluginResourceNumber,
-                                                                  long preferenceFlags,
-                                                                  long requirementFlags) {
+                                                                  long long preferenceFlags,
+                                                                  long long requirementFlags) {
     if ((preferenceFlags | requirementFlags) & BEAGLE_FLAG_SCALING_AUTO) {
         fprintf(stderr, "BEAGLE_FLAG_SCALING_AUTO is not yet implemented for hierarchical representation\n");
         return BEAGLE_ERROR_NO_IMPLEMENTATION;
     }
-    const long aggregateFlags = (preferenceFlags | requirementFlags) &
+    const long long aggregateFlags = (preferenceFlags | requirementFlags) &
                                 (BEAGLE_FLAG_HIERARCHICAL_AGGREGATE_ON | BEAGLE_FLAG_HIERARCHICAL_AGGREGATE_OFF);
     int returnCode = BeagleCPUImpl<BEAGLE_CPU_GENERIC>::createInstance(tipCount, partialsBufferCount,
                                                                        compactBufferCount, stateCount,
@@ -491,7 +491,7 @@ EigenDecomposition<BEAGLE_CPU_EIGEN_GENERIC>* BeagleCPUHierarchicalImpl<BEAGLE_C
         int decompositionCount,
         int stateCount,
         int categoryCount,
-        long flags) {
+        long long flags) {
     return nullptr;
 }
 
@@ -3044,8 +3044,8 @@ BeagleImpl* BeagleCPUHierarchicalImplFactory<BEAGLE_CPU_FACTORY_GENERIC>::create
                                                                                     int scaleBufferCount,
                                                                                     int resourceNumber,
                                                                                     int pluginResourceNumber,
-                                                                                    long preferenceFlags,
-                                                                                    long requirementFlags,
+                                                                                    long long preferenceFlags,
+                                                                                    long long requirementFlags,
                                                                                     int* errorCode) {
 
     BeagleImpl* impl = new BeagleCPUHierarchicalImpl<REALTYPE, T_PAD_DEFAULT, P_PAD_DEFAULT>();
@@ -3076,7 +3076,7 @@ const char* BeagleCPUHierarchicalImplFactory<BEAGLE_CPU_FACTORY_GENERIC>::getNam
 }
 
 BEAGLE_CPU_FACTORY_TEMPLATE
-const long BeagleCPUHierarchicalImplFactory<BEAGLE_CPU_FACTORY_GENERIC>::getFlags() {
+const long long BeagleCPUHierarchicalImplFactory<BEAGLE_CPU_FACTORY_GENERIC>::getFlags() {
     return getBeagleCPUHierarchicalFlags<BEAGLE_CPU_FACTORY_GENERIC>();
 }
 

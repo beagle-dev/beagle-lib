@@ -31,6 +31,8 @@ class EigenDecompositionCube : public EigenDecomposition<BEAGLE_CPU_EIGEN_GENERI
 
 protected:
     REALTYPE** gCMatrices;
+    REALTYPE** gRawEMatrices;
+    REALTYPE** gRawIMatrices;
 
     // V, V^{-1}, their transposes and the integral plan in the layout of the spectral representation, which
     // BeagleCPUImpl's adjoint gradient reads. Built on the first gradient after setEigenDecomposition
@@ -43,7 +45,7 @@ public:
 	EigenDecompositionCube(int decompositionCount, 
 						   int stateCount, 
 						   int categoryCount,
-                           long flags);
+                           long long flags);
 	
 	virtual ~EigenDecompositionCube();
 	
@@ -61,6 +63,12 @@ public:
                                  REALTYPE** transitionMatrices,
                                  int count);
 	
+	virtual void updateTransitionMatricesParallel(int eigenIndex, const int* probabilityIndices,
+	                                      const int* firstDerivativeIndices,
+	                                      const int* secondDerivativeIndices, const double* edgeLengths,
+	                                      const double* categoryRates, REALTYPE** transitionMatrices, int count,
+	                                      int numThreads);
+
     virtual void updateTransitionMatricesWithModelCategories(int* eigenIndices,
                                  const int* probabilityIndices,
                                  const int* firstDerivativeIndices,
@@ -94,6 +102,11 @@ public:
     }
 
     virtual void prepareAdjoint(int eigenIndex);
+
+	virtual int getRawEigenDecomposition(int eigenIndex,
+	                                     const REALTYPE** outEigenVectors,
+	                                     const REALTYPE** outInverseEigenVectors,
+	                                     const REALTYPE** outEigenValues);
 };
 
 }

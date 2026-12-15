@@ -26,6 +26,10 @@
 
 #ifdef CUDA
 	namespace cuda_device {
+#elif defined(FW_TINYGPU)
+	namespace tinygpu_device {
+#elif defined(FW_METAL)
+	namespace metal_device {
 #else
 	namespace opencl_device {
 #endif
@@ -45,6 +49,7 @@ private:
     GPUFunction fPartialsPartialsByPatternBlockCoherentMulti;
     GPUFunction fPartialsPartialsByPatternBlockCoherentPartition;
     GPUFunction fPartialsPartialsByPatternBlockCoherent;
+//    GPUFunction fPartialsPartialsByPatternBlockCoherentTensorCores;
     GPUFunction fPartialsPartialsByPatternBlockFixedScalingMulti;
     GPUFunction fPartialsPartialsByPatternBlockFixedScalingPartition;
     GPUFunction fPartialsPartialsByPatternBlockFixedScaling;
@@ -58,6 +63,7 @@ private:
 	GPUFunction fMultipleNodeSiteReduction;
 	GPUFunction fMultipleNodeSiteSquaredReduction;
 	GPUFunction fPartialsPartialsGrowing;
+//    GPUFunction fPartialsPartialsGrowingTensorCores;
 	GPUFunction fPartialsStatesGrowing;
     GPUFunction fPartialsPartialsGrowingSpectral;
     GPUFunction fPartialsStatesGrowingSpectral;
@@ -65,13 +71,30 @@ private:
     GPUFunction fPartialsStatesGrowingTopSpectral;
     GPUFunction fPartialsPartialsGrowingTopRootSpectral;
     GPUFunction fPartialsStatesGrowingTopRootSpectral;
+    /* degree 2 (one child), spectral: post-order, NoScale and FixedScale, and pre-order (BOTTOM and TOP) */
+    GPUFunction fPartialsDegree2NoScaleSpectral;
+    GPUFunction fPartialsDegree2FixedScaleSpectral;
+    GPUFunction fStatesDegree2NoScaleSpectral;
+    GPUFunction fStatesDegree2FixedScaleSpectral;
+    GPUFunction fPartialsDegree2GrowingSpectral;
+    GPUFunction fPartialsDivideSpectral;
+    /* level-batched traversals, more than 4 states: post-order, and pre-order BOTTOM, TOP and TOP at the root */
+    GPUFunction fPruningLevel;
+    GPUFunction fGrowingLevel;
+    GPUFunction fGrowingTopLevel;
+    GPUFunction fGrowingTopRootLevel;
 
     /* Adjoint cross-product kernel — generic N-state, merged single launch
      * (see STATUS.md/TODO.md — supersedes earlier two-phase, fused, and
      * bucketed designs, all verified and benchmarked before removal) */
     GPUFunction fAdjointMergedN;
+    GPUFunction fAdjointLowRankPrepN;
+    GPUFunction fAdjointLowRankSlabN;
+    GPUFunction fAdjointLowRankReduceN;
     /* Adjoint cross-product kernel — 4-state, merged single launch */
     GPUFunction fAdjointMerged4;
+    /* the rescaled branches' site log likelihoods for either merged adjoint kernel */
+    GPUFunction fAdjointScaledSiteLogLk;
     GPUFunction fStatesPartialsByPatternBlockCoherentMulti;
     GPUFunction fStatesPartialsByPatternBlockCoherentPartition;
     GPUFunction fStatesPartialsByPatternBlockCoherent;
@@ -100,6 +123,10 @@ private:
     GPUFunction fRemoveFactorsDynamicScaling;
     GPUFunction fRemoveFactorsDynamicScalingByPartition;
     GPUFunction fResetFactorsDynamicScalingByPartition;
+#ifdef FW_TINYGPU
+    GPUFunction fCopyFactors;
+    GPUFunction fLevelScaleFactors;   // RAW or LOG scalers, as fRemoveFactorsDynamicScaling
+#endif
     GPUFunction fPartialsDynamicScaling;
     GPUFunction fPartialsDynamicScalingByPartition;
     GPUFunction fPartialsDynamicScalingAccumulate;
@@ -119,7 +146,76 @@ private:
     GPUFunction fSumSites2;
     GPUFunction fSumSites3;
 
+	GPUFunction fInnerBastaPartialsCoalescent;
+	GPUFunction fReduceWithinIntervalMerged;
+	GPUFunction fReduceWithinIntervalMergedSlab;
+	GPUFunction fReduceAcrossInterval;
+	GPUFunction fReduceAcrossInterval_v5;
     GPUFunction fReorderPatterns;
+
+	GPUFunction fComputeHazardAdjoints;
+	GPUFunction fAdjointBastaPartials;
+	GPUFunction fTiledBatchGemmABt;
+	GPUFunction fTiledBatchGemmAtB;
+	GPUFunction fReduceMatrices;
+	GPUFunction fApplyComplexLoewnerInPlace;
+	GPUFunction fLoewnerExpPrecompute;
+	GPUFunction fApplyComplexLoewnerInPlacePrecomp;
+	GPUFunction fTiledSingleGemmAtB;
+	GPUFunction fTiledSingleGemmABt;
+	GPUFunction fAccumulateMatrixAdjoints;
+	GPUFunction fAccumulateMatrixAdjointsSlabEigen;
+#ifdef CUDA
+	GPUFunction fMtbdPartialsGradSeeds;
+	GPUFunction fMtbdForwardTips;
+	GPUFunction fMtbdReverseTips;
+	GPUFunction fMtbdAdjointRows;
+	GPUFunction fMtbdCopy;
+	GPUFunction fMtbdCopyList;
+	GPUFunction fMtbdRatesRead;
+	GPUFunction fMtbdRatesSame;
+	GPUFunction fMtbdForwardSteps;
+	GPUFunction fMtbdLogNorms;
+	GPUFunction fMtbdStems;
+	GPUFunction fMtbdReverseSteps;
+	GPUFunction fMtbdTreeGradients;
+	GPUFunction fMtbdTableUpload;
+	GPUFunction fMtbdTableReads;
+	GPUFunction fMtbdCellExponents;
+	GPUFunction fMtbdCellExponentials;
+	GPUFunction fMtbdTableChains;
+	GPUFunction fMtbdTableLevels;
+	GPUFunction fMtbdGatheredLevels;
+	GPUFunction fMtbdTableNodesGrad;
+	GPUFunction fMtbdTableChainGrad;
+	GPUFunction fMtbdTableCellsGrad;
+	GPUFunction fMtbdCellExponentialsGrad;
+	GPUFunction fMtbdMagnusGrad;
+	GPUFunction fMtbdSinkCalls;
+	GPUFunction fMtbdSinkDeposit;
+	GPUFunction fMtbdSinkSums;
+	GPUFunction fMtbdSinkTotals;
+	GPUFunction fMtbdStepStages;
+	GPUFunction fMtbdCostateFlush;
+	GPUFunction fMtbdCostateSegments;
+	GPUFunction fMtbdCostateMerge;
+	GPUFunction fMtbdCostateScan;
+	GPUFunction fMtbdCostateStages;
+	GPUFunction fMtbdCostateRates;
+	GPUFunction fMtbdCostateTotals;
+#endif
+
+
+	GPUFunction fProjectPartialsToEigenbasis;
+	GPUFunction fProjectHazardsToEigen;
+	GPUFunction fCoalescentSlab;
+
+	GPUFunction fAdjointBranchSlabLocal;
+	GPUFunction fAdjointBranchSlabSpinePerBranch;
+	GPUFunction fAdjointBranchSlabApply;
+
+	GPUFunction fForwardBranchSlab;
+	GPUFunction fForwardCoalescentSlab;
 
     Dim3Int bgTransitionProbabilitiesBlock;
     Dim3Int bgTransitionProbabilitiesGrid;
@@ -143,23 +239,60 @@ private:
 	Dim3Int bgMultiNodeSumGrid;
 	Dim3Int bgCrossProductBlock;
 	Dim3Int bgCrossProductGrid;
+	Dim3Int bgBastaPeelingBlock;
+	Dim3Int bgBastaPeelingGrid;
+	Dim3Int bgBastaReductionBlock;
+	Dim3Int bgBastaReductionGrid;
+	Dim3Int bgBastaPreBlock;
+	Dim3Int bgBastaPreGrid;
+	Dim3Int bgBastaSumBlock;
+	Dim3Int bgBastaSumGrid;
+	Dim3Int bgAdjointBastaPeelingBlock;
+	Dim3Int bgAdjointBastaPeelingGrid;
+	Dim3Int bgHazardAdjointBlock;
+	Dim3Int bgEigenTileBlock;
+	Dim3Int bgReduceBlock;
+	Dim3Int bgCoalescentSlabBlock;
+	Dim3Int bgPartialProjectBlock;
+	Dim3Int bgHazardEigenBlock;
+	Dim3Int bgSlabSegLocalBlock;
+	Dim3Int bgSlabSegApplyBlock;
+#ifdef CUDA
+	Dim3Int bgMtbdTileBlock;
+	Dim3Int bgMtbdNodesGradBlock;
+	unsigned int kMtbdTileEdge;
+	unsigned int kMtbdNodesGradTileEdge;
+#endif
+
 
     unsigned int kPaddedStateCount;
     unsigned int kCategoryCount;
     unsigned int kPatternCount;
     unsigned int kUnpaddedPatternCount;
+    unsigned int kPartialsStride;   // elements from one buffer of the partials pool to the next, and of the states pool
+    unsigned int kStatesStride;
     unsigned int kPatternBlockSize;
     unsigned int kMatrixBlockSize;
     unsigned int kSlowReweighing;
     unsigned int kMultiplyBlockSize;
+	unsigned int kSumIntervalBlockSize;
+	unsigned int kSlabOpsPerBlock;
+	unsigned int kSumAcrossBlockSize;
     unsigned int kSumSitesBlockSize;
-    long kFlags;
+    unsigned int kAdjointBlockSizeN;
+    long long kFlags;
     bool kCPUImplementation;
+    bool kAdjoint;   // the adjoint kernels are in the module
     bool kAppleCPUImplementation;
 
 
 public:
+    bool supportsAdjoint() const { return kAdjoint; }
+
     KernelLauncher(GPUInterface* inGpu);
+
+    // for the kernels whose queues hold the pools' slots
+    void SetPoolStrides(unsigned int partials, unsigned int states) { kPartialsStride = partials; kStatesStride = states; }
 
     ~KernelLauncher();
 
@@ -170,7 +303,7 @@ public:
     void ReorderPatterns(GPUPtr dPartials,
                          GPUPtr dStates,
                          GPUPtr dStatesSort,
-                         GPUPtr dTipOffsets,
+                         GPUPtr dTipSlots,
                          GPUPtr dTipTypes,
                          GPUPtr dPatternsNewOrder,
                          GPUPtr dPatternWeights,
@@ -355,11 +488,39 @@ public:
                                       int streamIndex,
                                       int waitIndex);
 
+    /* Degree 2 (child 2 BEAGLE_OP_NONE): partials3 = P_1 x_1, clamped at zero. A single child never gets AUTO's
+     * doRescaling 2: AUTO leaves it unscaled, as the CPU does */
+    void PartialsDegree2PruningSpectral(GPUPtr partials1,
+                                        GPUPtr partials3,
+                                        GPUPtr ievc1, GPUPtr evec1,
+                                        GPUPtr eigenValues1, GPUPtr distances1,
+                                        GPUPtr scalingFactors,
+                                        GPUPtr cumulativeScaling,
+                                        unsigned int patternCount,
+                                        unsigned int categoryCount,
+                                        int doRescaling,
+                                        int streamIndex,
+                                        int waitIndex);
+
+    void StatesDegree2PruningSpectral(GPUPtr states1,
+                                      GPUPtr partials3,
+                                      GPUPtr ievc1, GPUPtr evec1,
+                                      GPUPtr eigenValues1, GPUPtr distances1,
+                                      GPUPtr scalingFactors,
+                                      GPUPtr cumulativeScaling,
+                                      unsigned int patternCount,
+                                      unsigned int categoryCount,
+                                      int doRescaling,
+                                      int streamIndex,
+                                      int waitIndex);
+
 	void PartialsStatesGrowing(GPUPtr partials1,
                                GPUPtr partials2,
                                GPUPtr partials3,
                                GPUPtr matrices1,
                                GPUPtr matrices2,
+                               GPUPtr scalingFactors,
+                               int fixedScale,
                                unsigned int patternCount,
                                unsigned int categoryCount,
                                int sizeReal);
@@ -369,6 +530,8 @@ public:
                                  GPUPtr partials3,
                                  GPUPtr matrices1,
                                  GPUPtr matrices2,
+                                 GPUPtr scalingFactors,
+                                 int fixedScale,
                                  unsigned int patternCount,
                                  unsigned int categoryCount,
                                  int sizeReal);
@@ -435,6 +598,47 @@ public:
                                               unsigned int patternCount,
                                               unsigned int categoryCount);
 
+    /* Degree 2 (no sibling), BOTTOM and TOP alike: dest = P_1^T p_par, clamped at zero */
+    void PartialsDegree2GrowingSpectral(GPUPtr partials1,
+                                        GPUPtr partials3,
+                                        GPUPtr evecT1, GPUPtr ievcT1,
+                                        GPUPtr eigenValues1, GPUPtr distances1,
+                                        unsigned int patternCount,
+                                        unsigned int categoryCount);
+
+    /* partials3 divided by the patterns' scale factors (a pre-order operation's, after its own launch) */
+    void PartialsDivideSpectral(GPUPtr partials3,
+                                GPUPtr scalingFactors,
+                                unsigned int patternCount);
+
+    /* Level-batched traversals (more than 4 states): records queueStart to queueStart + opCount - 1 of levelQueue
+     * (SPECTRAL_LEVEL_QUEUE_STRIDE, GPUImplDefs.h), one operation each, as one grid. NoScale or
+     * FixedScale by record; post-order, or pre-order BOTTOM, TOP, or TOP at the root (isRoot). A missing states or scale pool may be
+     * any buffer: the records that would read it do not exist. More than kLevelMaxGridZ operations (CUDA's largest
+     * grid.z) go as several launches. */
+    static const int kLevelMaxGridZ = 65535;
+    void PruningLevelSpectral(GPUPtr partialsOrigin,
+                              GPUPtr statesOrigin,
+                              GPUPtr ievcOrigin, GPUPtr evecOrigin,
+                              GPUPtr evalOrigin, GPUPtr distOrigin,
+                              GPUPtr scaleOrigin,
+                              GPUPtr levelQueue,
+                              int queueStart,
+                              int opCount,
+                              unsigned int patternCount);
+
+    void GrowingLevelSpectral(bool isTop, bool isRoot,
+                              GPUPtr partialsOrigin,
+                              GPUPtr statesOrigin,
+                              GPUPtr evecTOrigin, GPUPtr ievcTOrigin,
+                              GPUPtr ievcOrigin, GPUPtr evecOrigin,
+                              GPUPtr evalOrigin, GPUPtr distOrigin,
+                              GPUPtr scaleOrigin,
+                              GPUPtr levelQueue,
+                              int queueStart,
+                              int opCount,
+                              unsigned int patternCount);
+
     /* Adjoint cross-product launchers — merged single launch covers every
      * branch in a call at once (grid spans branchCount), isStates/isAllReal
      * read per-block from a device offset-queue rather than selecting among
@@ -469,6 +673,40 @@ public:
                                             unsigned int patternCount,
                                             unsigned int categoryCount,
                                             int branchCount);
+
+    /* The low-rank adjoint (more than 4 states, at most ADJOINT_LOWRANK_MAX_PATTERNS patterns) of one chunk of one
+     * eigen decomposition's slots (branch-major (branch, category) pairs of the queue's records, sorted by eigen
+     * decomposition): kernelAdjointLowRankPrepN writes the unit lists and the chunk's records to the scratch,
+     * kernelAdjointLowRankSlabN sums each slab of slabSlots slots into a plane after them (at planeOffset), and
+     * kernelAdjointLowRankReduceN adds the planes into the gradient at gradOffset. */
+    void AdjointCrossProductLowRankSpectralN(GPUPtr partialsOrigin,
+                                             GPUPtr statesOrigin,
+                                             GPUPtr evecTOrigin,
+                                             GPUPtr ievcOrigin,
+                                             GPUPtr evalOrigin,
+                                             GPUPtr distOrigin,
+                                             GPUPtr patternWeights,
+                                             GPUPtr categoryWeights,
+                                             GPUPtr perSiteLikelihoods,
+                                             GPUPtr gradientOrigin,
+                                             GPUPtr adjointQueue,
+                                             GPUPtr scratch,
+                                             unsigned int patternCount,
+                                             unsigned int categoryCount,
+                                             int firstSlot,
+                                             int slotCount,
+                                             int slabSlots,
+                                             unsigned int evalOffset,
+                                             unsigned int gradOffset,
+                                             unsigned int planeOffset,
+                                             int stateCount);
+
+    /* Before either merged launch: each queued branch with a row (field 9) gets its site log likelihoods there,
+     * row 0's less its scale buffers' (fields 10-12) post + pre - root. */
+    void AdjointScaledSiteLogLkSpectral(GPUPtr siteLogLkOrigin,
+                                        GPUPtr scaleOrigin,
+                                        GPUPtr adjointQueue,
+                                        int branchCount);
 
 	void PartialsStatesEdgeFirstDerivatives(GPUPtr out,
 											  GPUPtr states0,
@@ -666,6 +904,21 @@ public:
                                                int startPattern,
                                                int endPattern);
 
+#ifdef FW_TINYGPU
+    void CopyFactors(GPUPtr dScalingFactorsDest,
+                     GPUPtr dScalingFactorsSource,
+                     unsigned int count);
+
+    // BeagleGPUImpl's deferred scale-factor operations: records queueStart to queueStart + opCount - 1 of scaleOpQueue
+    // (SCALE_OP_QUEUE_STRIDE, GPUImplDefs.h), offsets from scaleOrigin, a block each
+    void LevelScaleFactors(GPUPtr scaleOrigin,
+                           GPUPtr scaleOpQueue,
+                           int queueStart,
+                           int opCount,
+                           unsigned int copyCount,
+                           unsigned int patternCount);
+#endif
+
     void RescalePartials(GPUPtr partials3,
                          GPUPtr scalingFactors,
                          GPUPtr cumulativeScaling,
@@ -762,7 +1015,298 @@ public:
                   GPUPtr dPatternWeights,
                   unsigned int patternCount);
 
+	// sizesStride 0: sizes is one row for every operation (8-integer operations); _v5: a row per intervalNumber, sizesStride
+	// apart
+	void InnerBastaPartialsCoalescent(GPUPtr partials, GPUPtr matrices,
+	GPUPtr operations, GPUPtr sizes, GPUPtr coalescent, unsigned int start, unsigned int numOps, unsigned int patternCount,
+	unsigned int sizesStride = 0);
+
+    void reduceAcrossIntervals(GPUPtr dBastaMemory, GPUPtr distance, GPUPtr dLogL, GPUPtr sizes, GPUPtr coalescent, unsigned int intervalNUmber, unsigned int kCoalescentBufferLength);
+
+    // _v5: integrals is a row per intervalNumber (the integral of 1/N over the interval, length included) in place of
+    // distance and sizes
+    void reduceAcrossIntervals_v5(GPUPtr dBastaMemory, GPUPtr integrals, GPUPtr dLogL, GPUPtr coalescent,
+                                  unsigned int intervalStartsCount, unsigned int kCoalescentBufferLength);
+
     void SetupKernelBlocksAndGrids();
+    void reduceWithinIntervalMerged(GPUPtr operations, GPUPtr partials, GPUPtr dBastaMemory, unsigned int numOps, unsigned int start, unsigned int end, unsigned int numBlocks, unsigned int kCoalescentBufferLength);
+
+
+    void reduceWithinIntervalMergedSlab(GPUPtr reduceOps, GPUPtr partials,
+                                        GPUPtr dBastaMemory,
+                                        unsigned int start, unsigned int end,
+                                        unsigned int numBlocks,
+                                        unsigned int kCoalescentBufferLength);
+
+    void ComputeHazardAdjoints(GPUPtr dBastaMemory, GPUPtr intervalLengths,
+        GPUPtr intervalNumbers, GPUPtr sizes,
+        GPUPtr dHazardAdjoints, GPUPtr dPopSizeGrad,
+        unsigned int numIntervals, unsigned int kCoalescentBufferLength);
+
+
+    void AdjointBastaPartials(GPUPtr partials, GPUPtr partialAdj,
+        GPUPtr matrices,
+        GPUPtr scratchYBar, GPUPtr scratchX,
+        GPUPtr coalRightYBar, GPUPtr coalRightX,
+        GPUPtr operations, GPUPtr sizes, GPUPtr coalescent,
+        GPUPtr dHazardAdjoints, GPUPtr dPopSizeGrad,
+        unsigned int interval, unsigned int start,
+        unsigned int totalPatterns, unsigned int matTransIndex,
+        unsigned int stateCount, int coalOp);
+
+    void AccumulateMatrixAdjoints(GPUPtr scratchYBar, GPUPtr scratchX,
+        GPUPtr coalRightYBar, GPUPtr coalRightX,
+        GPUPtr intervalStarts, GPUPtr matTransIndices, GPUPtr coalOps,
+        GPUPtr matrixAdj, unsigned int intervalCount);
+
+    void AccumulateMatrixAdjointsSlabEigen(
+        GPUPtr scratchYBar, GPUPtr partialsTilde,
+        GPUPtr opInBufOff,
+        GPUPtr intervalOpStart, GPUPtr intervalOpList,
+        GPUPtr matrixAdj, unsigned int intervalCount);
+#ifdef CUDA
+    void SetupMtbdBlocks(int stateCount);
+
+    void MtbdPartialsGradSeeds(GPUPtr density, GPUPtr adjoint, GPUPtr forward, GPUPtr inverse,
+                               GPUPtr trees, GPUPtr priors, GPUPtr priorOffsets, GPUPtr branches, GPUPtr weights, GPUPtr entries,
+                               GPUPtr blockLast, GPUPtr scratchYBar, GPUPtr scratchX,
+                               unsigned int start, unsigned int count, unsigned int stateCount,
+                               unsigned int derivatives, unsigned int levelStride);
+
+    void MtbdAdjointRows(GPUPtr adjoint, GPUPtr partials, GPUPtr rows, unsigned int rowCount,
+                         unsigned int stateCount);
+
+    void MtbdCopy(GPUPtr dst, GPUPtr src, unsigned int count);
+
+    void MtbdCopyList(GPUPtr dst, GPUPtr src, GPUPtr srcOffsets, unsigned int rowCount, unsigned int rowLength);
+
+    void MtbdRatesRead(GPUPtr frequencies, GPUPtr migration, GPUPtr crossBirth, GPUPtr saved, GPUPtr mapped,
+                       unsigned int frequencyCount, unsigned int matrixCount, unsigned int crossCount);
+
+    void MtbdRatesSame(GPUPtr frequencies, GPUPtr migration, GPUPtr crossBirth, GPUPtr saved, GPUPtr flag,
+                       unsigned int frequencyCount, unsigned int matrixCount, unsigned int crossCount, unsigned int d,
+                       unsigned int matrixStride);
+
+    void MtbdForwardSteps(GPUPtr partials, GPUPtr density, GPUPtr top, GPUPtr scale, GPUPtr branchX, GPUPtr tableF,
+                          GPUPtr tableG, GPUPtr opInts, GPUPtr opReals, GPUPtr opCoef, GPUPtr epoch, GPUPtr blockLast,
+                          GPUPtr levelOps, GPUPtr chunks, GPUPtr steps, unsigned int firstChunk, unsigned int d,
+                          unsigned int levelStride, unsigned int derivatives, unsigned int cladogenetic,
+                          unsigned int storeX, unsigned int chunkCount, unsigned int width);
+
+    void MtbdLogNorms(GPUPtr scale, GPUPtr logNorm, GPUPtr scaleBuffers, GPUPtr opInts, GPUPtr levelOps,
+                      unsigned int count);
+
+    void MtbdStems(GPUPtr density, GPUPtr tableF, GPUPtr tableG, GPUPtr branches, GPUPtr weights, GPUPtr blockLast,
+                   GPUPtr top, GPUPtr partials, GPUPtr stemOffsets, unsigned int stemCount, unsigned int d,
+                   unsigned int derivatives, unsigned int levelStride);
+
+    void MtbdReverseSteps(GPUPtr density, GPUPtr scales, GPUPtr tops, GPUPtr adjoint, GPUPtr branchX, GPUPtr tableF,
+                          GPUPtr tableG, GPUPtr opInts, GPUPtr opReals, GPUPtr opValues, GPUPtr epoch,
+                          GPUPtr blockLast, GPUPtr levelOps, GPUPtr chunks, GPUPtr steps, GPUPtr opEntries,
+                          GPUPtr entries, GPUPtr terms, GPUPtr sources, GPUPtr scratchYBar, GPUPtr scratchX,
+                          unsigned int firstChunk, unsigned int d, unsigned int levelStride, unsigned int derivatives,
+                          unsigned int cladogenetic, unsigned int chunkCount, unsigned int width);
+
+    void MtbdTreeGradients(GPUPtr segments, GPUPtr segmentOps, GPUPtr terms, GPUPtr gradients,
+                           unsigned int segmentCount, unsigned int d, unsigned int cladogenetic);
+
+    void MtbdForwardTips(GPUPtr partials, GPUPtr density, GPUPtr scale, GPUPtr opInts, GPUPtr opCoef, GPUPtr levelOps,
+                         unsigned int count, unsigned int d);
+
+    void MtbdReverseTips(GPUPtr density, GPUPtr scales, GPUPtr adjoint, GPUPtr opInts, GPUPtr opValues, GPUPtr epoch,
+                         GPUPtr levelOps, GPUPtr terms, GPUPtr sources, unsigned int count, unsigned int d,
+                         unsigned int cladogenetic);
+
+    void MtbdTableUpload(GPUPtr src, GPUPtr rates, GPUPtr eGrid, GPUPtr pieces, GPUPtr ages, GPUPtr blockH,
+                         GPUPtr nodeInfo, GPUPtr blocks, GPUPtr cellBlock, GPUPtr blockLast, const unsigned int* ends);
+
+    void MtbdTableReads(GPUPtr eGrid, GPUPtr pieces, GPUPtr ages, GPUPtr readRows, GPUPtr readWeights, GPUPtr nodeE,
+                        GPUPtr gaussE, unsigned int nodeCount, unsigned int gaussCount, unsigned int gridSize,
+                        unsigned int pieceCount, unsigned int d);
+
+    void MtbdCellExponents(GPUPtr epoch, GPUPtr nodeInfo, GPUPtr cellBlock, GPUPtr blockH, GPUPtr nodeE,
+                           GPUPtr nodeSlope, GPUPtr gaussE, GPUPtr nodeA, GPUPtr nodeASlope, GPUPtr gaussA,
+                           GPUPtr omega, GPUPtr work, unsigned int nodeCount, unsigned int cellCount, unsigned int d,
+                           unsigned int points, unsigned int derivatives, unsigned int cladogenetic);
+
+    void MtbdCellExponentials(GPUPtr omega, GPUPtr powers, GPUPtr m, GPUPtr mInverse, GPUPtr work, GPUPtr cellBlock,
+                              unsigned int cellCount, unsigned int d, unsigned int squarings);
+
+    void MtbdTableChains(GPUPtr m, GPUPtr mInverse, GPUPtr f, GPUPtr g, GPUPtr blocks, unsigned int blockCount,
+                         unsigned int d);
+
+    void MtbdTableLevels(GPUPtr nodeA, GPUPtr nodeASlope, GPUPtr f, GPUPtr g, GPUPtr work, GPUPtr nodeInfo,
+                         GPUPtr blockH, unsigned int nodeCount, unsigned int d, unsigned int levelStride,
+                         unsigned int derivatives, unsigned int slopeDiagonal);
+
+    void MtbdGatheredLevels(GPUPtr gathered, GPUPtr slotList, GPUPtr forwardBar, GPUPtr inverseBar,
+                            unsigned int nodeCount, unsigned int levels, unsigned int d, unsigned int levelStride,
+                            unsigned int slotCount);
+
+    void MtbdTableNodesGrad(GPUPtr nodeA, GPUPtr nodeASlope, GPUPtr f, GPUPtr g, GPUPtr fBar, GPUPtr gBar,
+                            GPUPtr aBar, GPUPtr aSlopeBar, GPUPtr nodeInfo, GPUPtr blockH, GPUPtr work,
+                            unsigned int nodeCount, unsigned int d, unsigned int derivatives,
+                            unsigned int slopeDiagonal, unsigned int levelStride);
+
+    void MtbdTableChainGrad(GPUPtr m, GPUPtr mInverse, GPUPtr work, GPUPtr blocks, unsigned int d,
+                            unsigned int blockCount);
+
+    void MtbdTableCellsGrad(GPUPtr f, GPUPtr g, GPUPtr work, GPUPtr cellBlock, GPUPtr mBar, GPUPtr mInverseBar,
+                            unsigned int cellCount, unsigned int d);
+
+    void MtbdCellExponentialsGrad(GPUPtr omega, GPUPtr powers, GPUPtr mBar, GPUPtr mInverseBar, GPUPtr omegaBar,
+                                  GPUPtr work, GPUPtr cellBlock, unsigned int cellCount, unsigned int d,
+                                  unsigned int squarings);
+
+    void MtbdMagnusGrad(GPUPtr gaussA, GPUPtr omegaBar, GPUPtr gaussBar, GPUPtr blockH, GPUPtr cellBlock, GPUPtr work,
+                        unsigned int cellCount, unsigned int d, unsigned int points);
+
+    void MtbdSinkCalls(GPUPtr epoch, GPUPtr sinkInfo, GPUPtr aBar, GPUPtr aSlopeBar, GPUPtr gaussBar, GPUPtr nodeE,
+                       GPUPtr nodeSlope, GPUPtr gaussE, GPUPtr terms, GPUPtr cotangent, GPUPtr source,
+                       GPUPtr pointSources, GPUPtr slopeSources, unsigned int clear, unsigned int nodeCount,
+                       unsigned int d, unsigned int derivatives, unsigned int cladogenetic, unsigned int groupCount);
+
+    void MtbdSinkDeposit(GPUPtr source, GPUPtr readRows, GPUPtr readWeights, GPUPtr sinkChunks, GPUPtr pointSources,
+                         GPUPtr slopeSources, unsigned int color, unsigned int chunkCount, unsigned int nodeCount,
+                         unsigned int d, unsigned int slots);
+
+    void MtbdSinkSums(GPUPtr aBar, GPUPtr aSlopeBar, GPUPtr gaussBar, GPUPtr nodeE, GPUPtr nodeSlope, GPUPtr gaussE,
+                      GPUPtr terms, GPUPtr cotangent, GPUPtr sinkChunks, GPUPtr sums, unsigned int chunkCount,
+                      unsigned int threads, unsigned int entries, unsigned int nodeCount, unsigned int d,
+                      unsigned int derivatives, unsigned int cladogenetic);
+
+    void MtbdSinkTotals(GPUPtr sums, GPUPtr epochSums, GPUPtr epochChunks, unsigned int entries, unsigned int epochs);
+
+    void MtbdStepStages(GPUPtr eGrid, GPUPtr epoch, GPUPtr stepInfo, GPUPtr stepH, GPUPtr stepE, GPUPtr stepShift,
+                        unsigned int stepCount, unsigned int d, unsigned int cladogenetic);
+
+    void MtbdCostateFlush(GPUPtr stepInfo, GPUPtr epoch, GPUPtr eGrid, GPUPtr pointSources, GPUPtr slopeSources,
+                          unsigned int nodeCount, unsigned int pointActive, unsigned int d, unsigned int cladogenetic);
+
+    void MtbdCostateSegments(GPUPtr stepE, GPUPtr stepShift, GPUPtr stepH, GPUPtr epoch, GPUPtr pointSources,
+                             GPUPtr segments, GPUPtr q, unsigned int segmentCount, unsigned int d,
+                             unsigned int cladogenetic);
+
+    void MtbdCostateMerge(GPUPtr q, GPUPtr prefix, unsigned int groupSize, unsigned int groupCount,
+                          unsigned int segmentCount, unsigned int d);
+
+    void MtbdCostateScan(GPUPtr prefix, GPUPtr y, unsigned int groupSize, unsigned int groupCount, unsigned int d);
+
+    void MtbdCostateStages(GPUPtr stepE, GPUPtr stepShift, GPUPtr stepH, GPUPtr epoch, GPUPtr pointSources,
+                           GPUPtr slopeSources, GPUPtr segments, GPUPtr prefix, GPUPtr y, GPUPtr stepY, unsigned int groupSize,
+                           unsigned int slopeActive, unsigned int segmentCount, unsigned int d,
+                           unsigned int cladogenetic);
+
+    void MtbdCostateRates(GPUPtr stepE, GPUPtr stepY, GPUPtr segments, GPUPtr sums, unsigned int segmentCount,
+                          unsigned int entries, unsigned int d);
+
+    void MtbdCostateTotals(GPUPtr sums, GPUPtr segments, GPUPtr totals, unsigned int segmentCount,
+                           unsigned int entries, unsigned int epochs);
+#endif
+
+    void TiledBatchGemmABt(GPUPtr A, GPUPtr B, GPUPtr C, unsigned int matrixCount);
+
+    void TiledBatchGemmAtB(GPUPtr A, GPUPtr B, GPUPtr C, unsigned int matrixCount);
+
+    void ReduceMatrices(GPUPtr src, GPUPtr dst, unsigned int matrixCount);
+
+    void ApplyComplexLoewnerInPlace(GPUPtr transformed, GPUPtr eigenValues,
+        GPUPtr branchLengths, GPUPtr blockStarts, GPUPtr blockDims,
+        unsigned int matrixCount, unsigned int stateCount, unsigned int numBlocks);
+
+    void LoewnerExpPrecompute(GPUPtr eigenValues, GPUPtr branchLengths,
+        GPUPtr blockStarts, GPUPtr blockDims, GPUPtr loewnerExp,
+        unsigned int matrixCount, unsigned int stateCount, unsigned int numBlocks);
+
+    void ApplyComplexLoewnerInPlacePrecomp(GPUPtr transformed, GPUPtr eigenValues,
+        GPUPtr branchLengths, GPUPtr blockStarts, GPUPtr blockDims, GPUPtr loewnerExp,
+        unsigned int matrixCount, unsigned int stateCount, unsigned int numBlocks);
+
+    void TiledSingleGemmAtB(GPUPtr A, GPUPtr B, GPUPtr C);
+
+    void TiledSingleGemmABt(GPUPtr A, GPUPtr B, GPUPtr C);
+
+
+    void ProjectPartialsToEigenbasis(GPUPtr partials, GPUPtr inverseEvec,
+        GPUPtr partialsTilde, GPUPtr bufferIndices,
+        unsigned int bufferCount, unsigned int stateCount, unsigned int stride);
+
+
+    void ProjectHazardsToEigen(GPUPtr partials,
+                                GPUPtr hazardAdjoints,
+                                GPUPtr evecT,
+                                GPUPtr opUOff, GPUPtr opKIn,
+                                GPUPtr opKAcc, GPUPtr opHasAcc,
+                                GPUPtr hazardEigenPerOp,
+                                unsigned int opCount,
+                                unsigned int stateCount);
+
+    void CoalescentSlab(GPUPtr partials, GPUPtr partialAdj,
+        GPUPtr sizes, GPUPtr coalescent, GPUPtr popSizeGrad,
+        GPUPtr coalDestBufs, GPUPtr coalLeftAccBufs, GPUPtr coalRightAccBufs,
+        GPUPtr coalIntervals,
+        unsigned int coalSlabOffset,
+        unsigned int coalCount, unsigned int stateCount, unsigned int stride);
+
+    void AdjointBranchSlabLocal(
+        GPUPtr partials, GPUPtr partialAdj, GPUPtr scratchYBar,
+        GPUPtr evecT,
+        GPUPtr eigenValues, GPUPtr blockStarts, GPUPtr blockDims,
+        GPUPtr hazardAdjoints, GPUPtr hazardEigenPerOp,
+        GPUPtr slabBlockBranchIdx, GPUPtr slabBlockChunkStart,
+        GPUPtr slabBlockChunkLen,  GPUPtr slabBlockChunkIdx,
+        GPUPtr branchKb, GPUPtr branchKTop,
+        GPUPtr branchTopBuf, GPUPtr branchOpFirst,
+        GPUPtr branchTimeStart, GPUPtr branchT,
+        GPUPtr slabCarryOut, GPUPtr slabAStash, GPUPtr slabYBottomEigen,
+        GPUPtr slabAlpha,
+        int useAnchor,
+        unsigned int blockBase, unsigned int numBlocks,
+        unsigned int numEvBlocks,
+        unsigned int stateCount, unsigned int stride);
+
+    void AdjointBranchSlabSpinePerBranch(
+        GPUPtr slabCarryOut, GPUPtr slabCarryPrefix,
+        GPUPtr slabAlpha, GPUPtr blockStarts, GPUPtr blockDims,
+        GPUPtr branchSlabList, GPUPtr branchKb, GPUPtr branchFirstBlock,
+        int useAnchor,
+        unsigned int branchSlabOffset, unsigned int numBranches,
+        unsigned int opsPerBlock, unsigned int stateCount);
+
+    void AdjointBranchSlabApply(
+        GPUPtr partialAdj, GPUPtr scratchYBar,
+        GPUPtr inverseEvecT,
+        GPUPtr slabAStash, GPUPtr slabCarryPrefix, GPUPtr slabYBottomEigen,
+        GPUPtr slabBlockBranchIdx, GPUPtr slabBlockChunkStart,
+        GPUPtr slabBlockChunkLen,  GPUPtr slabBlockChunkIdx,
+        GPUPtr branchKb, GPUPtr branchBotBuf, GPUPtr branchOpFirst,
+        GPUPtr blockStarts, GPUPtr blockDims,
+        unsigned int blockBase, unsigned int numBlocks,
+        unsigned int numEvBlocks, unsigned int opsPerBlock,
+        unsigned int stateCount, unsigned int stride);
+
+
+    void ForwardBranchSlab(
+        GPUPtr partials, GPUPtr partialsTilde,
+        GPUPtr evecT,
+        GPUPtr eigenValues, GPUPtr blockStarts, GPUPtr blockDims,
+        GPUPtr slabBlockBranchIdx, GPUPtr slabBlockChunkStart,
+        GPUPtr slabBlockChunkLen,  GPUPtr slabBlockChunkIdx,
+        GPUPtr branchKb, GPUPtr branchTopBuf, GPUPtr branchBotBuf,
+        GPUPtr branchOpFirst, GPUPtr branchTimeStart, GPUPtr branchT,
+        GPUPtr opInBufOff,
+        unsigned int blockBase, unsigned int numBlocks,
+        unsigned int numEvBlocks,
+        unsigned int stateCount, unsigned int stride);
+
+    void ForwardCoalescentSlab(
+        GPUPtr partials, GPUPtr partialsTilde,
+        GPUPtr inverseEvecT,
+        GPUPtr sizes, GPUPtr coalescent,
+        GPUPtr coalDestBufs, GPUPtr coalLeftAccBufs, GPUPtr coalRightAccBufs,
+        GPUPtr coalIntervals,
+        unsigned int coalSlabOffset, unsigned int coalCount,
+        unsigned int stateCount, unsigned int stride);
 
 protected:
     void LoadKernels();

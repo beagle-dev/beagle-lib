@@ -1,4 +1,3 @@
-
 #define multBy4(x)  ((x) << 2)
 #define multBy16(x) ((x) << 4)
 
@@ -30,7 +29,7 @@
     int u = tx + deltaPartialsByState + deltaPartialsByMatrix;
 
 #define DETERMINE_INDICES_4_MULTI_2_GPU()\
-          KW_GLOBAL_VAR REAL* KW_RESTRICT partials3 =  partials + ptrOffsets[opIndexPtr + 4];\
+          KW_GLOBAL_VAR REAL* KW_RESTRICT partials3 =  partials + POOL_SLOT(ptrOffsets[opIndexPtr + 4], partialsStride);\
     const KW_GLOBAL_VAR REAL* KW_RESTRICT matrix1   =  matrices + ptrOffsets[opIndexPtr + 5];\
     const KW_GLOBAL_VAR REAL* KW_RESTRICT matrix2   =  matrices + ptrOffsets[opIndexPtr + 6];
 
@@ -38,14 +37,15 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowingMulti(KW_GLOBAL_VAR REAL* KW_
                                                          const KW_GLOBAL_VAR REAL* KW_RESTRICT matrices,
                                                          const KW_GLOBAL_VAR unsigned int* KW_RESTRICT ptrOffsets,
                                                          int gridStartOp,
-                                                         int totalPatterns) {
+                                                         int totalPatterns,
+                 int partialsStride) {
 
-#ifdef FW_OPENCL_CPU // CPU/MIC implementation
-    todo(); // TODO
+#ifdef FW_OPENCL_CPU // CPU/MIC implementationt
+    todo(); // TODOg
 #else // GPU implementation
     DETERMINE_INDICES_4_MULTI_1_GPU();
-    const KW_GLOBAL_VAR REAL* KW_RESTRICT partials1 =  partials + ptrOffsets[opIndexPtr + 2];
-    const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 =  partials + ptrOffsets[opIndexPtr + 3];
+    const KW_GLOBAL_VAR REAL* KW_RESTRICT partials1 =  partials + POOL_SLOT(ptrOffsets[opIndexPtr + 2], partialsStride);
+    const KW_GLOBAL_VAR REAL* KW_RESTRICT partials2 =  partials + POOL_SLOT(ptrOffsets[opIndexPtr + 3], partialsStride);
     DETERMINE_INDICES_4_MULTI_2_GPU();
 
 
@@ -58,12 +58,15 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowingMulti(KW_GLOBAL_VAR REAL* KW_
 #endif // FW_OPENCL_CPU
 }
 
+#ifndef CUDA_TENSOR_CORES // kernels4DerivativesTensorCore.cu has the tensor-core version of this kernel
 KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowing(KW_GLOBAL_VAR REAL* KW_RESTRICT partials1,
                                                     KW_GLOBAL_VAR REAL* KW_RESTRICT partials2,
                                                     KW_GLOBAL_VAR REAL* KW_RESTRICT partials3,
                                                     KW_GLOBAL_VAR REAL* KW_RESTRICT matrices1,
                                                     KW_GLOBAL_VAR REAL* KW_RESTRICT matrices2,
-                                                    int endPattern) {
+                                                    KW_GLOBAL_VAR REAL* KW_RESTRICT scalingFactors,
+                                                    int endPattern,
+                                                    int fixedScale) {
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     todo(); // TODO
 #else // GPU implementation
@@ -74,7 +77,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowing(KW_GLOBAL_VAR REAL* KW_RESTR
     KW_LOCAL_MEM REAL sPartials2[PATTERN_BLOCK_SIZE * 4 * 4];
     /* copy PADDED_STATE_COUNT * PATTERN_BLOCK_SIZE lengthed partials*/
     if (pattern < endPattern) {
-        sPartials1[multBy16(patIdx) | tx] = partials1[y | tx]; /*All coalesced memory*/
+        sPartials1[multBy16(patIdx) | tx] = partials1[y | tx] * GROWING_SCALE_GPU(pattern); /*All coalesced memory*/
         sPartials2[multBy16(patIdx) | tx] = partials2[y | tx];
     } else {
         sPartials1[multBy16(patIdx) | tx] = 0;
@@ -127,13 +130,16 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowing(KW_GLOBAL_VAR REAL* KW_RESTR
     }
 #endif // FW_OPENCL_CPU
 }
+#endif // CUDA_TENSOR_CORES
 
 KW_GLOBAL_KERNEL void kernelPartialsStatesGrowing(KW_GLOBAL_VAR REAL* KW_RESTRICT partials1,
                                                   KW_GLOBAL_VAR int*  KW_RESTRICT states2,
                                                   KW_GLOBAL_VAR REAL* KW_RESTRICT partials3,
                                                   KW_GLOBAL_VAR REAL* KW_RESTRICT matrices1,
                                                   KW_GLOBAL_VAR REAL* KW_RESTRICT matrices2,
-                                                  int endPattern) {
+                                                  KW_GLOBAL_VAR REAL* KW_RESTRICT scalingFactors,
+                                                  int endPattern,
+                                                  int fixedScale) {
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     todo(); // TODO
 #else // GPU implementation
@@ -144,7 +150,7 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesGrowing(KW_GLOBAL_VAR REAL* KW_RESTRIC
     KW_LOCAL_MEM REAL sPartials1[PATTERN_BLOCK_SIZE * 4 * 4];
     /* copy PADDED_STATE_COUNT * PATTERN_BLOCK_SIZE lengthed partials*/
     if (pattern < endPattern) {
-        sPartials1[multBy16(patIdx) | tx] = partials1[y | tx]; /*All coalesced memory*/
+        sPartials1[multBy16(patIdx) | tx] = partials1[y | tx] * GROWING_SCALE_GPU(pattern); /*All coalesced memory*/
     } else {
         sPartials1[multBy16(patIdx) | tx] = 0;
     }
@@ -197,7 +203,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsEdgeFirstDerivatives(KW_GLOBAL_VAR R
                                                                  KW_GLOBAL_VAR unsigned int* KW_RESTRICT instructions,
                                                                  KW_GLOBAL_VAR REAL* KW_RESTRICT weights,
                                                                  int skip,
-                                                                 int totalPatterns, int categoryCount) {
+                                                                 int totalPatterns, int categoryCount, int partialsStride) {
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     todo(); // Not implemented
 #else // GPU implementation
@@ -212,8 +218,8 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsEdgeFirstDerivatives(KW_GLOBAL_VAR R
     int node = KW_GROUP_ID_1;
     int instructionOffset = (skip + node) * 3;
 
-    unsigned int partials1Offset = instructions[instructionOffset + 0];
-    unsigned int partials2Offset = instructions[instructionOffset + 1];
+    POOL_OFFSET  partials1Offset = POOL_SLOT(instructions[instructionOffset + 0], partialsStride);
+    POOL_OFFSET  partials2Offset = POOL_SLOT(instructions[instructionOffset + 1], partialsStride);
     unsigned int matrices1Offset = instructions[instructionOffset + 2];
 
     KW_LOCAL_MEM REAL sMatrix2[16];
@@ -326,7 +332,7 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesEdgeFirstDerivatives(KW_GLOBAL_VAR REA
                                                                KW_GLOBAL_VAR unsigned int* KW_RESTRICT instructions,
                                                                KW_GLOBAL_VAR REAL* KW_RESTRICT weights,
                                                                int skip,
-                                                               int totalPatterns, int categoryCount) {
+                                                               int totalPatterns, int categoryCount, int partialsStride, int statesStride) {
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     todo(); // Not implemented
 #else // GPU implementation
@@ -341,8 +347,8 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesEdgeFirstDerivatives(KW_GLOBAL_VAR REA
     int node = KW_GROUP_ID_1;
     int instructionOffset = (skip + node) * 3;
 
-    unsigned int states1Offset   = instructions[instructionOffset + 0];
-    unsigned int partials2Offset = instructions[instructionOffset + 1];
+    POOL_OFFSET  states1Offset   = POOL_SLOT(instructions[instructionOffset + 0], statesStride);
+    POOL_OFFSET  partials2Offset = POOL_SLOT(instructions[instructionOffset + 1], partialsStride);
     unsigned int matrices1Offset = instructions[instructionOffset + 2];
 
     KW_LOCAL_MEM REAL sMatrix2[16];
@@ -460,7 +466,9 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesCrossProducts(KW_GLOBAL_VAR REAL* KW_R
                                                         const int categoryCount,
                                                         const int rateOffset,
                                                         const int accumulate,
-                                                        const int missingState) {
+                                                        const int missingState,
+                 const int partialsStride,
+                 const int statesStride) {
   #ifdef FW_OPENCL_CPU // CPU/MIC implementation
       todo(); // Not implemented
   #else // GPU implementation
@@ -504,8 +512,8 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesCrossProducts(KW_GLOBAL_VAR REAL* KW_R
            node += numNodeBlocks) {
   
           int instructionOffset = (skip + node) * 2;
-          unsigned int statesOffset = instructions[instructionOffset + 0];
-          unsigned int preOffset = instructions[instructionOffset + 1];
+          POOL_OFFSET statesOffset = POOL_SLOT(instructions[instructionOffset + 0], statesStride);
+          POOL_OFFSET preOffset = POOL_SLOT(instructions[instructionOffset + 1], partialsStride);
   
           const REAL edgeLength = lengths0[skip + node];   
   
@@ -619,7 +627,8 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsCrossProducts(KW_GLOBAL_VAR REAL* KW
                                                          const int totalNodes,
                                                          const int categoryCount,
                                                          const int rateOffset,
-                                                         const int accumulate) {
+                                                         const int accumulate,
+                 const int partialsStride) {
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     todo(); // Not implemented
 #else // GPU implementation
@@ -663,8 +672,8 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsCrossProducts(KW_GLOBAL_VAR REAL* KW
          node += numNodeBlocks) {
 
         int instructionOffset = (skip + node) * 2;
-        unsigned int preOffset = instructions[instructionOffset + 0];
-        unsigned int postOffset = instructions[instructionOffset + 1];
+        POOL_OFFSET preOffset = POOL_SLOT(instructions[instructionOffset + 0], partialsStride);
+        POOL_OFFSET postOffset = POOL_SLOT(instructions[instructionOffset + 1], partialsStride);
 
         const REAL edgeLength = lengths0[skip + node];   
 

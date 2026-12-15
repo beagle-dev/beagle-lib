@@ -49,17 +49,18 @@
  *   SPECTRAL_COMMON_SMEM_GPU()
  *   SPECTRAL_LOAD_PARTIALS1_GPU() / SPECTRAL_LOAD_PARTIALS2_GPU()
  *   SPECTRAL_LOAD_SCALE_GPU()
- *   SPECTRAL_EXP_TERMS_GPU(N)                 — e^{Dt} of child N: sDsN, sCsN, sNbN
+ *   SPECTRAL_EXP_TERMS_GPU(N)                 — e^{Dt} - I of child N: sDsN, sCsN, sNbN
  *   SPECTRAL_TO_EIGEN_GPU(DIR, N, X)          — block-peel: V^{-1} X or V^T X → sQN
  *   SPECTRAL_TO_EIGEN_STATES_GPU(DIR, N, ST)  — a matrix row for a tip state → sQN
  *   SPECTRAL_TO_EIGEN_BOTH_GPU(D1, X1, D2, X2) — both children in one peel loop
- *   SPECTRAL_EXP_GPU(DIR, N)                  — sQN ← e^{Dt} sQN or e^{Dt}^T sQN
+ *   SPECTRAL_EXP_GPU(DIR, N)                  — sQN ← (e^{Dt} - I) sQN or (e^{Dt} - I)^T sQN
  *   SPECTRAL_EXP_BOTH_GPU(D1, D2)             — both children
- *   SPECTRAL_FROM_EIGEN_GPU(DIR, N, SUM)      — block-peel: V sQN or V^{-T} sQN
- *   SPECTRAL_FROM_EIGEN_BOTH_GPU(D1, D2)      — both children, into sum1 and sum2
+ *   SPECTRAL_FROM_EIGEN_GPU(DIR, N, SUM, X)   — block-peel: V sQN or V^{-T} sQN, plus x
+ *   SPECTRAL_FROM_EIGEN_BOTH_GPU(D1, X1, D2, X2) — both children, into sum1 and sum2
  *   SPECTRAL_WRITE_NO_SCALE_GPU()
  *   SPECTRAL_WRITE_FIXED_SCALE_GPU()
  *   SPECTRAL_WRITE_AUTO_SCALE_GPU()
+ *   SPECTRAL_NON_NEGATIVE(X)                  — X clamped at zero, NaN passes (the CPU's nonNegative)
  */
 
 /* ── FMA helper ─────────────────────────────────────────────────────────── */
@@ -180,7 +181,8 @@
  * imaginary parts | pair positions]; distancesN[matrix] = branch length *
  * category rate. The forward rotation of every eigenstate is then
  *   y_k = sDs[k] u_k + sCs[k] u_{sNb[k]}
- * with sDs = c, sCs = s for the first of a pair, -s for the second and 0 for
+ * with sDs = c - 1 (as e^{at} - 1 - 2 e^{at} sin(bt/2)^2, for the reason given
+ * at SPECTRAL_X_PARTIALS), sCs = s for the first of a pair, -s for the second and 0 for
  * a real eigenvalue, and sNb[k] the other eigenstate of k's pair (k itself if
  * real). Both eigenstates of a pair take a and b from the first, as on the
  * CPU. No fence: the steps that read these start with one. */
@@ -189,11 +191,12 @@
         const int  pos   = (int) eigenValues##N[2 * PADDED_STATE_COUNT + state]; \
         const int  first = (pos < 0) ? state - 1 : state; \
         const REAL t     = distances##N[matrix]; \
-        const REAL e     = exp(eigenValues##N[first] * t); \
-        REAL cv, sv; \
-        SPECTRAL_SINCOS(eigenValues##N[PADDED_STATE_COUNT + first] * t, sv, cv); \
-        sDs##N[state] = e * cv; \
-        sCs##N[state] = (REAL) pos * e * sv; \
+        const REAL em1   = expm1(eigenValues##N[first] * t); \
+        REAL cv, sv; /* of bt / 2 */ \
+        SPECTRAL_SINCOS((REAL) 0.5 * eigenValues##N[PADDED_STATE_COUNT + first] * t, sv, cv); \
+        const REAL es    = (REAL) 2 * sv * (em1 + (REAL) 1); \
+        sDs##N[state] = em1 - es * sv; \
+        sCs##N[state] = (REAL) pos * es * cv; \
         sNb##N[state] = state + pos; \
     }
 
@@ -201,16 +204,22 @@
 /* A = V^{-1} (FORWARD) or V^T (BACKWARD) of child N, through sBufN.
  * X: sP1, sP2, or another child's sQ holding an intermediate vector.
  * q[k] = Σ_j A[j*S + k] X[j]. Scoped in {} so q_loc does not collide across
- * consecutive invocations. */
+ * consecutive invocations. Here and in the other peel loops, a block's rows
+ * past the last pattern skip the FMAs (with one pattern, all but the first of
+ * the PATTERN_BLOCK_SIZE rows): they still load their part of the matrix
+ * blocks and reach every fence, and only their own rows of sQ (zeros) are
+ * written; no other row reads them, and they write no global memory. */
 #define SPECTRAL_TO_EIGEN_GPU(DIRECTION, N, X) \
     { \
         REAL q_loc = (REAL)0; \
+        KW_NO_UNROLL \
         for (int i = 0; i < PADDED_STATE_COUNT; i += BLOCK_PEELING_SIZE) { \
             if (patIdx < BLOCK_PEELING_SIZE) \
                 sBuf##N[patIdx][state] = SPECTRAL_TO_EIGEN_MATRIX_##DIRECTION(N)[(i + patIdx) * PADDED_STATE_COUNT + state]; \
             KW_LOCAL_FENCE; \
-            for (int j = 0; j < BLOCK_PEELING_SIZE; j++) \
-                SPECTRAL_FMA(sBuf##N[j][state], X[patIdx][i + j], q_loc); \
+            if (pattern < totalPatterns) \
+                for (int j = 0; j < BLOCK_PEELING_SIZE; j++) \
+                    SPECTRAL_FMA(sBuf##N[j][state], X[patIdx][i + j], q_loc); \
             KW_LOCAL_FENCE; \
         } \
         sQ##N[patIdx][state] = q_loc; \
@@ -241,16 +250,18 @@
 #define SPECTRAL_TO_EIGEN_BOTH_GPU(DIRECTION1, X1, DIRECTION2, X2) \
     { \
         REAL q_loc1 = (REAL)0, q_loc2 = (REAL)0; \
+        KW_NO_UNROLL \
         for (int i = 0; i < PADDED_STATE_COUNT; i += BLOCK_PEELING_SIZE) { \
             if (patIdx < BLOCK_PEELING_SIZE) { \
                 sBuf1[patIdx][state] = SPECTRAL_TO_EIGEN_MATRIX_##DIRECTION1(1)[(i + patIdx) * PADDED_STATE_COUNT + state]; \
                 sBuf2[patIdx][state] = SPECTRAL_TO_EIGEN_MATRIX_##DIRECTION2(2)[(i + patIdx) * PADDED_STATE_COUNT + state]; \
             } \
             KW_LOCAL_FENCE; \
-            for (int j = 0; j < BLOCK_PEELING_SIZE; j++) { \
-                SPECTRAL_FMA(sBuf1[j][state], X1[patIdx][i + j], q_loc1); \
-                SPECTRAL_FMA(sBuf2[j][state], X2[patIdx][i + j], q_loc2); \
-            } \
+            if (pattern < totalPatterns) \
+                for (int j = 0; j < BLOCK_PEELING_SIZE; j++) { \
+                    SPECTRAL_FMA(sBuf1[j][state], X1[patIdx][i + j], q_loc1); \
+                    SPECTRAL_FMA(sBuf2[j][state], X2[patIdx][i + j], q_loc2); \
+                } \
             KW_LOCAL_FENCE; \
         } \
         sQ1[patIdx][state] = q_loc1; \
@@ -284,38 +295,59 @@
     } \
     KW_LOCAL_FENCE;
 
-/* ── From the eigen basis: SUM += (B sQN)[state], block-peeled ──────────── */
+/* ── x itself, which the products add ───────────────────────────────────── */
+/* P x = x + V (e^{Dt} - I) V^{-1} x (P^T x likewise): V e^{Dt} V^{-1} x as it
+ * stands loses the small entries of a short branch's product to cancellation.
+ * x's own element, the X of SPECTRAL_FROM_EIGEN*: from local memory, or a tip
+ * state's (all ones when missing). */
+#define SPECTRAL_X_PARTIALS(X)  X[patIdx][state]
+#define SPECTRAL_X_STATES(STATES_ARR) \
+    ((pattern < totalPatterns && ((STATES_ARR)[pattern] == state || (STATES_ARR)[pattern] >= PADDED_STATE_COUNT)) ? (REAL)1 : (REAL)0)
+
+/* ── From the eigen basis: SUM += X + (B sQN)[state], block-peeled ─── */
 /* B = V (FORWARD) or V^{-T} (BACKWARD) of child N, through sBufN; SUM is the
  * caller's accumulator. Ends with a fence, so the caller may then overwrite
  * sQN. */
-#define SPECTRAL_FROM_EIGEN_GPU(DIRECTION, N, SUM) \
+#define SPECTRAL_FROM_EIGEN_GPU(DIRECTION, N, SUM, X) \
+    KW_NO_UNROLL \
     for (int i = 0; i < PADDED_STATE_COUNT; i += BLOCK_PEELING_SIZE) { \
         if (patIdx < BLOCK_PEELING_SIZE) \
             sBuf##N[patIdx][state] = SPECTRAL_FROM_EIGEN_MATRIX_##DIRECTION(N)[(i + patIdx) * PADDED_STATE_COUNT + state]; \
         KW_LOCAL_FENCE; \
-        for (int j = 0; j < BLOCK_PEELING_SIZE; j++) \
-            SPECTRAL_FMA(sBuf##N[j][state], sQ##N[patIdx][i + j], SUM); \
+        if (pattern < totalPatterns) \
+            for (int j = 0; j < BLOCK_PEELING_SIZE; j++) \
+                SPECTRAL_FMA(sBuf##N[j][state], sQ##N[patIdx][i + j], SUM); \
         KW_LOCAL_FENCE; \
-    }
+    } \
+    SUM += X;
 
 /* Both children in one peel loop. Declares sum1, sum2 at function scope so
  * SPECTRAL_WRITE_*_GPU can use them. */
-#define SPECTRAL_FROM_EIGEN_BOTH_GPU(DIRECTION1, DIRECTION2) \
+#define SPECTRAL_FROM_EIGEN_BOTH_GPU(DIRECTION1, X1, DIRECTION2, X2) \
     REAL sum1 = (REAL)0, sum2 = (REAL)0; \
+    KW_NO_UNROLL \
     for (int i = 0; i < PADDED_STATE_COUNT; i += BLOCK_PEELING_SIZE) { \
         if (patIdx < BLOCK_PEELING_SIZE) { \
             sBuf1[patIdx][state] = SPECTRAL_FROM_EIGEN_MATRIX_##DIRECTION1(1)[(i + patIdx) * PADDED_STATE_COUNT + state]; \
             sBuf2[patIdx][state] = SPECTRAL_FROM_EIGEN_MATRIX_##DIRECTION2(2)[(i + patIdx) * PADDED_STATE_COUNT + state]; \
         } \
         KW_LOCAL_FENCE; \
-        for (int j = 0; j < BLOCK_PEELING_SIZE; j++) { \
-            SPECTRAL_FMA(sBuf1[j][state], sQ1[patIdx][i + j], sum1); \
-            SPECTRAL_FMA(sBuf2[j][state], sQ2[patIdx][i + j], sum2); \
-        } \
+        if (pattern < totalPatterns) \
+            for (int j = 0; j < BLOCK_PEELING_SIZE; j++) { \
+                SPECTRAL_FMA(sBuf1[j][state], sQ1[patIdx][i + j], sum1); \
+                SPECTRAL_FMA(sBuf2[j][state], sQ2[patIdx][i + j], sum2); \
+            } \
         KW_LOCAL_FENCE; \
-    }
+    } \
+    sum1 += X1; \
+    sum2 += X2;
 
 /* ── Output writers ─────────────────────────────────────────────────────── */
+/* P x is computed as V (e^{Dt} (V^{-1} x)), so cancellation can leave small negative values; as the CPU's nonNegative
+ * (BeagleCPUSpectralImpl.hpp), a degree-2 product is clamped at zero, by a comparison rather than fmax, so a NaN passes
+ * through. */
+#define SPECTRAL_NON_NEGATIVE(X)  (((X) < (REAL)0) ? (REAL)0 : (X))
+
 #define SPECTRAL_WRITE_NO_SCALE_GPU() \
     if (pattern < totalPatterns) \
         partials3[u] = sum1 * sum2;
@@ -436,7 +468,17 @@ KW_DEVICE_FUNC void kernelSpectralBody(
 #endif
 
     SPECTRAL_EXP_BOTH_GPU(FORWARD, FORWARD)
-    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, FORWARD)   /* declares sum1, sum2 */
+#ifdef SPECTRAL_CHILD1_STATES
+    const REAL x1 = SPECTRAL_X_STATES(states1);
+#else
+    const REAL x1 = SPECTRAL_X_PARTIALS(sP1);
+#endif
+#ifdef SPECTRAL_CHILD2_STATES
+    const REAL x2 = SPECTRAL_X_STATES(states2);
+#else
+    const REAL x2 = SPECTRAL_X_PARTIALS(sP2);
+#endif
+    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, x1, FORWARD, x2)   /* declares sum1, sum2 */
 
 #ifdef SPECTRAL_USE_SCALING
     SPECTRAL_WRITE_FIXED_SCALE_GPU()
@@ -478,7 +520,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsNoScaleSpectral(
     SPECTRAL_EXP_TERMS_GPU(2)
     SPECTRAL_TO_EIGEN_BOTH_GPU(FORWARD, sP1, FORWARD, sP2)
     SPECTRAL_EXP_BOTH_GPU(FORWARD, FORWARD)
-    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, FORWARD)
+    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, SPECTRAL_X_PARTIALS(sP1), FORWARD, SPECTRAL_X_PARTIALS(sP2))
     SPECTRAL_WRITE_NO_SCALE_GPU()
 }
 
@@ -505,7 +547,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsFixedScaleSpectral(
     SPECTRAL_EXP_TERMS_GPU(2)
     SPECTRAL_TO_EIGEN_BOTH_GPU(FORWARD, sP1, FORWARD, sP2)
     SPECTRAL_EXP_BOTH_GPU(FORWARD, FORWARD)
-    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, FORWARD)
+    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, SPECTRAL_X_PARTIALS(sP1), FORWARD, SPECTRAL_X_PARTIALS(sP2))
     SPECTRAL_WRITE_FIXED_SCALE_GPU()
 }
 
@@ -534,7 +576,7 @@ KW_GLOBAL_KERNEL void kernelStatesPartialsNoScaleSpectral(
     SPECTRAL_TO_EIGEN_STATES_GPU(FORWARD, 1, states1)
     SPECTRAL_TO_EIGEN_GPU(FORWARD, 2, sP2)
     SPECTRAL_EXP_BOTH_GPU(FORWARD, FORWARD)
-    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, FORWARD)
+    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, SPECTRAL_X_STATES(states1), FORWARD, SPECTRAL_X_PARTIALS(sP2))
     SPECTRAL_WRITE_NO_SCALE_GPU()
 }
 
@@ -561,7 +603,7 @@ KW_GLOBAL_KERNEL void kernelStatesPartialsFixedScaleSpectral(
     SPECTRAL_TO_EIGEN_STATES_GPU(FORWARD, 1, states1)
     SPECTRAL_TO_EIGEN_GPU(FORWARD, 2, sP2)
     SPECTRAL_EXP_BOTH_GPU(FORWARD, FORWARD)
-    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, FORWARD)
+    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, SPECTRAL_X_STATES(states1), FORWARD, SPECTRAL_X_PARTIALS(sP2))
     SPECTRAL_WRITE_FIXED_SCALE_GPU()
 }
 
@@ -588,7 +630,7 @@ KW_GLOBAL_KERNEL void kernelStatesStatesNoScaleSpectral(
     SPECTRAL_TO_EIGEN_STATES_GPU(FORWARD, 1, states1)
     SPECTRAL_TO_EIGEN_STATES_GPU(FORWARD, 2, states2)
     SPECTRAL_EXP_BOTH_GPU(FORWARD, FORWARD)
-    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, FORWARD)
+    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, SPECTRAL_X_STATES(states1), FORWARD, SPECTRAL_X_STATES(states2))
     SPECTRAL_WRITE_NO_SCALE_GPU()
 }
 
@@ -614,7 +656,7 @@ KW_GLOBAL_KERNEL void kernelStatesStatesFixedScaleSpectral(
     SPECTRAL_TO_EIGEN_STATES_GPU(FORWARD, 1, states1)
     SPECTRAL_TO_EIGEN_STATES_GPU(FORWARD, 2, states2)
     SPECTRAL_EXP_BOTH_GPU(FORWARD, FORWARD)
-    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, FORWARD)
+    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, SPECTRAL_X_STATES(states1), FORWARD, SPECTRAL_X_STATES(states2))
     SPECTRAL_WRITE_FIXED_SCALE_GPU()
 }
 
@@ -642,7 +684,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsAutoScaleSpectral(
     SPECTRAL_EXP_TERMS_GPU(2)
     SPECTRAL_TO_EIGEN_BOTH_GPU(FORWARD, sP1, FORWARD, sP2)
     SPECTRAL_EXP_BOTH_GPU(FORWARD, FORWARD)
-    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, FORWARD)
+    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, SPECTRAL_X_PARTIALS(sP1), FORWARD, SPECTRAL_X_PARTIALS(sP2))
     SPECTRAL_WRITE_AUTO_SCALE_GPU()
 }
 
@@ -681,14 +723,14 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowingSpectral(
     SPECTRAL_EXP_GPU(FORWARD, 2)
     {
         REAL sibling = (REAL)0;
-        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 2, sibling)
+        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 2, sibling, SPECTRAL_X_PARTIALS(sP2))
         sQ2[patIdx][state] = sibling * sP1[patIdx][state];   /* p_par ⊙ P_2 x_sib */
     }
     SPECTRAL_TO_EIGEN_GPU(BACKWARD, 1, sQ2)
     SPECTRAL_EXP_GPU(BACKWARD, 1)
     {
         REAL sum = (REAL)0;
-        SPECTRAL_FROM_EIGEN_GPU(BACKWARD, 1, sum)
+        SPECTRAL_FROM_EIGEN_GPU(BACKWARD, 1, sum, SPECTRAL_X_PARTIALS(sQ2))
         if (pattern < totalPatterns)
             partials3[u] = sum;
     }
@@ -716,14 +758,14 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesGrowingSpectral(
     SPECTRAL_EXP_GPU(FORWARD, 2)
     {
         REAL sibling = (REAL)0;
-        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 2, sibling)
+        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 2, sibling, SPECTRAL_X_STATES(states2))
         sQ2[patIdx][state] = sibling * sP1[patIdx][state];   /* p_par ⊙ P_2 e_s */
     }
     SPECTRAL_TO_EIGEN_GPU(BACKWARD, 1, sQ2)
     SPECTRAL_EXP_GPU(BACKWARD, 1)
     {
         REAL sum = (REAL)0;
-        SPECTRAL_FROM_EIGEN_GPU(BACKWARD, 1, sum)
+        SPECTRAL_FROM_EIGEN_GPU(BACKWARD, 1, sum, SPECTRAL_X_PARTIALS(sQ2))
         if (pattern < totalPatterns)
             partials3[u] = sum;
     }
@@ -750,7 +792,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowingTopSpectral(
     SPECTRAL_EXP_TERMS_GPU(2)
     SPECTRAL_TO_EIGEN_BOTH_GPU(BACKWARD, sP1, FORWARD, sP2)
     SPECTRAL_EXP_BOTH_GPU(BACKWARD, FORWARD)
-    SPECTRAL_FROM_EIGEN_BOTH_GPU(BACKWARD, FORWARD)
+    SPECTRAL_FROM_EIGEN_BOTH_GPU(BACKWARD, SPECTRAL_X_PARTIALS(sP1), FORWARD, SPECTRAL_X_PARTIALS(sP2))
     SPECTRAL_WRITE_NO_SCALE_GPU()           /* (P_1^T p_par) ⊙ (P_2 p_sib) */
 }
 
@@ -775,7 +817,7 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesGrowingTopSpectral(
     SPECTRAL_TO_EIGEN_GPU(BACKWARD, 1, sP1)
     SPECTRAL_TO_EIGEN_STATES_GPU(FORWARD, 2, states2)
     SPECTRAL_EXP_BOTH_GPU(BACKWARD, FORWARD)
-    SPECTRAL_FROM_EIGEN_BOTH_GPU(BACKWARD, FORWARD)
+    SPECTRAL_FROM_EIGEN_BOTH_GPU(BACKWARD, SPECTRAL_X_PARTIALS(sP1), FORWARD, SPECTRAL_X_STATES(states2))
     SPECTRAL_WRITE_NO_SCALE_GPU()           /* (P_1^T p_par) ⊙ (P_2 e_s) */
 }
 
@@ -797,7 +839,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowingTopRootSpectral(
     SPECTRAL_EXP_GPU(FORWARD, 2)
     {
         REAL sibling = (REAL)0;
-        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 2, sibling)
+        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 2, sibling, SPECTRAL_X_PARTIALS(sP2))
         if (pattern < totalPatterns)
             partials3[u] = sibling * sP1[patIdx][state];
     }
@@ -820,465 +862,401 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesGrowingTopRootSpectral(
     SPECTRAL_EXP_GPU(FORWARD, 2)
     {
         REAL sibling = (REAL)0;
-        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 2, sibling)
+        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 2, sibling, SPECTRAL_X_STATES(states2))
         if (pattern < totalPatterns)
             partials3[u] = sibling * sP1[patIdx][state];
     }
 }
 
-/* ═══════════════════════════════════════════════════════════════════════════
- * Adjoint cross-product kernel — generic N-state (OpenCL-compatible)
- *
- * Single launch, all branches at once (see kernelAdjointMergedN below):
- * grid = (S, categoryCount, branchCount), block = ADJOINT_BLOCK_SP_N threads.
- * One block computes one gradient row-group (a single real row, or a
- * complex-conjugate pair) for one branch/category — pattern reduction and
- * the integral-transform + atomicAdd both happen in that one block, no
- * intermediate global scratch buffer. Per-branch buffers are resolved via
- * a device offset-queue against pooled origins (see ADJOINT_QUEUE_STRIDE
- * and kernelAdjointMergedN below) rather than passed individually.
- *
- * This superseded an earlier two-phase (Phase1/Phase2 + global `dOpBuf`
- * scratch) design, and an intermediate one-launch-per-branch / bucketed
- * (up to 4 launches) design — both were implemented, verified, and
- * benchmarked against this merged version before being removed; see
- * STATUS.md/TODO.md for the full history and benchmark numbers.
- * ═══════════════════════════════════════════════════════════════════════════*/
+/* ── Degree 2 (one child: BEAGLE_OP_NONE as child 2 or as the sibling) ─────
+ * As CPU-Spectral's calcDegree2Partials and calcDegree2PrePartials:
+ *   post-order:  dest = max(P_1 x_1, 0)      FORWARD; x_1 partials, or a tip state
+ *   pre-order:   dest = max(P_1^T p_par, 0)  BACKWARD; BOTTOM and TOP alike
+ * FixedScale divides by the pattern's factor. AUTO leaves a degree-2 node unscaled,
+ * so there is no AutoScale kernel. With no branch the host copies p_par.
+ * ────────────────────────────────────────────────────────────────────────── */
 
-#if defined(FW_OPENCL) && defined(DOUBLE_PRECISION)
-#pragma OPENCL EXTENSION cl_khr_int64_base_atomics : enable
-#endif
-
-#define ADJOINT_BLOCK_SP_N  128
-
-/* CAS-retry float/double atomic add, in its own KW_DEVICE_FUNC-free OpenCL
- * helper function rather than inlined as a macro at the call site.
- *
- * This split is load-bearing, not stylistic: with the CAS loop inlined
- * directly into kernelAdjointMergedN (compiled at PADDED_STATE_COUNT=32,
- * i.e. any state count that pads above 16 states, e.g. the 17-state case),
- * clEnqueueNDRangeKernel succeeds but clFinish() never returns — reproduced
- * down to a single block (no cross-block contention at all) and shown by
- * bisection to require *both* things at once: the atomic_cmpxchg call AND a
- * retry loop around it (a lone, non-looping atomic_cmpxchg — or the same
- * loop shape swapped for a different atomic like atomic_xchg — completes
- * fine; only "loop whose exit condition reads back an atomic's result"
- * hangs, regardless of do/while vs for(;;) syntax). That is consistent with
- * a known class of ROCm/LLVM AMDGPU backend bugs (this is ROCm 4.0.1, circa
- * 2020) around convergent-instruction handling for loops inlined into large,
- * register-heavy kernels; it is not a BEAGLE logic bug — the 16-state
- * (unpadded, S=16) build of the identical macro works correctly. Moving the
- * loop into its own `__attribute__((noinline))` function keeps it out of
- * the miscompiled inlined context and reliably avoids the hang. */
-#ifndef ADJOINT_ATOMIC_ADD_GPU  /* may already be defined if both IfDef files merged */
-#ifdef CUDA
-#define ADJOINT_ATOMIC_ADD_GPU(ptr, val)  atomicAdd((ptr), (REAL)(val))
-#elif defined(DOUBLE_PRECISION)
-__attribute__((noinline)) void adjointAtomicAddGpuDPHelper(__global long* _anp, double val) {
-    long _ano, _ann;
-    do { _ano = *_anp; _ann = as_long(as_double(_ano) + val); }
-    while (atom_cmpxchg(_anp, _ano, _ann) != _ano);
-}
-#define ADJOINT_ATOMIC_ADD_GPU(ptr, val) \
-    adjointAtomicAddGpuDPHelper((__global long*)(ptr), (double)(val))
-#else
-__attribute__((noinline)) void adjointAtomicAddGpuSPHelper(__global int* _anp, float val) {
-    int _ano, _ann;
-    do { _ano = *_anp; _ann = as_int(as_float(_ano) + val); }
-    while (atomic_cmpxchg(_anp, _ano, _ann) != _ano);
-}
-#define ADJOINT_ATOMIC_ADD_GPU(ptr, val) \
-    adjointAtomicAddGpuSPHelper((__global int*)(ptr), (float)(val))
-#endif
-#endif /* ADJOINT_ATOMIC_ADD_GPU */
-
-#define ADJOINT_QUEUE_STRIDE 9
-
-/* ── Pattern-parallel raw accumulation + single post-loop ievc rotation ────
- * First cut of this redesign parallelized threads over *output state* `rs`
- * instead of pattern (see git history / prior STATUS.md revision) — that
- * fixed register pressure and coalescing but, benchmarked, was a real
- * regression at moderate-to-large pattern counts (e.g. S=32, nPat=2000:
- * 0.803 -> 1.114 ms/branch, ~40% slower) because it cut per-block pattern
- * parallelism from 128-way down to (ADJOINT_BLOCK_SP_N/S)-way — 4-way at
- * S=32 — and the `lhs` projection (`EVECT_COL . prePartials[k,:]`, O(S))
- * still has to happen once per pattern regardless, so throughput dropped
- * ~32x for the dominant, patterns-scaling term while only removing an S-way
- * redundancy elsewhere. Reverted to the design below, which keeps full
- * 128-way pattern parallelism (matching the original kernel) and removes
- * *only* the redundant `ievc` projection — the part that was genuinely
- * S-fold redundant across the `S` per-row blocks (see STATUS.md's
- * O(S^3)-vs-O(S^2) derivation), without touching pattern-level parallelism
- * at all. Each thread still privately accumulates a RAW (not yet
- * ievc-rotated) REGOP[PADDED_STATE_COUNT] over its strided patterns —
- * register use is therefore unchanged from before at this step (still a
- * real cost at very large S, e.g. S=256; those sizes are untestable on
- * this machine today due to a separate, pre-existing GPU instance-creation
- * bug — see STATUS.md — so fixing it isn't verifiable here and is left as
- * a follow-on, not bundled into this already-large change). What *is* new:
- * no per-pattern `ievc` tile load/projection (removes the O(S) inner loop
- * and the `sIevcBuf`/`BLOCK_PEELING_SIZE` tiling it needed), and the
- * ievc rotation itself happens exactly once per block afterward
- * (ADJOINTN_ROTATE_ROW) instead of once per (block, pattern) — valid by
- * linearity since `ievc` is constant across every pattern in a segment. */
-/* Extracted into its own `__attribute__((noinline))` helper (§5.4 of
- * GPU_ADJOINT_PLAN.md) — this is the single densest concentration of
- * `tid`-predicated, barrier-synchronized code in the kernel (a 32x-repeated
- * 128-wide tree reduction), shared by every code path (isAllReal, singleton,
- * pairleader alike) and never previously isolated by the noinline treatment
- * already proven for the SINGLETON/PAIRLEADER bodies above. Giving it its
- * own function/register-allocation scope is a diagnostic for whether it is
- * the specific miscompiled hot spot behind the PADDED_STATE_COUNT=32
- * get_local_id(0) corruption documented in CLUSTER_AGENT_FINDINGS.md §3. */
-KW_DEVICE_FUNC __attribute__((noinline)) void adjointAccumRowRaw(
-        int tid, KW_LOCAL_VAR REAL* evectCol, bool isStates,
-        REAL* regOp, KW_LOCAL_VAR REAL* rawRow,
-        KW_GLOBAL_VAR REAL* prePartials, KW_GLOBAL_VAR REAL* postPartials,
-        KW_GLOBAL_VAR int* tipStates, KW_GLOBAL_VAR REAL* patternWeights, REAL sCatW,
-        KW_GLOBAL_VAR REAL* perSiteLikelihoods, KW_LOCAL_VAR REAL* sRedBuf,
-        int totalPatterns, int catOff) {
-    for (int _rs_a = 0; _rs_a < PADDED_STATE_COUNT; _rs_a++) regOp[_rs_a] = (REAL)0;
-    for (int _k_a = tid; _k_a < totalPatterns; _k_a += ADJOINT_BLOCK_SP_N) {
-        REAL _lhs_a = (REAL)0;
-        for (int _j_a = 0; _j_a < PADDED_STATE_COUNT; _j_a++)
-            SPECTRAL_FMA(evectCol[_j_a], prePartials[catOff + _k_a*PADDED_STATE_COUNT + _j_a], _lhs_a);
-        const REAL _lv_a = _lhs_a * (patternWeights[_k_a] * sCatW / exp(perSiteLikelihoods[_k_a]));
-        if (isStates) {
-            const int _st_a = tipStates[_k_a];
-            if (_st_a >= PADDED_STATE_COUNT) {
-                for (int _rs_a = 0; _rs_a < PADDED_STATE_COUNT; _rs_a++) regOp[_rs_a] += _lv_a;
-            } else {
-                regOp[_st_a] += _lv_a;
-            }
-        } else {
-            for (int _rs_a = 0; _rs_a < PADDED_STATE_COUNT; _rs_a++)
-                regOp[_rs_a] += _lv_a * postPartials[catOff + _k_a*PADDED_STATE_COUNT + _rs_a];
-        }
-    }
-    for (int _rs_a = 0; _rs_a < PADDED_STATE_COUNT; _rs_a++) {
-        sRedBuf[tid] = regOp[_rs_a];
-        KW_LOCAL_FENCE;
-        for (int _str_a = ADJOINT_BLOCK_SP_N >> 1; _str_a >= 1; _str_a >>= 1) {
-            if (tid < _str_a) sRedBuf[tid] += sRedBuf[tid + _str_a];
-            KW_LOCAL_FENCE;
-        }
-        if (tid == 0) rawRow[_rs_a] = sRedBuf[0];
-        KW_LOCAL_FENCE;
+KW_GLOBAL_KERNEL void kernelPartialsDegree2NoScaleSpectral(
+        KW_GLOBAL_VAR REAL* KW_RESTRICT partials1,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT partials3,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT ievc1,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT evec1,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT eigenValues1,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT distances1,
+        int totalPatterns) {
+    SPECTRAL_INDICES_GPU()
+    SPECTRAL_COMMON_SMEM_GPU()
+    SPECTRAL_LOAD_PARTIALS1_GPU()
+    SPECTRAL_EXP_TERMS_GPU(1)
+    SPECTRAL_TO_EIGEN_GPU(FORWARD, 1, sP1)
+    SPECTRAL_EXP_GPU(FORWARD, 1)
+    {
+        REAL sum = (REAL)0;
+        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 1, sum, SPECTRAL_X_PARTIALS(sP1))
+        if (pattern < totalPatterns)
+            partials3[u] = SPECTRAL_NON_NEGATIVE(sum);
     }
 }
 
-#define ADJOINTN_ACCUM_ROW_RAW(EVECT_COL, IS_STATES, REGOP, RAWROW) \
-    adjointAccumRowRaw(tid, EVECT_COL, IS_STATES, REGOP, RAWROW, \
-        prePartials, postPartials, tipStates, patternWeights, sCatW, \
-        perSiteLikelihoods, sRedBuf, totalPatterns, catOff);
-
-/* Rotate a raw (un-projected) row RAWROW[PADDED_STATE_COUNT] through `ievc`
- * once: ROTATED[rs'] = sum_rs RAWROW[rs] * ievc[rs*S + rs']. Valid for every
- * thread with tid (+ m*ADJOINT_BLOCK_SP_N) < PADDED_STATE_COUNT. The `ievc`
- * read for fixed `rs` is coalesced across threads (consecutive tid ==
- * consecutive rs' == consecutive addresses). O(S^2) total, done once per
- * block (not per pattern) — mathematically equivalent to the old
- * per-pattern `ievc` projection by linearity, since `ievc` is constant
- * across every pattern within one segment/branch. */
-/* Extracted into its own noinline helper for the same reason and as part of
- * the same §5.4 diagnostic as adjointAccumRowRaw() above — smaller than that
- * one but shares the `tid`-indexed pattern with its own KW_LOCAL_FENCE. */
-KW_DEVICE_FUNC __attribute__((noinline)) void adjointRotateRow(
-        int tid, KW_LOCAL_VAR REAL* rawRow, KW_GLOBAL_VAR REAL* ievc, KW_LOCAL_VAR REAL* rotated) {
-    const int _rrpt = (PADDED_STATE_COUNT + ADJOINT_BLOCK_SP_N - 1) / ADJOINT_BLOCK_SP_N;
-    for (int _m = 0; _m < _rrpt; _m++) {
-        const int _rsp = tid + _m * ADJOINT_BLOCK_SP_N;
-        if (_rsp < PADDED_STATE_COUNT) {
-            REAL _acc = (REAL)0;
-            for (int _rs = 0; _rs < PADDED_STATE_COUNT; _rs++)
-                SPECTRAL_FMA(rawRow[_rs], ievc[_rs*PADDED_STATE_COUNT + _rsp], _acc);
-            rotated[_rsp] = _acc;
-        }
-    }
-    KW_LOCAL_FENCE;
-}
-
-#define ADJOINTN_ROTATE_ROW(RAWROW, ROTATED) \
-    adjointRotateRow(tid, RAWROW, ievc, ROTATED);
-
-/* Apply the all-real integral transform to a single reduced row DEST[S] and
- * atomicAdd into dGradient row `ROW`. Verbatim math from
- * kernelAdjointPhase2AllRealN, tid==0 only (one block == one row already,
- * unlike Phase2 where one thread per row shared a block). */
-#define ADJOINTN_APPLY_ALLREAL_ROW(DEST, ROW) \
-    if (tid == 0) { \
-        const int _S_p = PADDED_STATE_COUNT; \
-        const REAL _la_p = sEvalR[ROW], _ea_p = sExpat[ROW]; \
-        for (int _rs_p = 0; _rs_p < _S_p; _rs_p++) { \
-            const REAL _co_p = (t * fabs(_la_p - sEvalR[_rs_p]) < (REAL)1e-12) \
-                ? t * _ea_p : (_ea_p - sExpat[_rs_p]) / (_la_p - sEvalR[_rs_p]); \
-            ADJOINT_ATOMIC_ADD_GPU(&dGradient[(ROW)*_S_p+_rs_p], (DEST)[_rs_p] * _co_p); \
-        } \
-    }
-
-/* Apply the complex-eigenvalue integral transform. Verbatim math from
- * kernelAdjointPhase2ComplexN's two branches, tid==0 only, reading the
- * shared reduced rows sOpRow0[S] (row `ls`) and, for the pair-leader case,
- * sOpRow1[S] (row `ls+1`) instead of dOpBuf.
- *
- * Each branch's per-iteration body is pulled into its own
- * `__attribute__((noinline))` helper function, the same treatment already
- * applied to the atomic CAS-retry loop above and for the same reason: these
- * bodies carry a lot of REAL temporaries (the complex-pair branch alone has
- * ~30), and inlining them directly into the `for` loop inside
- * kernelAdjointMergedN (compiled at PADDED_STATE_COUNT=32) was observed to
- * produce silently-wrong (NaN) results that turned into a hard GPU page
- * fault the moment unrelated code (e.g. a debug printf) was added nearby —
- * i.e. correctness that depended on incidental register allocation/code
- * layout, the signature of the ROCm 4.0.1 AMDGPU-backend miscompilation
- * class documented above, not a BEAGLE logic bug. Keeping only the cheap
- * loop control (the `for` and the `_ri` branch dispatch) inlined and moving
- * the heavy arithmetic out-of-line avoids it, matching the CAS-loop fix. */
-KW_DEVICE_FUNC __attribute__((noinline)) void adjointSingletonRealStep(
-        KW_GLOBAL_VAR REAL* dGradient, int _S_c, int ls, int _rs_c, REAL t,
-        REAL _ea_c, REAL _la_c,
-        KW_LOCAL_VAR REAL* sEvalR, KW_LOCAL_VAR REAL* sExpat, KW_LOCAL_VAR REAL* sOpRow0) {
-    const REAL _co_c = (t * fabs(_la_c - sEvalR[_rs_c]) < (REAL)1e-12)
-        ? t * _ea_c : (_ea_c - sExpat[_rs_c]) / (_la_c - sEvalR[_rs_c]);
-    ADJOINT_ATOMIC_ADD_GPU(&dGradient[ls*_S_c+_rs_c], sOpRow0[_rs_c] * _co_c);
-}
-
-KW_DEVICE_FUNC __attribute__((noinline)) void adjointSingletonComplexStep(
-        KW_GLOBAL_VAR REAL* dGradient, int _S_c, int ls, int _rs_c, REAL t,
-        REAL _ea_c, REAL _la_c, REAL _ri_c,
-        KW_LOCAL_VAR REAL* sEvalR, KW_LOCAL_VAR REAL* sExpat, KW_LOCAL_VAR REAL* sCosbt,
-        KW_LOCAL_VAR REAL* sSinbt, KW_LOCAL_VAR REAL* sOpRow0) {
-    const REAL _sr_c = sEvalR[_rs_c] - _la_c;
-    const REAL _dn_c = _sr_c*_sr_c + _ri_c*_ri_c;
-    REAL _i0_c, _i1_c;
-    if (_dn_c < (REAL)1e-12) { _i0_c = t; _i1_c = (REAL)0; }
-    else {
-        const REAL _ex_c = sExpat[_rs_c] / _ea_c;
-        _i0_c = (_ex_c*(_sr_c*sCosbt[_rs_c]+_ri_c*sSinbt[_rs_c])-_sr_c)/_dn_c;
-        _i1_c = (_ex_c*(_sr_c*sSinbt[_rs_c]-_ri_c*sCosbt[_rs_c])+_ri_c)/_dn_c;
-    }
-    const REAL _c0_c = _ea_c*_i0_c, _c1_c = _ea_c*_i1_c;
-    const REAL _n0_c = sOpRow0[_rs_c], _n1_c = sOpRow0[_rs_c+1];
-    ADJOINT_ATOMIC_ADD_GPU(&dGradient[ls*_S_c+_rs_c],     _c0_c*_n0_c+_c1_c*_n1_c);
-    ADJOINT_ATOMIC_ADD_GPU(&dGradient[ls*_S_c+_rs_c+1], -_c1_c*_n0_c+_c0_c*_n1_c);
-}
-
-KW_DEVICE_FUNC __attribute__((noinline)) void adjointSingletonLoop(
-        int tid, int ls, REAL t, KW_GLOBAL_VAR REAL* dGradient,
-        KW_LOCAL_VAR REAL* sEvalR, KW_LOCAL_VAR REAL* sEvalI, KW_LOCAL_VAR REAL* sExpat,
-        KW_LOCAL_VAR REAL* sCosbt, KW_LOCAL_VAR REAL* sSinbt, KW_LOCAL_VAR REAL* sOpRow0) {
-    if (tid != 0) return;
-    const int _S_c = PADDED_STATE_COUNT;
-    const REAL _ea_c = sExpat[ls], _la_c = sEvalR[ls];
-    for (int _rs_c = 0; _rs_c < _S_c; ) {
-        const REAL _ri_c = sEvalI[_rs_c];
-        if (_ri_c == (REAL)0) {
-            adjointSingletonRealStep(dGradient, _S_c, ls, _rs_c, t, _ea_c, _la_c,
-                                      sEvalR, sExpat, sOpRow0);
-            _rs_c++;
-        } else {
-            adjointSingletonComplexStep(dGradient, _S_c, ls, _rs_c, t, _ea_c, _la_c, _ri_c,
-                                         sEvalR, sExpat, sCosbt, sSinbt, sOpRow0);
-            _rs_c += 2;
-        }
+KW_GLOBAL_KERNEL void kernelPartialsDegree2FixedScaleSpectral(
+        KW_GLOBAL_VAR REAL* KW_RESTRICT partials1,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT partials3,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT ievc1,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT evec1,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT eigenValues1,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT distances1,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT scalingFactors,
+        int totalPatterns) {
+    SPECTRAL_INDICES_GPU()
+    SPECTRAL_COMMON_SMEM_GPU()
+    SPECTRAL_LOAD_PARTIALS1_GPU()
+    SPECTRAL_LOAD_SCALE_GPU()
+    SPECTRAL_EXP_TERMS_GPU(1)
+    SPECTRAL_TO_EIGEN_GPU(FORWARD, 1, sP1)
+    SPECTRAL_EXP_GPU(FORWARD, 1)
+    {
+        REAL sum = (REAL)0;
+        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 1, sum, SPECTRAL_X_PARTIALS(sP1))
+        if (pattern < totalPatterns)
+            partials3[u] = SPECTRAL_NON_NEGATIVE(sum) * ((REAL)1 / sScale[patIdx]);
     }
 }
 
-#define ADJOINTN_APPLY_COMPLEX_SINGLETON() \
-    adjointSingletonLoop(tid, ls, t, dGradient, sEvalR, sEvalI, sExpat, sCosbt, sSinbt, sOpRow0);
-
-KW_DEVICE_FUNC __attribute__((noinline)) void adjointPairleaderRealStep(
-        KW_GLOBAL_VAR REAL* dGradient, int _S_q, int ls, int _rs_q, REAL t,
-        REAL _lr_q, REAL _li_q, REAL _ec_q, REAL _es_q, REAL _cI_q, REAL _sI_q, REAL _ea_q,
-        KW_LOCAL_VAR REAL* sEvalR, KW_LOCAL_VAR REAL* sExpat,
-        KW_LOCAL_VAR REAL* sOpRow0, KW_LOCAL_VAR REAL* sOpRow1) {
-    const REAL _sr_q = sEvalR[_rs_q] - _lr_q;
-    const REAL _dn_q = _sr_q*_sr_q + _li_q*_li_q;
-    REAL _i0_q, _i1_q;
-    if (_dn_q < (REAL)1e-12) { _i0_q = t; _i1_q = (REAL)0; }
-    else {
-        const REAL _ex_q = sExpat[_rs_q] / _ea_q;
-        _i0_q = (_ex_q*(_sr_q*_cI_q+_li_q*_sI_q)-_sr_q)/_dn_q;
-        _i1_q = (_ex_q*(_sr_q*_sI_q-_li_q*_cI_q)+_li_q)/_dn_q;
+KW_GLOBAL_KERNEL void kernelStatesDegree2NoScaleSpectral(
+        KW_GLOBAL_VAR int*  KW_RESTRICT states1,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT partials3,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT ievc1,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT evec1,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT eigenValues1,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT distances1,
+        int totalPatterns) {
+    SPECTRAL_INDICES_GPU()
+    SPECTRAL_COMMON_SMEM_GPU()
+    SPECTRAL_EXP_TERMS_GPU(1)
+    SPECTRAL_TO_EIGEN_STATES_GPU(FORWARD, 1, states1)
+    SPECTRAL_EXP_GPU(FORWARD, 1)
+    {
+        REAL sum = (REAL)0;
+        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 1, sum, SPECTRAL_X_STATES(states1))
+        if (pattern < totalPatterns)
+            partials3[u] = SPECTRAL_NON_NEGATIVE(sum);
     }
-    const REAL _p0_q=_ec_q*_i0_q+_es_q*_i1_q, _p1_q=_ec_q*_i1_q-_es_q*_i0_q;
-    const REAL _p2_q=_es_q*_i0_q-_ec_q*_i1_q, _p3_q=_es_q*_i1_q+_ec_q*_i0_q;
-    const REAL _n0_q=sOpRow0[_rs_q], _n1_q=sOpRow1[_rs_q];
-    ADJOINT_ATOMIC_ADD_GPU(&dGradient[ls*_S_q+_rs_q],     _p0_q*_n0_q+_p1_q*_n1_q);
-    ADJOINT_ATOMIC_ADD_GPU(&dGradient[(ls+1)*_S_q+_rs_q], _p2_q*_n0_q+_p3_q*_n1_q);
 }
 
-KW_DEVICE_FUNC __attribute__((noinline)) void adjointPairleaderComplexStep(
-        KW_GLOBAL_VAR REAL* dGradient, int _S_q, int ls, int _rs_q, REAL t,
-        REAL _lr_q, REAL _li_q, REAL _ec_q, REAL _es_q, REAL _cI_q, REAL _sI_q, REAL _ea_q,
-        REAL _ri_q,
-        KW_LOCAL_VAR REAL* sEvalR, KW_LOCAL_VAR REAL* sExpat, KW_LOCAL_VAR REAL* sCosbt, KW_LOCAL_VAR REAL* sSinbt,
-        KW_LOCAL_VAR REAL* sOpRow0, KW_LOCAL_VAR REAL* sOpRow1) {
-    const REAL _rr_q=sEvalR[_rs_q], _ri2_q=_ri_q;
-    const REAL _sr_q=_rr_q-_lr_q, _si1_q=_li_q+_ri2_q, _si2_q=_ri2_q-_li_q;
-    const REAL _sr2_q=_sr_q*_sr_q;
-    const REAL _d1_q=_sr2_q+_si1_q*_si1_q, _d2_q=_sr2_q+_si2_q*_si2_q;
-    const REAL _ex_q=(_d1_q>=(REAL)1e-12||_d2_q>=(REAL)1e-12) ? sExpat[_rs_q]/_ea_q : (REAL)0;
-    const REAL _clcr_q=_cI_q*sCosbt[_rs_q], _slsr_q=_sI_q*sSinbt[_rs_q];
-    const REAL _clsr_q=_cI_q*sSinbt[_rs_q], _slcr_q=_sI_q*sCosbt[_rs_q];
-    REAL _i1r_q,_i1i_q;
-    if (_d1_q<(REAL)1e-12){_i1r_q=t;_i1i_q=(REAL)0;}
-    else{
-        const REAL _cs1_q=_clcr_q-_slsr_q, _sn1_q=_slcr_q+_clsr_q;
-        _i1r_q=(_sr_q*(_ex_q*_cs1_q-(REAL)1)+_si1_q*_ex_q*_sn1_q)/_d1_q;
-        _i1i_q=(_sr_q*_ex_q*_sn1_q-_si1_q*(_ex_q*_cs1_q-(REAL)1))/_d1_q;
+KW_GLOBAL_KERNEL void kernelStatesDegree2FixedScaleSpectral(
+        KW_GLOBAL_VAR int*  KW_RESTRICT states1,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT partials3,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT ievc1,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT evec1,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT eigenValues1,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT distances1,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT scalingFactors,
+        int totalPatterns) {
+    SPECTRAL_INDICES_GPU()
+    SPECTRAL_COMMON_SMEM_GPU()
+    SPECTRAL_LOAD_SCALE_GPU()
+    SPECTRAL_EXP_TERMS_GPU(1)
+    SPECTRAL_TO_EIGEN_STATES_GPU(FORWARD, 1, states1)
+    SPECTRAL_EXP_GPU(FORWARD, 1)
+    {
+        REAL sum = (REAL)0;
+        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 1, sum, SPECTRAL_X_STATES(states1))
+        if (pattern < totalPatterns)
+            partials3[u] = SPECTRAL_NON_NEGATIVE(sum) * ((REAL)1 / sScale[patIdx]);
     }
-    REAL _i2r_q,_i2i_q;
-    if (_d2_q<(REAL)1e-12){_i2r_q=t;_i2i_q=(REAL)0;}
-    else{
-        const REAL _cs2_q=_clcr_q+_slsr_q, _sn2_q=_clsr_q-_slcr_q;
-        _i2r_q=(_sr_q*(_ex_q*_cs2_q-(REAL)1)+_si2_q*_ex_q*_sn2_q)/_d2_q;
-        _i2i_q=(_sr_q*_ex_q*_sn2_q-_si2_q*(_ex_q*_cs2_q-(REAL)1))/_d2_q;
-    }
-    const REAL _pr_q=_ec_q*_i1r_q+_es_q*_i1i_q, _pi_q=_ec_q*_i1i_q-_es_q*_i1r_q;
-    const REAL _mr_q=_ec_q*_i2r_q-_es_q*_i2i_q, _mi_q=_ec_q*_i2i_q+_es_q*_i2r_q;
-    const REAL _A_q=(REAL)0.5*(_mr_q+_pr_q), _B_q=(REAL)0.5*(_mi_q+_pi_q);
-    const REAL _C_q=(REAL)0.5*(_pi_q-_mi_q), _D_q=(REAL)0.5*(_mr_q-_pr_q);
-    const REAL _n00_q=sOpRow0[_rs_q],  _n01_q=sOpRow0[_rs_q+1];
-    const REAL _n10_q=sOpRow1[_rs_q], _n11_q=sOpRow1[_rs_q+1];
-    ADJOINT_ATOMIC_ADD_GPU(&dGradient[ls*_S_q+_rs_q],          _A_q*_n00_q+_B_q*_n01_q+_C_q*_n10_q+_D_q*_n11_q);
-    ADJOINT_ATOMIC_ADD_GPU(&dGradient[ls*_S_q+_rs_q+1],       -_B_q*_n00_q+_A_q*_n01_q-_D_q*_n10_q+_C_q*_n11_q);
-    ADJOINT_ATOMIC_ADD_GPU(&dGradient[(ls+1)*_S_q+_rs_q],     -_C_q*_n00_q-_D_q*_n01_q+_A_q*_n10_q+_B_q*_n11_q);
-    ADJOINT_ATOMIC_ADD_GPU(&dGradient[(ls+1)*_S_q+_rs_q+1],    _D_q*_n00_q-_C_q*_n01_q-_B_q*_n10_q+_A_q*_n11_q);
 }
 
-#define ADJOINTN_APPLY_COMPLEX_PAIRLEADER() \
-    if (tid == 0) { \
-        const int _S_q = PADDED_STATE_COUNT; \
-        const REAL _lr_q = sEvalR[ls], _li_q = sEvalI[ls]; \
-        const REAL _ec_q = sExpatC[ls], _es_q = sExpatS[ls]; \
-        const REAL _cI_q = sCosbt[ls],  _sI_q = sSinbt[ls]; \
-        const REAL _ea_q = sExpat[ls]; \
-        for (int _rs_q = 0; _rs_q < _S_q; ) { \
-            const REAL _ri_q = sEvalI[_rs_q]; \
-            if (_ri_q == (REAL)0) { \
-                adjointPairleaderRealStep(dGradient, _S_q, ls, _rs_q, t, \
-                                           _lr_q, _li_q, _ec_q, _es_q, _cI_q, _sI_q, _ea_q, \
-                                           sEvalR, sExpat, sOpRow0, sOpRow1); \
-                _rs_q++; \
-            } else { \
-                adjointPairleaderComplexStep(dGradient, _S_q, ls, _rs_q, t, \
-                                              _lr_q, _li_q, _ec_q, _es_q, _cI_q, _sI_q, _ea_q, _ri_q, \
-                                              sEvalR, sExpat, sCosbt, sSinbt, sOpRow0, sOpRow1); \
-                _rs_q += 2; \
-            } \
-        } \
+KW_GLOBAL_KERNEL void kernelPartialsDegree2GrowingSpectral(
+        KW_GLOBAL_VAR REAL* KW_RESTRICT partials1,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT partials3,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT evecT1,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT ievcT1,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT eigenValues1,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT distances1,
+        int totalPatterns) {
+    SPECTRAL_INDICES_GPU()
+    SPECTRAL_COMMON_SMEM_GPU()
+    SPECTRAL_LOAD_PARTIALS1_GPU()           /* sP1 = parent pre-order */
+    SPECTRAL_EXP_TERMS_GPU(1)
+    SPECTRAL_TO_EIGEN_GPU(BACKWARD, 1, sP1)
+    SPECTRAL_EXP_GPU(BACKWARD, 1)
+    {
+        REAL sum = (REAL)0;
+        SPECTRAL_FROM_EIGEN_GPU(BACKWARD, 1, sum, SPECTRAL_X_PARTIALS(sP1))
+        if (pattern < totalPatterns)
+            partials3[u] = SPECTRAL_NON_NEGATIVE(sum);
     }
+}
+
+/* A pre-order operation's read scale factors (beagleUpdatePrePartials_v5), after its own launch */
+KW_GLOBAL_KERNEL void kernelPartialsDivideSpectral(
+        KW_GLOBAL_VAR REAL* KW_RESTRICT partials3,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT scalingFactors,
+        int totalPatterns) {
+    SPECTRAL_INDICES_GPU()
+    if (pattern < totalPatterns)
+        partials3[u] *= ((REAL)1 / scalingFactors[pattern]);
+}
 
 /* ═══════════════════════════════════════════════════════════════════════════
- * Adjoint cross-product kernel — generic N-state, MERGED single launch
- * (Stage 3 of the single-launch redesign — see STATUS.md/TODO.md)
+ * Level-batched traversals (BeagleGPUSpectralImpl::updatePartials and
+ * updatePrePartials)
  *
- * One kernel, one launch covering every branch in a call regardless of
- * (isStates,isAllReal) — grid.z spans all `count` branches, not a bucket.
- * `isStates`/`isAllReal` are read per-block from the offset-queue record
- * (fields 2 and 8) and branched on at runtime; since both are uniform
- * across every thread in a block (same record for the whole block), this
- * costs a branch, not warp/wavefront divergence. Reuses the exact same
- * ADJOINTN_* macros as the fused/batched kernels above — no math
- * duplicated, only the dispatch is different.
+ * The host groups a traversal's operations into levels, none of whose
+ * operations reads or writes a buffer another of them writes, and launches a
+ * level's operations of one kind as one grid, grid.z = its operations: the
+ * blocks at KW_GROUP_ID_2 take record queueStart + KW_GROUP_ID_2 of levelQueue
+ * (SPECTRAL_LEVEL_QUEUE_STRIDE, GPUImplDefs.h): the buffers' slots and the
+ * other pools' offsets. Each kernel takes, block by block, the steps of the per-operation
+ * kernels named above it, chosen by the record's flags (the same in a block):
+ * so it computes what they compute, in the same order.
  * ═══════════════════════════════════════════════════════════════════════════*/
 
-KW_GLOBAL_KERNEL void kernelAdjointMergedN(
+#define SPECTRAL_LEVEL_RECORD_GPU() \
+    KW_GLOBAL_VAR const unsigned int* rec = levelQueue + (queueStart + KW_GROUP_ID_2) * SPECTRAL_LEVEL_QUEUE_STRIDE; \
+    const unsigned int flags = rec[9];
+
+/* sPN as SPECTRAL_LOAD_PARTIALSN_GPU, loaded only when LOAD (a child's states leave it unused) */
+#define SPECTRAL_LOAD_PARTIALS_IF_GPU(N, LOAD) \
+    KW_LOCAL_MEM REAL sP##N[PATTERN_BLOCK_SIZE][PADDED_STATE_COUNT]; \
+    if (LOAD) { \
+        if (pattern < totalPatterns) \
+            sP##N[patIdx][state] = partials##N[y + state]; \
+        else \
+            sP##N[patIdx][state] = (REAL)0; \
+    }
+
+/* Post-order, as kernel{PartialsPartials,StatesPartials,StatesStates}{NoScale,FixedScale}Spectral: either child may be
+ * a tip's states (those kernels put it first; the product of the two sums is the same) */
+KW_GLOBAL_KERNEL void kernelPruningLevel(
+        KW_GLOBAL_VAR REAL* KW_RESTRICT partialsOrigin,
+        KW_GLOBAL_VAR int*  KW_RESTRICT statesOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT ievcOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT evecOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT evalOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT distOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT scaleOrigin,
+        KW_GLOBAL_VAR unsigned int* KW_RESTRICT levelQueue,
+        int queueStart,
+        int totalPatterns,
+        int partialsStride,
+        int statesStride) {
+    SPECTRAL_LEVEL_RECORD_GPU()
+    const bool child1States = (flags & SPECTRAL_LEVEL_CHILD1_STATES) != 0u;
+    const bool child2States = (flags & SPECTRAL_LEVEL_CHILD2_STATES) != 0u;
+    const bool fixedScale   = (flags & SPECTRAL_LEVEL_FIXED_SCALE) != 0u;
+    KW_GLOBAL_VAR REAL* partials1      = partialsOrigin + POOL_SLOT(rec[0], partialsStride);
+    KW_GLOBAL_VAR int*  states1        = statesOrigin   + POOL_SLOT(rec[0], statesStride);
+    KW_GLOBAL_VAR REAL* partials2      = partialsOrigin + POOL_SLOT(rec[1], partialsStride);
+    KW_GLOBAL_VAR int*  states2        = statesOrigin   + POOL_SLOT(rec[1], statesStride);
+    KW_GLOBAL_VAR REAL* partials3      = partialsOrigin + POOL_SLOT(rec[2], partialsStride);
+    KW_GLOBAL_VAR REAL* ievc1          = ievcOrigin     + rec[3];
+    KW_GLOBAL_VAR REAL* evec1          = evecOrigin     + rec[3];
+    KW_GLOBAL_VAR REAL* eigenValues1   = evalOrigin     + rec[4];
+    KW_GLOBAL_VAR REAL* distances1     = distOrigin     + rec[5];
+    KW_GLOBAL_VAR REAL* ievc2          = ievcOrigin     + rec[6];
+    KW_GLOBAL_VAR REAL* evec2          = evecOrigin     + rec[6];
+    KW_GLOBAL_VAR REAL* eigenValues2   = evalOrigin     + rec[7];
+    KW_GLOBAL_VAR REAL* distances2     = distOrigin     + rec[8];
+    KW_GLOBAL_VAR REAL* scalingFactors = scaleOrigin    + rec[10];
+    SPECTRAL_INDICES_GPU()
+    SPECTRAL_COMMON_SMEM_GPU()
+    SPECTRAL_LOAD_PARTIALS_IF_GPU(1, !child1States)
+    SPECTRAL_LOAD_PARTIALS_IF_GPU(2, !child2States)
+    KW_LOCAL_MEM REAL sScale[PATTERN_BLOCK_SIZE];   /* SPECTRAL_LOAD_SCALE_GPU's, for FixedScale */
+    if (fixedScale && patIdx == 0 && state < PATTERN_BLOCK_SIZE)
+        sScale[state] = scalingFactors[KW_GROUP_ID_0 * PATTERN_BLOCK_SIZE + state];
+    SPECTRAL_EXP_TERMS_GPU(1)
+    SPECTRAL_EXP_TERMS_GPU(2)
+    if (!child1States && !child2States) {
+        SPECTRAL_TO_EIGEN_BOTH_GPU(FORWARD, sP1, FORWARD, sP2)
+    } else {
+        if (child1States) {
+            SPECTRAL_TO_EIGEN_STATES_GPU(FORWARD, 1, states1)
+        } else {
+            SPECTRAL_TO_EIGEN_GPU(FORWARD, 1, sP1)
+        }
+        if (child2States) {
+            SPECTRAL_TO_EIGEN_STATES_GPU(FORWARD, 2, states2)
+        } else {
+            SPECTRAL_TO_EIGEN_GPU(FORWARD, 2, sP2)
+        }
+    }
+    SPECTRAL_EXP_BOTH_GPU(FORWARD, FORWARD)
+    SPECTRAL_FROM_EIGEN_BOTH_GPU(FORWARD, (child1States ? SPECTRAL_X_STATES(states1) : SPECTRAL_X_PARTIALS(sP1)), FORWARD, (child2States ? SPECTRAL_X_STATES(states2) : SPECTRAL_X_PARTIALS(sP2)))
+    if (fixedScale) {
+        SPECTRAL_WRITE_FIXED_SCALE_GPU()
+    } else {
+        SPECTRAL_WRITE_NO_SCALE_GPU()
+    }
+}
+
+/* Pre-order, BOTTOM, as kernelPartials{Partials,States}GrowingSpectral. The three pre-order kernels take the same
+ * arguments; branch 1 is the parent's (backward), branch 2 the sibling's (forward). */
+KW_GLOBAL_KERNEL void kernelGrowingLevel(
         KW_GLOBAL_VAR REAL* KW_RESTRICT partialsOrigin,
         KW_GLOBAL_VAR int*  KW_RESTRICT statesOrigin,
         KW_GLOBAL_VAR REAL* KW_RESTRICT evecTOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT ievcTOrigin,
         KW_GLOBAL_VAR REAL* KW_RESTRICT ievcOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT evecOrigin,
         KW_GLOBAL_VAR REAL* KW_RESTRICT evalOrigin,
         KW_GLOBAL_VAR REAL* KW_RESTRICT distOrigin,
-        KW_GLOBAL_VAR REAL* KW_RESTRICT patternWeights,
-        KW_GLOBAL_VAR REAL* KW_RESTRICT categoryWeights,
-        KW_GLOBAL_VAR REAL* KW_RESTRICT perSiteLikelihoods,
-        KW_GLOBAL_VAR REAL* KW_RESTRICT gradientOrigin,
-        KW_GLOBAL_VAR unsigned int* KW_RESTRICT adjointQueue,
-        int totalPatterns) {
-
-    const int tid    = KW_LOCAL_ID_0;
-    const int ls     = KW_GROUP_ID_0;
-    const int cat    = KW_GROUP_ID_1;
-    const int branch = KW_GROUP_ID_2;
-    KW_GLOBAL_VAR const unsigned int* rec = adjointQueue + branch * ADJOINT_QUEUE_STRIDE;
-
-    const bool isStates  = (rec[2] != 0u);
-    const bool isAllReal = (rec[8] != 0u);
-
-    KW_GLOBAL_VAR REAL* prePartials  = partialsOrigin + rec[0];
-    KW_GLOBAL_VAR REAL* postPartials = partialsOrigin + rec[1];
-    KW_GLOBAL_VAR int*  tipStates    = statesOrigin    + rec[1];
-    KW_GLOBAL_VAR REAL* evecT        = evecTOrigin     + rec[3];
-    KW_GLOBAL_VAR REAL* ievc         = ievcOrigin      + rec[4];
-    KW_GLOBAL_VAR REAL* eigenValues  = evalOrigin      + rec[5];
-    KW_GLOBAL_VAR REAL* distances    = distOrigin      + rec[6];
-    KW_GLOBAL_VAR REAL* dGradient    = gradientOrigin  + rec[7];
-
-    KW_LOCAL_MEM REAL sEvecTCol [PADDED_STATE_COUNT];
-    KW_LOCAL_MEM REAL sEvecTCol1[PADDED_STATE_COUNT];
-    KW_LOCAL_MEM REAL sCatW;
-    KW_LOCAL_MEM REAL sRedBuf   [ADJOINT_BLOCK_SP_N];
-    KW_LOCAL_MEM REAL sEvalR    [PADDED_STATE_COUNT];
-    KW_LOCAL_MEM REAL sEvalI    [PADDED_STATE_COUNT];
-    KW_LOCAL_MEM REAL sExpat    [PADDED_STATE_COUNT];
-    KW_LOCAL_MEM REAL sCosbt    [PADDED_STATE_COUNT];
-    KW_LOCAL_MEM REAL sSinbt    [PADDED_STATE_COUNT];
-    KW_LOCAL_MEM REAL sExpatC   [PADDED_STATE_COUNT];
-    KW_LOCAL_MEM REAL sExpatS   [PADDED_STATE_COUNT];
-    KW_LOCAL_MEM REAL sRawRow0  [PADDED_STATE_COUNT];
-    KW_LOCAL_MEM REAL sRawRow1  [PADDED_STATE_COUNT];
-    KW_LOCAL_MEM REAL sOpRow0   [PADDED_STATE_COUNT];
-    KW_LOCAL_MEM REAL sOpRow1   [PADDED_STATE_COUNT];
-
-    if (tid < PADDED_STATE_COUNT) {
-        sEvecTCol[tid] = evecT[tid * PADDED_STATE_COUNT + ls];
-        sEvalR[tid]    = eigenValues[tid];
-        sEvalI[tid]    = isAllReal ? (REAL)0 : eigenValues[PADDED_STATE_COUNT + tid];
-    }
-    if (tid == 0) sCatW = categoryWeights[cat];
-    KW_LOCAL_FENCE;
-
-    const REAL t = distances[cat];
-    const int catOff  = cat * totalPatterns * PADDED_STATE_COUNT;
-    REAL regOp[PADDED_STATE_COUNT];
-
-    if (isAllReal) {
-        if (tid < PADDED_STATE_COUNT) sExpat[tid] = exp(sEvalR[tid] * t);
-        KW_LOCAL_FENCE;
-
-        ADJOINTN_ACCUM_ROW_RAW(sEvecTCol, isStates, regOp, sRawRow0)
-        ADJOINTN_ROTATE_ROW(sRawRow0, sOpRow0)
-        ADJOINTN_APPLY_ALLREAL_ROW(sOpRow0, ls)
+        KW_GLOBAL_VAR REAL* KW_RESTRICT scaleOrigin,
+        KW_GLOBAL_VAR unsigned int* KW_RESTRICT levelQueue,
+        int queueStart,
+        int totalPatterns,
+        int partialsStride,
+        int statesStride) {
+    SPECTRAL_LEVEL_RECORD_GPU()
+    const bool siblingStates = (flags & SPECTRAL_LEVEL_CHILD2_STATES) != 0u;
+    const bool fixedScale    = (flags & SPECTRAL_LEVEL_FIXED_SCALE) != 0u;
+    KW_GLOBAL_VAR REAL* partials1    = partialsOrigin + POOL_SLOT(rec[0], partialsStride);
+    KW_GLOBAL_VAR REAL* partials2    = partialsOrigin + POOL_SLOT(rec[1], partialsStride);
+    KW_GLOBAL_VAR int*  states2      = statesOrigin   + POOL_SLOT(rec[1], statesStride);
+    KW_GLOBAL_VAR REAL* partials3    = partialsOrigin + POOL_SLOT(rec[2], partialsStride);
+    KW_GLOBAL_VAR REAL* evecT1       = evecTOrigin    + rec[3];
+    KW_GLOBAL_VAR REAL* ievcT1       = ievcTOrigin    + rec[3];
+    KW_GLOBAL_VAR REAL* eigenValues1 = evalOrigin     + rec[4];
+    KW_GLOBAL_VAR REAL* distances1   = distOrigin     + rec[5];
+    KW_GLOBAL_VAR REAL* ievc2        = ievcOrigin     + rec[6];
+    KW_GLOBAL_VAR REAL* evec2        = evecOrigin     + rec[6];
+    KW_GLOBAL_VAR REAL* eigenValues2 = evalOrigin     + rec[7];
+    KW_GLOBAL_VAR REAL* distances2   = distOrigin     + rec[8];
+    KW_GLOBAL_VAR REAL* scalingFactors = scaleOrigin  + rec[10];
+    SPECTRAL_INDICES_GPU()
+    SPECTRAL_COMMON_SMEM_GPU()
+    SPECTRAL_LOAD_PARTIALS1_GPU()           /* sP1 = parent pre-order */
+    SPECTRAL_LOAD_PARTIALS_IF_GPU(2, !siblingStates)
+    KW_LOCAL_MEM REAL sScale[PATTERN_BLOCK_SIZE];   /* as kernelPruningLevel */
+    if (fixedScale && patIdx == 0 && state < PATTERN_BLOCK_SIZE)
+        sScale[state] = scalingFactors[KW_GROUP_ID_0 * PATTERN_BLOCK_SIZE + state];
+    SPECTRAL_EXP_TERMS_GPU(1)
+    SPECTRAL_EXP_TERMS_GPU(2)
+    if (siblingStates) {
+        SPECTRAL_TO_EIGEN_STATES_GPU(FORWARD, 2, states2)
     } else {
-        /* Pairs by position (eigenValues[2S + ls], see SPECTRAL_EXP_TERMS_GPU): the
-         * first of a pair leads it, and the second's block has no work. */
-        const int pairPosition = (int) eigenValues[2 * PADDED_STATE_COUNT + ls];
-        if (pairPosition < 0) return;
-        const bool isPairLeader = (pairPosition > 0);
-        if (isPairLeader && tid < PADDED_STATE_COUNT)
-            sEvecTCol1[tid] = evecT[tid * PADDED_STATE_COUNT + (ls+1)];
+        SPECTRAL_TO_EIGEN_GPU(FORWARD, 2, sP2)
+    }
+    SPECTRAL_EXP_GPU(FORWARD, 2)
+    {
+        REAL sibling = (REAL)0;
+        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 2, sibling, (siblingStates ? SPECTRAL_X_STATES(states2) : SPECTRAL_X_PARTIALS(sP2)))
+        sQ2[patIdx][state] = sibling * sP1[patIdx][state];   /* p_par ⊙ P_2 x_sib */
+    }
+    SPECTRAL_TO_EIGEN_GPU(BACKWARD, 1, sQ2)
+    SPECTRAL_EXP_GPU(BACKWARD, 1)
+    {
+        REAL sum = (REAL)0;
+        SPECTRAL_FROM_EIGEN_GPU(BACKWARD, 1, sum, SPECTRAL_X_PARTIALS(sQ2))
+        if (pattern < totalPatterns)
+            partials3[u] = fixedScale ? sum * ((REAL)1 / sScale[patIdx]) : sum;
+    }
+}
 
-        if (tid < PADDED_STATE_COUNT) {
-            const REAL e = exp(sEvalR[tid] * t);
-            sExpat[tid] = e;
-            REAL sv, cv;
-            SPECTRAL_SINCOS(sEvalI[tid] * t, sv, cv);
-            sCosbt[tid] = cv; sSinbt[tid] = sv;
-            sExpatC[tid] = e * cv; sExpatS[tid] = e * sv;
-        }
-        KW_LOCAL_FENCE;
+/* Pre-order, TOP, as kernelPartials{Partials,States}GrowingTopSpectral */
+KW_GLOBAL_KERNEL void kernelGrowingTopLevel(
+        KW_GLOBAL_VAR REAL* KW_RESTRICT partialsOrigin,
+        KW_GLOBAL_VAR int*  KW_RESTRICT statesOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT evecTOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT ievcTOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT ievcOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT evecOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT evalOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT distOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT scaleOrigin,
+        KW_GLOBAL_VAR unsigned int* KW_RESTRICT levelQueue,
+        int queueStart,
+        int totalPatterns,
+        int partialsStride,
+        int statesStride) {
+    SPECTRAL_LEVEL_RECORD_GPU()
+    const bool siblingStates = (flags & SPECTRAL_LEVEL_CHILD2_STATES) != 0u;
+    const bool fixedScale    = (flags & SPECTRAL_LEVEL_FIXED_SCALE) != 0u;
+    KW_GLOBAL_VAR REAL* partials1    = partialsOrigin + POOL_SLOT(rec[0], partialsStride);
+    KW_GLOBAL_VAR REAL* partials2    = partialsOrigin + POOL_SLOT(rec[1], partialsStride);
+    KW_GLOBAL_VAR int*  states2      = statesOrigin   + POOL_SLOT(rec[1], statesStride);
+    KW_GLOBAL_VAR REAL* partials3    = partialsOrigin + POOL_SLOT(rec[2], partialsStride);
+    KW_GLOBAL_VAR REAL* evecT1       = evecTOrigin    + rec[3];
+    KW_GLOBAL_VAR REAL* ievcT1       = ievcTOrigin    + rec[3];
+    KW_GLOBAL_VAR REAL* eigenValues1 = evalOrigin     + rec[4];
+    KW_GLOBAL_VAR REAL* distances1   = distOrigin     + rec[5];
+    KW_GLOBAL_VAR REAL* ievc2        = ievcOrigin     + rec[6];
+    KW_GLOBAL_VAR REAL* evec2        = evecOrigin     + rec[6];
+    KW_GLOBAL_VAR REAL* eigenValues2 = evalOrigin     + rec[7];
+    KW_GLOBAL_VAR REAL* distances2   = distOrigin     + rec[8];
+    KW_GLOBAL_VAR REAL* scalingFactors = scaleOrigin  + rec[10];
+    SPECTRAL_INDICES_GPU()
+    SPECTRAL_COMMON_SMEM_GPU()
+    SPECTRAL_LOAD_PARTIALS1_GPU()           /* sP1 = parent pre-order */
+    SPECTRAL_LOAD_PARTIALS_IF_GPU(2, !siblingStates)
+    KW_LOCAL_MEM REAL sScale[PATTERN_BLOCK_SIZE];   /* as kernelPruningLevel */
+    if (fixedScale && patIdx == 0 && state < PATTERN_BLOCK_SIZE)
+        sScale[state] = scalingFactors[KW_GROUP_ID_0 * PATTERN_BLOCK_SIZE + state];
+    SPECTRAL_EXP_TERMS_GPU(1)
+    SPECTRAL_EXP_TERMS_GPU(2)
+    if (siblingStates) {
+        SPECTRAL_TO_EIGEN_GPU(BACKWARD, 1, sP1)
+        SPECTRAL_TO_EIGEN_STATES_GPU(FORWARD, 2, states2)
+    } else {
+        SPECTRAL_TO_EIGEN_BOTH_GPU(BACKWARD, sP1, FORWARD, sP2)
+    }
+    SPECTRAL_EXP_BOTH_GPU(BACKWARD, FORWARD)
+    SPECTRAL_FROM_EIGEN_BOTH_GPU(BACKWARD, SPECTRAL_X_PARTIALS(sP1), FORWARD, (siblingStates ? SPECTRAL_X_STATES(states2) : SPECTRAL_X_PARTIALS(sP2)))
+    if (fixedScale) {                       /* (P_1^T p_par) ⊙ (P_2 x_sib) */
+        SPECTRAL_WRITE_FIXED_SCALE_GPU()
+    } else {
+        SPECTRAL_WRITE_NO_SCALE_GPU()
+    }
+}
 
-        ADJOINTN_ACCUM_ROW_RAW(sEvecTCol, isStates, regOp, sRawRow0)
-        ADJOINTN_ROTATE_ROW(sRawRow0, sOpRow0)
-
-        if (isPairLeader) {
-            ADJOINTN_ACCUM_ROW_RAW(sEvecTCol1, isStates, regOp, sRawRow1)
-            ADJOINTN_ROTATE_ROW(sRawRow1, sOpRow1)
-            ADJOINTN_APPLY_COMPLEX_PAIRLEADER()
-        } else {
-            ADJOINTN_APPLY_COMPLEX_SINGLETON()
-        }
+/* Pre-order, TOP at the root (no branch 1), as kernelPartials{Partials,States}GrowingTopRootSpectral */
+KW_GLOBAL_KERNEL void kernelGrowingTopRootLevel(
+        KW_GLOBAL_VAR REAL* KW_RESTRICT partialsOrigin,
+        KW_GLOBAL_VAR int*  KW_RESTRICT statesOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT evecTOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT ievcTOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT ievcOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT evecOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT evalOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT distOrigin,
+        KW_GLOBAL_VAR REAL* KW_RESTRICT scaleOrigin,
+        KW_GLOBAL_VAR unsigned int* KW_RESTRICT levelQueue,
+        int queueStart,
+        int totalPatterns,
+        int partialsStride,
+        int statesStride) {
+    SPECTRAL_LEVEL_RECORD_GPU()
+    const bool siblingStates = (flags & SPECTRAL_LEVEL_CHILD2_STATES) != 0u;
+    const bool fixedScale    = (flags & SPECTRAL_LEVEL_FIXED_SCALE) != 0u;
+    KW_GLOBAL_VAR REAL* partials1    = partialsOrigin + POOL_SLOT(rec[0], partialsStride);
+    KW_GLOBAL_VAR REAL* partials2    = partialsOrigin + POOL_SLOT(rec[1], partialsStride);
+    KW_GLOBAL_VAR int*  states2      = statesOrigin   + POOL_SLOT(rec[1], statesStride);
+    KW_GLOBAL_VAR REAL* partials3    = partialsOrigin + POOL_SLOT(rec[2], partialsStride);
+    KW_GLOBAL_VAR REAL* ievc2        = ievcOrigin     + rec[6];
+    KW_GLOBAL_VAR REAL* evec2        = evecOrigin     + rec[6];
+    KW_GLOBAL_VAR REAL* eigenValues2 = evalOrigin     + rec[7];
+    KW_GLOBAL_VAR REAL* distances2   = distOrigin     + rec[8];
+    KW_GLOBAL_VAR REAL* scalingFactors = scaleOrigin  + rec[10];
+    SPECTRAL_INDICES_GPU()
+    SPECTRAL_COMMON_SMEM_GPU()
+    SPECTRAL_LOAD_PARTIALS1_GPU()           /* sP1 = root pre-order (Hadamard factor) */
+    SPECTRAL_LOAD_PARTIALS_IF_GPU(2, !siblingStates)
+    KW_LOCAL_MEM REAL sScale[PATTERN_BLOCK_SIZE];   /* as kernelPruningLevel */
+    if (fixedScale && patIdx == 0 && state < PATTERN_BLOCK_SIZE)
+        sScale[state] = scalingFactors[KW_GROUP_ID_0 * PATTERN_BLOCK_SIZE + state];
+    SPECTRAL_EXP_TERMS_GPU(2)
+    if (siblingStates) {
+        SPECTRAL_TO_EIGEN_STATES_GPU(FORWARD, 2, states2)
+    } else {
+        SPECTRAL_TO_EIGEN_GPU(FORWARD, 2, sP2)
+    }
+    SPECTRAL_EXP_GPU(FORWARD, 2)
+    {
+        REAL sibling = (REAL)0;
+        SPECTRAL_FROM_EIGEN_GPU(FORWARD, 2, sibling, (siblingStates ? SPECTRAL_X_STATES(states2) : SPECTRAL_X_PARTIALS(sP2)))
+        if (pattern < totalPatterns)
+            partials3[u] = fixedScale ? sibling * sP1[patIdx][state] * ((REAL)1 / sScale[patIdx])
+                                      : sibling * sP1[patIdx][state];
     }
 }

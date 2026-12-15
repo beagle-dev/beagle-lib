@@ -35,18 +35,24 @@ constexpr int kBlockVectors = 8;
 constexpr int kBlockVectors = 4;
 #endif
 
+// Loads inputs i and i + 1 of a vector with S entries, without reading past entry S - 1
+inline V_Real loadVector(const double* in, const int i, const int S) {
+    return (i + 1 < S) ? VEC_LOADU(in + i) : VEC_LOAD_SCALAR(in + i);
+}
+
 /*
- * out = M^T x: for each block of outputs, acc += row_j * x_j over the rows j < S. Rows are not 16-byte aligned.
+ * out = M^T x (+ start, unless null): for each block of outputs, acc += row_j * x_j over the rows j < S. Rows are not
+ * 16-byte aligned.
  * For odd S the second lane of the last vector reads column S, which must be finite; epilogue(i, value) receives
  * the vector for outputs i and i + 1 and must not store lane i + 1 = S.
  */
 template <int NV, typename Epilogue>
 inline void axpyBlock(const double* __restrict rows, const int stride, const double* __restrict x, const int S,
-                      const int i0, Epilogue& epilogue) {
+                      const int i0, const double* start, Epilogue& epilogue) {
     V_Real even[NV];
     V_Real odd[NV];
     for (int v = 0; v < NV; ++v) {
-        even[v] = VEC_SETZERO();
+        even[v] = (start != nullptr) ? loadVector(start, i0 + 2 * v, S) : VEC_SETZERO();
         odd[v] = VEC_SETZERO();
     }
     const double* row = rows + i0;
@@ -73,7 +79,7 @@ inline void axpyBlock(const double* __restrict rows, const int stride, const dou
 // Blocks of nearly equal size, at most kBlockVectors vectors each
 template <typename Epilogue>
 inline void axpy(const double* __restrict rows, const int stride, const double* __restrict x, const int S,
-                 Epilogue epilogue) {
+                 Epilogue epilogue, const double* start = nullptr) {
     const int vectors = (S + 1) / 2;
     const int blocks = (vectors + kBlockVectors - 1) / kBlockVectors;
     const int size = vectors / blocks;
@@ -81,15 +87,15 @@ inline void axpy(const double* __restrict rows, const int stride, const double* 
     int i0 = 0;
     for (int b = 0; b < blocks; ++b) {
         switch (size + (b < larger ? 1 : 0)) {
-            case 1: axpyBlock<1>(rows, stride, x, S, i0, epilogue); i0 += 2; break;
-            case 2: axpyBlock<2>(rows, stride, x, S, i0, epilogue); i0 += 4; break;
-            case 3: axpyBlock<3>(rows, stride, x, S, i0, epilogue); i0 += 6; break;
-            case 4: axpyBlock<4>(rows, stride, x, S, i0, epilogue); i0 += 8; break;
+            case 1: axpyBlock<1>(rows, stride, x, S, i0, start, epilogue); i0 += 2; break;
+            case 2: axpyBlock<2>(rows, stride, x, S, i0, start, epilogue); i0 += 4; break;
+            case 3: axpyBlock<3>(rows, stride, x, S, i0, start, epilogue); i0 += 6; break;
+            case 4: axpyBlock<4>(rows, stride, x, S, i0, start, epilogue); i0 += 8; break;
 #if defined(__aarch64__)
-            case 5: axpyBlock<5>(rows, stride, x, S, i0, epilogue); i0 += 10; break;
-            case 6: axpyBlock<6>(rows, stride, x, S, i0, epilogue); i0 += 12; break;
-            case 7: axpyBlock<7>(rows, stride, x, S, i0, epilogue); i0 += 14; break;
-            case 8: axpyBlock<8>(rows, stride, x, S, i0, epilogue); i0 += 16; break;
+            case 5: axpyBlock<5>(rows, stride, x, S, i0, start, epilogue); i0 += 10; break;
+            case 6: axpyBlock<6>(rows, stride, x, S, i0, start, epilogue); i0 += 12; break;
+            case 7: axpyBlock<7>(rows, stride, x, S, i0, start, epilogue); i0 += 14; break;
+            case 8: axpyBlock<8>(rows, stride, x, S, i0, start, epilogue); i0 += 16; break;
 #endif
             default: break;
         }
@@ -169,18 +175,32 @@ inline void storeVector(double* out, const int i, const int S, const V_Real valu
     }
 }
 
-// Loads inputs i and i + 1 of a vector with S entries, without reading past entry S - 1
-inline V_Real loadVector(const double* in, const int i, const int S) {
-    return (i + 1 < S) ? VEC_LOADU(in + i) : VEC_LOAD_SCALAR(in + i);
-}
-
 // Entries (i, column) and (i + 1, column) of M, only the first when i + 1 = S
 inline V_Real loadColumn(const double* m, const int stride, const int i, const int column, const int S) {
     const double first = m[i * stride + column];
     return (i + 1 < S) ? VEC_SET(m[(i + 1) * stride + column], first) : VEC_SPLAT(first);
 }
 
-// (lo, hi) = sum_j x_j * row_j for the four rows of a 4 x 4 row-major, 16-byte aligned matrix; x = (x01, x23)
+// (lo, hi) = (start01, start23) + sum_j x_j * row_j for the four rows of a 4 x 4 row-major, 16-byte aligned matrix; x = (x01, x23)
+inline void product4(const double* __restrict rows, const V_Real x01, const V_Real x23,
+                     const V_Real start01, const V_Real start23, V_Real& lo, V_Real& hi) {
+    const V_Real x0 = VEC_SHUFFLE0(x01, x01);
+    const V_Real x1 = VEC_SHUFFLE1(x01, x01);
+    const V_Real x2 = VEC_SHUFFLE0(x23, x23);
+    const V_Real x3 = VEC_SHUFFLE1(x23, x23);
+    V_Real a = VEC_MADD(x0, VEC_LOAD(rows), start01);
+    V_Real b = VEC_MADD(x0, VEC_LOAD(rows + 2), start23);
+    V_Real c = VEC_MULT(x1, VEC_LOAD(rows + 4));
+    V_Real d = VEC_MULT(x1, VEC_LOAD(rows + 6));
+    a = VEC_MADD(x2, VEC_LOAD(rows + 8), a);
+    b = VEC_MADD(x2, VEC_LOAD(rows + 10), b);
+    c = VEC_MADD(x3, VEC_LOAD(rows + 12), c);
+    d = VEC_MADD(x3, VEC_LOAD(rows + 14), d);
+    lo = VEC_ADD(a, c);
+    hi = VEC_ADD(b, d);
+}
+
+// (lo, hi) = sum_j x_j * row_j
 inline void product4(const double* __restrict rows, const V_Real x01, const V_Real x23, V_Real& lo, V_Real& hi) {
     const V_Real x0 = VEC_SHUFFLE0(x01, x01);
     const V_Real x1 = VEC_SHUFFLE1(x01, x01);

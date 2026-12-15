@@ -46,9 +46,12 @@ Plugin("GPU-OpenCL-Spectral", "GPU-OpenCL-Spectral")
                                     BEAGLE_FLAG_INVEVEC_STANDARD | BEAGLE_FLAG_INVEVEC_TRANSPOSED |
                                     BEAGLE_FLAG_PARALLELOPS_GRID | BEAGLE_FLAG_PARALLELOPS_STREAMS |
                                     BEAGLE_FLAG_SPECTRAL_REPRESENTATION |
+#ifdef BEAGLE_SPECTRAL_FUSED
+                                    BEAGLE_FLAG_PARALLELOPS_FUSED |
+#endif
                                     BEAGLE_FLAG_FRAMEWORK_OPENCL;
 
-            long deviceTypeFlag = gpu.GetDeviceTypeFlag(i);
+            long long deviceTypeFlag = gpu.GetDeviceTypeFlag(i);
             resource.supportFlags |= deviceTypeFlag;
 
             if (gpu.GetSupportsDoublePrecision(i)) {
@@ -84,7 +87,7 @@ OpenCLSpectralPlugin::~OpenCLSpectralPlugin()
 
 
 extern "C" {
-__attribute__((visibility("default"))) void* plugin_init(void) {
+BEAGLE_PLUGIN_EXPORT void* plugin_init(void) {
     return new beagle::gpu::OpenCLSpectralPlugin();
 }
 }

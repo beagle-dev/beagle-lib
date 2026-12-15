@@ -15,6 +15,9 @@
 #ifdef CUDA
     #include "libhmsbeagle/GPU/GPUImplDefs.h"
     #include "libhmsbeagle/GPU/kernels/kernelsAll.cu" // This file includes the non-state-count specific kernels
+#ifdef CUDA_TENSOR_CORES
+    #include "libhmsbeagle/GPU/kernels/kernelsTensorCoreMacros.h"
+#endif
     extern "C" {
 #endif
 
@@ -123,16 +126,22 @@
 ///////////////////////////////////////////////////////////////////////////////
 // kernel macros GPU
 
-#define DETERMINE_INDICES_X_GPU()\
+#define DETERMINE_INDICES_X_PATTERN_GPU()\
     int state = KW_LOCAL_ID_0;\
     int patIdx = KW_LOCAL_ID_1;\
-    int pattern = __umul24(KW_GROUP_ID_0,PATTERN_BLOCK_SIZE) + patIdx;\
-    int matrix = KW_GROUP_ID_1;\
+    int pattern = __umul24(KW_GROUP_ID_0,PATTERN_BLOCK_SIZE) + patIdx;
+
+#define DETERMINE_INDICES_X_CATEGORY_GPU(CAT)\
+    int matrix = CAT;\
     int patternCount = totalPatterns;\
     int deltaPartialsByState = pattern * PADDED_STATE_COUNT;\
     int deltaPartialsByMatrix = matrix * PADDED_STATE_COUNT * patternCount;\
     int deltaMatrix = matrix * PADDED_STATE_COUNT * PADDED_STATE_COUNT;\
     int u = state + deltaPartialsByState + deltaPartialsByMatrix;
+
+#define DETERMINE_INDICES_X_GPU()\
+    DETERMINE_INDICES_X_PATTERN_GPU()\
+    DETERMINE_INDICES_X_CATEGORY_GPU(KW_GROUP_ID_1)
 
 #define LOAD_SCALING_X_GPU()\
     KW_LOCAL_MEM REAL fixedScalingFactors[PATTERN_BLOCK_SIZE];\
@@ -141,14 +150,18 @@
         fixedScalingFactors[state] = scalingFactors[KW_GROUP_ID_0 * PATTERN_BLOCK_SIZE + state];\
     }
 
-#define SUM_PARTIALS_PARTIALS_X_GPU()\
+#define SUM_PARTIALS_PARTIALS_X_PTRS_GPU()\
     KW_GLOBAL_VAR REAL* KW_RESTRICT matrix1 = matrices1 + deltaMatrix; /* Points to *this* matrix */\
-    KW_GLOBAL_VAR REAL* KW_RESTRICT matrix2 = matrices2 + deltaMatrix;\
+    KW_GLOBAL_VAR REAL* KW_RESTRICT matrix2 = matrices2 + deltaMatrix;
+
+#define SUM_PARTIALS_PARTIALS_X_DECLARE_GPU()\
     /* Load values into shared memory */\
     KW_LOCAL_MEM REAL sMatrix1[BLOCK_PEELING_SIZE][PADDED_STATE_COUNT];\
     KW_LOCAL_MEM REAL sMatrix2[BLOCK_PEELING_SIZE][PADDED_STATE_COUNT];\
     KW_LOCAL_MEM REAL sPartials1[PATTERN_BLOCK_SIZE][PADDED_STATE_COUNT];\
-    KW_LOCAL_MEM REAL sPartials2[PATTERN_BLOCK_SIZE][PADDED_STATE_COUNT];\
+    KW_LOCAL_MEM REAL sPartials2[PATTERN_BLOCK_SIZE][PADDED_STATE_COUNT];
+
+#define SUM_PARTIALS_PARTIALS_X_BODY_GPU()\
     int y = deltaPartialsByState + deltaPartialsByMatrix;\
     /* copy PADDED_STATE_COUNT*PATTERN_BLOCK_SIZE lengthed partials */\
     /* These are all coherent global memory reads; checked in Profiler */\
@@ -160,6 +173,7 @@
         sPartials2[patIdx][state] = 0;\
     }\
     REAL sum1 = 0, sum2 = 0;\
+    KW_NO_UNROLL\
     for (int i = 0; i < PADDED_STATE_COUNT; i += BLOCK_PEELING_SIZE) {\
         /* load one row of matrices */\
         if (patIdx < BLOCK_PEELING_SIZE) {\
@@ -178,9 +192,16 @@
         KW_LOCAL_FENCE;\
     }
 
-#define SUM_STATES_PARTIALS_X_GPU()\
+#define SUM_PARTIALS_PARTIALS_X_GPU()\
+    SUM_PARTIALS_PARTIALS_X_PTRS_GPU()\
+    SUM_PARTIALS_PARTIALS_X_DECLARE_GPU()\
+    SUM_PARTIALS_PARTIALS_X_BODY_GPU()
+
+#define SUM_STATES_PARTIALS_X_DECLARE_GPU()\
     KW_LOCAL_MEM REAL sMatrix2[BLOCK_PEELING_SIZE][PADDED_STATE_COUNT];\
-    KW_LOCAL_MEM REAL sPartials2[PATTERN_BLOCK_SIZE][PADDED_STATE_COUNT];\
+    KW_LOCAL_MEM REAL sPartials2[PATTERN_BLOCK_SIZE][PADDED_STATE_COUNT];
+
+#define SUM_STATES_PARTIALS_X_BODY_GPU()\
     int y = deltaPartialsByState + deltaPartialsByMatrix;\
     if (pattern < totalPatterns) {\
         sPartials2[patIdx][state] = partials2[y + state];\
@@ -197,6 +218,7 @@
         else\
             sum1 = 1.0;\
     }\
+    KW_NO_UNROLL\
     for (int i = 0; i < PADDED_STATE_COUNT; i += BLOCK_PEELING_SIZE) {\
         if (patIdx < BLOCK_PEELING_SIZE) {\
             sMatrix2[patIdx][state] = matrix2[patIdx * PADDED_STATE_COUNT + state];\
@@ -207,6 +229,27 @@
             FMA(sMatrix2[j][state], sPartials2[patIdx][i + j], sum2);\
         }\
         KW_LOCAL_FENCE;\
+    }
+
+#define SUM_STATES_PARTIALS_X_GPU()\
+    SUM_STATES_PARTIALS_X_DECLARE_GPU()\
+    SUM_STATES_PARTIALS_X_BODY_GPU()
+
+#define SUM_STATES_STATES_X_GPU(DEST)\
+    int state1 = states1[pattern];\
+    int state2 = states2[pattern];\
+    KW_GLOBAL_VAR REAL* KW_RESTRICT matrix1 = matrices1 + deltaMatrix + state1 * PADDED_STATE_COUNT;\
+    KW_GLOBAL_VAR REAL* KW_RESTRICT matrix2 = matrices2 + deltaMatrix + state2 * PADDED_STATE_COUNT;\
+    if (pattern < totalPatterns) {\
+        if (state1 < PADDED_STATE_COUNT && state2 < PADDED_STATE_COUNT) {\
+            DEST = matrix1[state] * matrix2[state];\
+        } else if (state1 < PADDED_STATE_COUNT) {\
+            DEST = matrix1[state];\
+        } else if (state2 < PADDED_STATE_COUNT) {\
+            DEST = matrix2[state];\
+        } else {\
+            DEST = 1.0;\
+        }\
     }
 
 #define LOAD_PARTIALS_SCALING_X_GPU()\
@@ -227,29 +270,35 @@
     storedPartials[matrix][state] = partials[matrix][state];\
     KW_LOCAL_FENCE;
 
-#define FIND_MAX_PARTIALS_STATE_POWER_OF_TWO_X_GPU()\
+#define FIND_MAX_PARTIALS_STATE_POWER_OF_TWO_X_ROW_GPU(ROW)\
     /* parallelized reduction, only works for powers-of-2 */\
     for (int i = PADDED_STATE_COUNT / 2; i > 0; i >>= 1) {\
         if (state < i) {\
-            REAL compare1 = partials[matrix][state];\
-            REAL compare2 = partials[matrix][state + i];\
+            REAL compare1 = ROW[state];\
+            REAL compare2 = ROW[state + i];\
             if (compare2 > compare1)\
-                partials[matrix][state] = compare2;\
+                ROW[state] = compare2;\
+        }\
+        KW_LOCAL_FENCE;\
+    }
+
+#define FIND_MAX_PARTIALS_STATE_POWER_OF_TWO_X_GPU()\
+    FIND_MAX_PARTIALS_STATE_POWER_OF_TWO_X_ROW_GPU(partials[matrix])
+
+#define FIND_MAX_PARTIALS_STATE_X_ROW_GPU(ROW)\
+    /* not power-of-2 */\
+    for (int i = SMALLEST_POWER_OF_TWO / 2; i > 0; i >>= 1) {\
+        if (state < i && state + i < PADDED_STATE_COUNT ) {\
+            REAL compare1 = ROW[state];\
+            REAL compare2 = ROW[state + i];\
+            if (compare2 > compare1)\
+               ROW[state] = compare2;\
         }\
         KW_LOCAL_FENCE;\
     }
 
 #define FIND_MAX_PARTIALS_STATE_X_GPU()\
-    /* not power-of-2 */\
-    for (int i = SMALLEST_POWER_OF_TWO / 2; i > 0; i >>= 1) {\
-        if (state < i && state + i < PADDED_STATE_COUNT ) {\
-            REAL compare1 = partials[matrix][state];\
-            REAL compare2 = partials[matrix][state + i];\
-            if (compare2 > compare1)\
-               partials[matrix][state] = compare2;\
-        }\
-        KW_LOCAL_FENCE;\
-    }
+    FIND_MAX_PARTIALS_STATE_X_ROW_GPU(partials[matrix])
 
 #define FIND_MAX_PARTIALS_MATRIX_X_GPU()\
     max = 0;\
@@ -267,22 +316,16 @@
     int state   = KW_LOCAL_ID_0;\
     int pattern = KW_GROUP_ID_0;\
     KW_LOCAL_MEM REAL stateFreq[PADDED_STATE_COUNT];\
-    /* TODO: Currently assumes MATRIX_BLOCK_SIZE >> matrixCount */\
-    KW_LOCAL_MEM REAL matrixProp[MATRIX_BLOCK_SIZE];\
     KW_LOCAL_MEM REAL sum[PADDED_STATE_COUNT];\
     /* Load shared memory */\
     stateFreq[state] = dFrequencies[state];\
     sum[state] = 0;\
-    for(int matrixEdge = 0; matrixEdge < matrixCount; matrixEdge += PADDED_STATE_COUNT) {\
-        int x = matrixEdge + state;\
-        if (x < matrixCount)\
-            matrixProp[x] = dWeights[x];\
-    }\
-    KW_LOCAL_FENCE;\
     int u = state + pattern * PADDED_STATE_COUNT;\
     int delta = patternCount * PADDED_STATE_COUNT;\
+    /* weights from global memory: a MATRIX_BLOCK_SIZE local copy overflowed when */\
+    /* matrixCount > MATRIX_BLOCK_SIZE (e.g. the AMD/Apple GPU table's 1 at 192/256 states) */\
     for(int r = 0; r < matrixCount; r++) {\
-        FMA(dRootPartials[u + delta * r], matrixProp[r], sum[state]);\
+        FMA(dRootPartials[u + delta * r], dWeights[r], sum[state]);\
     }\
     sum[state] *= stateFreq[state];\
     KW_LOCAL_FENCE;
@@ -292,7 +335,6 @@
     int pattern = KW_GROUP_ID_0;\
     REAL tmpLogLike, tmpFirstDeriv;\
     KW_LOCAL_MEM REAL stateFreq[PADDED_STATE_COUNT];\
-    KW_LOCAL_MEM REAL matrixProp[MATRIX_BLOCK_SIZE];\
     KW_LOCAL_MEM REAL sum[PADDED_STATE_COUNT];\
     KW_LOCAL_MEM REAL sumD1[PADDED_STATE_COUNT];\
     KW_LOCAL_MEM REAL sumD2[PADDED_STATE_COUNT];\
@@ -300,18 +342,13 @@
     sum[state]   = 0;\
     sumD1[state] = 0;\
     sumD2[state] = 0;\
-    for(int matrixEdge = 0; matrixEdge < matrixCount; matrixEdge += PADDED_STATE_COUNT) {\
-        int x = matrixEdge + state;\
-        if (x < matrixCount)\
-            matrixProp[x] = dWeights[x];\
-    }\
-    KW_LOCAL_FENCE;\
     int u = state + pattern * PADDED_STATE_COUNT;\
     int delta = patternCount * PADDED_STATE_COUNT;\
+    /* weights from global memory, as in INTEGRATE_PARTIALS_X_GPU */\
     for(int r = 0; r < matrixCount; r++) {\
-        FMA(dRootPartials[   u + delta * r], matrixProp[r], sum[state]  );\
-        FMA(dRootFirstDeriv[ u + delta * r], matrixProp[r], sumD1[state]);\
-        FMA(dRootSecondDeriv[u + delta * r], matrixProp[r], sumD2[state]);\
+        FMA(dRootPartials[   u + delta * r], dWeights[r], sum[state]  );\
+        FMA(dRootFirstDeriv[ u + delta * r], dWeights[r], sumD1[state]);\
+        FMA(dRootSecondDeriv[u + delta * r], dWeights[r], sumD2[state]);\
     }\
     sum[state]   *= stateFreq[state];\
     sumD1[state] *= stateFreq[state];\
@@ -438,6 +475,7 @@
 //#endif
 //}
 
+#ifndef CUDA_TENSOR_CORES // kernelsXTensorCore.cu has the tensor-core version of this kernel
 KW_GLOBAL_KERNEL void kernelPartialsPartialsNoScale(KW_GLOBAL_VAR REAL* KW_RESTRICT partials1,
                                                     KW_GLOBAL_VAR REAL* KW_RESTRICT partials2,
                                                     KW_GLOBAL_VAR REAL* KW_RESTRICT partials3,
@@ -455,6 +493,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsNoScale(KW_GLOBAL_VAR REAL* KW_RESTR
         partials3[u] = sum1 * sum2;
 #endif // FW_OPENCL_CPU
 }
+#endif // CUDA_TENSOR_CORES
 
 KW_GLOBAL_KERNEL void kernelPartialsPartialsFixedScale(KW_GLOBAL_VAR REAL* KW_RESTRICT partials1,
                                                        KW_GLOBAL_VAR REAL* KW_RESTRICT partials2,
@@ -476,6 +515,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsFixedScale(KW_GLOBAL_VAR REAL* KW_RE
 #endif // FW_OPENCL_CPU
 }
 
+#ifndef CUDA_TENSOR_CORES // kernelsXTensorCore.cu has the tensor-core version of this kernel
 KW_GLOBAL_KERNEL void kernelStatesPartialsNoScale(KW_GLOBAL_VAR int* KW_RESTRICT states1,
                                                   KW_GLOBAL_VAR REAL* KW_RESTRICT partials2,
                                                   KW_GLOBAL_VAR REAL* KW_RESTRICT partials3,
@@ -493,6 +533,7 @@ KW_GLOBAL_KERNEL void kernelStatesPartialsNoScale(KW_GLOBAL_VAR int* KW_RESTRICT
         partials3[u] = sum1 * sum2;
 #endif // FW_OPENCL_CPU
 }
+#endif // CUDA_TENSOR_CORES
 
 KW_GLOBAL_KERNEL void kernelStatesPartialsFixedScale(KW_GLOBAL_VAR int* KW_RESTRICT states1,
                                                      KW_GLOBAL_VAR REAL* KW_RESTRICT partials2,
@@ -537,21 +578,7 @@ KW_GLOBAL_KERNEL void kernelStatesStatesNoScale(KW_GLOBAL_VAR int* KW_RESTRICT s
     }
 #else // GPU implementation
     DETERMINE_INDICES_X_GPU();
-    int state1 = states1[pattern];
-    int state2 = states2[pattern];
-    KW_GLOBAL_VAR REAL* KW_RESTRICT matrix1 = matrices1 + deltaMatrix + state1 * PADDED_STATE_COUNT;
-    KW_GLOBAL_VAR REAL* KW_RESTRICT matrix2 = matrices2 + deltaMatrix + state2 * PADDED_STATE_COUNT;
-    if (pattern < totalPatterns) {
-        if (state1 < PADDED_STATE_COUNT && state2 < PADDED_STATE_COUNT) {
-            partials3[u] = matrix1[state] * matrix2[state];
-        } else if (state1 < PADDED_STATE_COUNT) {
-            partials3[u] = matrix1[state];
-        } else if (state2 < PADDED_STATE_COUNT) {
-            partials3[u] = matrix2[state];
-        } else {
-            partials3[u] = 1.0;
-        }
-    }
+    SUM_STATES_STATES_X_GPU(partials3[u])
 #endif // FW_OPENCL_CPU
 }
 
@@ -923,6 +950,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsEdgeLikelihoods(KW_GLOBAL_VAR REAL* 
     }
     REAL sum1 = 0;
     int i;
+    KW_NO_UNROLL
     for (i = 0; i < PADDED_STATE_COUNT; i += BLOCK_PEELING_SIZE) {
         if (patIdx < BLOCK_PEELING_SIZE) {
             sMatrix1[patIdx][state] = matrix1[patIdx * PADDED_STATE_COUNT + state];
@@ -940,6 +968,10 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsEdgeLikelihoods(KW_GLOBAL_VAR REAL* 
 #endif // FW_OPENCL_CPU
 }
 
+
+// Half the peeling, at least 1: BLOCK_PEELING_SIZE/2 was 0 for the AMD table's BLOCK_PEELING_SIZE 1 (192 and 256
+// states, which Apple OpenCL uses on Apple GPUs), so the loop below never advanced
+#define DERIV_PEELING_SIZE ((BLOCK_PEELING_SIZE + 1) / 2)
 
 KW_GLOBAL_KERNEL void
 #ifdef CUDA
@@ -979,9 +1011,9 @@ kernelPartialsPartialsEdgeLikelihoodsSecondDeriv(KW_GLOBAL_VAR REAL* KW_RESTRICT
     KW_GLOBAL_VAR REAL* KW_RESTRICT matrixFirstDeriv = dFirstDerivMatrix + deltaMatrix;
     KW_GLOBAL_VAR REAL* KW_RESTRICT matrixSecondDeriv = dSecondDerivMatrix + deltaMatrix;
     int y = deltaPartialsByState + deltaPartialsByMatrix;
-    KW_LOCAL_MEM REAL sMatrix1[BLOCK_PEELING_SIZE/2][PADDED_STATE_COUNT];
-    KW_LOCAL_MEM REAL sMatrixFirstDeriv[BLOCK_PEELING_SIZE/2][PADDED_STATE_COUNT];
-    KW_LOCAL_MEM REAL sMatrixSecondDeriv[BLOCK_PEELING_SIZE/2][PADDED_STATE_COUNT];
+    KW_LOCAL_MEM REAL sMatrix1[DERIV_PEELING_SIZE][PADDED_STATE_COUNT];
+    KW_LOCAL_MEM REAL sMatrixFirstDeriv[DERIV_PEELING_SIZE][PADDED_STATE_COUNT];
+    KW_LOCAL_MEM REAL sMatrixSecondDeriv[DERIV_PEELING_SIZE][PADDED_STATE_COUNT];
     KW_LOCAL_MEM REAL sPartials1[PATTERN_BLOCK_SIZE][PADDED_STATE_COUNT];
     KW_LOCAL_MEM REAL sPartials2[PATTERN_BLOCK_SIZE][PADDED_STATE_COUNT];
     if (pattern < totalPatterns) {
@@ -995,18 +1027,19 @@ kernelPartialsPartialsEdgeLikelihoodsSecondDeriv(KW_GLOBAL_VAR REAL* KW_RESTRICT
     REAL sumFirstDeriv = 0;
     REAL sumSecondDeriv = 0;
     int i;
-    for (i = 0; i < PADDED_STATE_COUNT; i += BLOCK_PEELING_SIZE/2) {
-        if (patIdx < BLOCK_PEELING_SIZE/2) {
+    KW_NO_UNROLL
+    for (i = 0; i < PADDED_STATE_COUNT; i += DERIV_PEELING_SIZE) {
+        if (patIdx < DERIV_PEELING_SIZE) {
             sMatrix1[patIdx][state] = matrix1[patIdx * PADDED_STATE_COUNT + state];
             sMatrixFirstDeriv[patIdx][state] = matrixFirstDeriv[patIdx * PADDED_STATE_COUNT + state];
             sMatrixSecondDeriv[patIdx][state] = matrixSecondDeriv[patIdx * PADDED_STATE_COUNT + state];
-            matrix1 += BLOCK_PEELING_SIZE/2 * PADDED_STATE_COUNT;
-            matrixFirstDeriv += BLOCK_PEELING_SIZE/2 * PADDED_STATE_COUNT;
-            matrixSecondDeriv += BLOCK_PEELING_SIZE/2 * PADDED_STATE_COUNT;
+            matrix1 += DERIV_PEELING_SIZE * PADDED_STATE_COUNT;
+            matrixFirstDeriv += DERIV_PEELING_SIZE * PADDED_STATE_COUNT;
+            matrixSecondDeriv += DERIV_PEELING_SIZE * PADDED_STATE_COUNT;
         }
         KW_LOCAL_FENCE;
         int j;
-        for(j = 0; j < BLOCK_PEELING_SIZE/2; j++) {
+        for(j = 0; j < DERIV_PEELING_SIZE; j++) {
             FMA(sMatrix1[j][state]          , sPartials1[patIdx][i + j], sum1          );
             FMA(sMatrixFirstDeriv[j][state] , sPartials1[patIdx][i + j], sumFirstDeriv );
             FMA(sMatrixSecondDeriv[j][state], sPartials1[patIdx][i + j], sumSecondDeriv);
@@ -1234,6 +1267,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsAutoScale(KW_GLOBAL_VAR REAL* partia
         sPartials2[patIdx][state] = 0;
     }
 
+    KW_NO_UNROLL
     for (i = 0; i < PADDED_STATE_COUNT; i += BLOCK_PEELING_SIZE) {
         // load one row of matrices
         if (patIdx < BLOCK_PEELING_SIZE) {
@@ -1261,20 +1295,24 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsAutoScale(KW_GLOBAL_VAR REAL* partia
     int expTmp;
     REAL sigTmp = frexp(tmpPartial, &expTmp);
 
-    if (pattern < totalPatterns) {
-        if (abs(expTmp) > SCALING_EXPONENT_THRESHOLD) {
-            // now using sPartials2 to hold scaling trigger boolean
-            sPartials2[patIdx][0] = 1;
-        } else {
-            partials3[u] = tmpPartial;
-            sPartials2[patIdx][0] = 0;
-            sPartials1[patIdx][0] = 0;
-        }
-    }
+    // now using sPartials2 to hold the scaling trigger: set if any state of the pattern needs rescaling
+    if (state == 0)
+        sPartials2[patIdx][0] = 0;
+
+    KW_LOCAL_FENCE;
+
+    if (pattern < totalPatterns && abs(expTmp) > SCALING_EXPONENT_THRESHOLD)
+        sPartials2[patIdx][0] = 1;
 
     KW_LOCAL_FENCE;
 
     int scalingActive = sPartials2[patIdx][0];
+
+    if (!scalingActive) {
+        if (pattern < totalPatterns)
+            partials3[u] = tmpPartial;
+        sPartials1[patIdx][0] = 0;
+    }
 
     if (scalingActive) {
         // now using sPartials1 to store max unscaled partials3
@@ -1302,7 +1340,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsAutoScale(KW_GLOBAL_VAR REAL* partia
     }
 
     KW_LOCAL_FENCE;
-
+    
     if (scalingActive)
         partials3[u] = ldexp(sigTmp, expTmp - sPartials1[patIdx][0]);
 
@@ -1324,9 +1362,6 @@ KW_GLOBAL_KERNEL void kernelIntegrateLikelihoodsAutoScaling(KW_GLOBAL_VAR REAL* 
 //    int patternCount = KW_NUM_GROUPS_0;
 
     KW_LOCAL_MEM REAL stateFreq[PADDED_STATE_COUNT];
-    // TODO: Currently assumes MATRIX_BLOCK_SIZE >> matrixCount
-    KW_LOCAL_MEM REAL matrixProp[MATRIX_BLOCK_SIZE];
-    KW_LOCAL_MEM REAL matrixScalers[MATRIX_BLOCK_SIZE];
     KW_LOCAL_MEM REAL sum[PADDED_STATE_COUNT];
 
     // Load shared memory
@@ -1334,33 +1369,25 @@ KW_GLOBAL_KERNEL void kernelIntegrateLikelihoodsAutoScaling(KW_GLOBAL_VAR REAL* 
     stateFreq[state] = dFrequencies[state];
     sum[state] = 0;
 
-    for(int matrixEdge = 0; matrixEdge < matrixCount; matrixEdge += PADDED_STATE_COUNT) {
-        int x = matrixEdge + state;
-        if (x < matrixCount) {
-            matrixProp[x] = dWeights[x];
-            matrixScalers[x] = dRootScalingFactors[pattern + (x * patternCount)];
-        }
-    }
-
-    KW_LOCAL_FENCE;
-
     int u = state + pattern * PADDED_STATE_COUNT;
     int delta = patternCount * PADDED_STATE_COUNT;
 
-    short maxScaleFactor = matrixScalers[0];
+    // weights and scale factors from global memory: MATRIX_BLOCK_SIZE local copies overflowed when
+    // matrixCount > MATRIX_BLOCK_SIZE (e.g. the AMD/Apple GPU table's 1 at 192/256 states)
+    short maxScaleFactor = dRootScalingFactors[pattern];
     for(int r = 1; r < matrixCount; r++) {
-        int tmpFactor = matrixScalers[r];
+        int tmpFactor = dRootScalingFactors[pattern + r * patternCount];
         if (tmpFactor > maxScaleFactor)
             maxScaleFactor = tmpFactor;
     }
 
     for(int r = 0; r < matrixCount; r++) {
-        int tmpFactor = matrixScalers[r];
+        int tmpFactor = dRootScalingFactors[pattern + r * patternCount];
         if (tmpFactor != maxScaleFactor) {
             int expTmp;
-            sum[state] += ldexp(frexp(dRootPartials[u + delta * r], &expTmp), expTmp + (tmpFactor - maxScaleFactor)) * matrixProp[r];
+            sum[state] += ldexp(frexp(dRootPartials[u + delta * r], &expTmp), expTmp + (tmpFactor - maxScaleFactor)) * dWeights[r];
         } else {
-            sum[state] += dRootPartials[u + delta * r] * matrixProp[r];
+            sum[state] += dRootPartials[u + delta * r] * dWeights[r];
         }
     }
 
@@ -1384,13 +1411,32 @@ KW_GLOBAL_KERNEL void kernelIntegrateLikelihoodsAutoScaling(KW_GLOBAL_VAR REAL* 
         dResult[pattern] = (log(sum[state]) + (M_LN2 * maxScaleFactor));
 }
 
+
+
+
 #ifdef CUDA
+#ifdef CUDA_TENSOR_CORES
+    #include "kernelsXTensorCore.cu"
+#endif
+
     #include "kernelsXDerivatives.cu"
+
+#ifdef CUDA_TENSOR_CORES
+    #include "kernelsXDerivativesTensorCore.cu"
+#endif
 #endif // CUDA
 
 #ifdef CUDA_SPECTRAL
     #include "kernelsSpectralIfDef.cu"
+    #include "kernelsSpectralFused.cu"
 #endif // CUDA_SPECTRAL
+#ifdef CUDA
+    #include "kernelsAdjoint.cu"
+#endif // CUDA
+
+#ifdef CUDA_FUSED
+    #include "kernelsFused.cu"
+#endif // CUDA_FUSED
 
 #ifdef CUDA
 } // extern "C"

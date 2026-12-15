@@ -85,8 +85,8 @@ int BeagleCPUAdjointSSE<Base>::createInstance(int tipCount,
                                               int scaleBufferCount,
                                               int resourceNumber,
                                               int pluginResourceNumber,
-                                              long preferenceFlags,
-                                              long requirementFlags) {
+                                              long long preferenceFlags,
+                                              long long requirementFlags) {
 
     const int returnCode = Base::createInstance(tipCount, partialsBufferCount, compactBufferCount, stateCount,
                                                 patternCount, eigenDecompositionCount, matrixCount, categoryCount,
@@ -487,12 +487,20 @@ void BeagleCPUAdjointSSE<Base>::calcAdjointCrossProductsRange(const int* postBuf
                                                               const int cumulativeScaleIndex,
                                                               double* branchMarginalLk) {
 
-    if (postScaleIndices != nullptr || preScaleIndices != nullptr || branchMarginalLk != nullptr) {
+    if (branchMarginalLk != nullptr) {
         Base::calcAdjointCrossProductsRange(postBufferIndices, preBufferIndices, branchEigenIndices,
                                             categoryRates, categoryWeights, perSiteLikelihoods, buffer,
                                             startNode, endNode, startPattern, endPattern, currentPartition,
                                             postScaleIndices, preScaleIndices, cumulativeScaleIndex,
                                             branchMarginalLk);
+        return;
+    }
+
+    if (useBatchedAdjoint() &&
+            calcAdjointCrossProductsBatched(postBufferIndices, preBufferIndices, branchEigenIndices,
+                                            categoryRates, categoryWeights, perSiteLikelihoods, buffer,
+                                            startNode, endNode, startPattern, endPattern, currentPartition,
+                                            postScaleIndices, preScaleIndices, cumulativeScaleIndex)) {
         return;
     }
 
@@ -526,9 +534,12 @@ void BeagleCPUAdjointSSE<Base>::calcAdjointCrossProductsRange(const int* postBuf
                 std::fill(outer, outer + S * kAdjointStride, 0.0);
             }
 
+            const double* nodeLikelihoods = adjointNodeLikelihoods(node, perSiteLikelihoods, postScaleIndices,
+                    preScaleIndices, cumulativeScaleIndex, startPattern, endPattern, currentPartition);
+
             for (int k = startPattern; k < endPattern; ++k) {
                 const int v = category * kPartialsPaddedStateCount * kPatternCount + kPartialsPaddedStateCount * k;
-                const V_Real scale = VEC_SPLAT(gPatternWeights[k] * categoryWeight / perSiteLikelihoods[k]);
+                const V_Real scale = VEC_SPLAT(gPatternWeights[k] * categoryWeight / nodeLikelihoods[k]);
 
                 // lhs = scale V^T pre, rhs = V^{-1} post
                 simd::axpy(transposeColumns, stride, pre + v, S, [lhs, scale](int i, V_Real value) {

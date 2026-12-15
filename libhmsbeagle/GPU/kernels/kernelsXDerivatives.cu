@@ -1,9 +1,12 @@
+#ifndef CUDA_TENSOR_CORES // kernelsXDerivativesTensorCore.cu has the tensor-core versions of the next four kernels
 KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowing(KW_GLOBAL_VAR REAL* KW_RESTRICT partials1,
                                                     KW_GLOBAL_VAR REAL* KW_RESTRICT partials2,
                                                     KW_GLOBAL_VAR REAL* KW_RESTRICT partials3,
                                                     KW_GLOBAL_VAR REAL* KW_RESTRICT matrices1,
                                                     KW_GLOBAL_VAR REAL* KW_RESTRICT matrices2,
-                                                    int totalPatterns) {
+                                                    KW_GLOBAL_VAR REAL* KW_RESTRICT scalingFactors,
+                                                    int totalPatterns,
+                                                    int fixedScale) {
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     todo(); // TODO
 #else // GPU implementation
@@ -24,7 +27,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowing(KW_GLOBAL_VAR REAL* KW_RESTR
     /* copy PADDED_STATE_COUNT*PATTERN_BLOCK_SIZE lengthed partials */
     /* These are all coherent global memory reads; checked in Profiler */
     if (pattern < totalPatterns) {
-        sPartials1[patIdx][state] = partials1[y + state];
+        sPartials1[patIdx][state] = partials1[y + state] * GROWING_SCALE_GPU(pattern);
         sPartials2[patIdx][state] = partials2[y + state];
     } else {
         sPartials1[patIdx][state] = 0;
@@ -32,6 +35,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowing(KW_GLOBAL_VAR REAL* KW_RESTR
     }
 
     REAL sum2 = 0;
+    KW_NO_UNROLL
     for (int i = 0; i < PADDED_STATE_COUNT; i += BLOCK_PEELING_SIZE) {
         /* load one row of matrices */
         if (patIdx < BLOCK_PEELING_SIZE) {
@@ -55,6 +59,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsGrowing(KW_GLOBAL_VAR REAL* KW_RESTR
     KW_LOCAL_FENCE; // TODO Remove?
 
     REAL sum1 = 0;
+    KW_NO_UNROLL
     for (int i = 0; i < PADDED_STATE_COUNT; i += BLOCK_PEELING_SIZE) {
         /* load one row of matrices */
         if (patIdx < BLOCK_PEELING_SIZE) {
@@ -84,7 +89,9 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesGrowing(KW_GLOBAL_VAR REAL* KW_RESTRIC
                                                   KW_GLOBAL_VAR REAL* KW_RESTRICT partials3,
                                                   KW_GLOBAL_VAR REAL* KW_RESTRICT matrices1,
                                                   KW_GLOBAL_VAR REAL* KW_RESTRICT matrices2,
-                                                  int totalPatterns) {
+                                                  KW_GLOBAL_VAR REAL* KW_RESTRICT scalingFactors,
+                                                  int totalPatterns,
+                                                  int fixedScale) {
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     todo(); // TODO
 #else // GPU implementation
@@ -102,7 +109,7 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesGrowing(KW_GLOBAL_VAR REAL* KW_RESTRIC
     /* copy PADDED_STATE_COUNT*PATTERN_BLOCK_SIZE lengthed partials */
     /* These are all coherent global memory reads; checked in Profiler */
     if (pattern < totalPatterns) {
-        sPartials1[patIdx][state] = partials1[y + state];
+        sPartials1[patIdx][state] = partials1[y + state] * GROWING_SCALE_GPU(pattern);
     } else {
         sPartials1[patIdx][state] = 0;
     }
@@ -121,6 +128,7 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesGrowing(KW_GLOBAL_VAR REAL* KW_RESTRIC
     KW_LOCAL_FENCE; // TODO Remove?
 
     REAL sum1 = 0;
+    KW_NO_UNROLL
     for (int i = 0; i < PADDED_STATE_COUNT; i += BLOCK_PEELING_SIZE) {
         /* load one row of matrices */
         if (patIdx < BLOCK_PEELING_SIZE) {
@@ -151,7 +159,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsEdgeFirstDerivatives(KW_GLOBAL_VAR R
                                                                  KW_GLOBAL_VAR unsigned int* KW_RESTRICT instructions,
                                                                  KW_GLOBAL_VAR REAL* KW_RESTRICT weights,
                                                                  int skip,
-                                                                 int totalPatterns, int categoryCount) {
+                                                                 int totalPatterns, int categoryCount, int partialsStride) {
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     todo(); // TODO
 #else // GPU implementation
@@ -165,8 +173,8 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsEdgeFirstDerivatives(KW_GLOBAL_VAR R
     int node = KW_GROUP_ID_1 + skip;
     int instructionOffset = node * 3;
 
-    unsigned int partials1Offset = instructions[instructionOffset + 0];
-    unsigned int partials2Offset = instructions[instructionOffset + 1];
+    POOL_OFFSET  partials1Offset = POOL_SLOT(instructions[instructionOffset + 0], partialsStride);
+    POOL_OFFSET  partials2Offset = POOL_SLOT(instructions[instructionOffset + 1], partialsStride);
     unsigned int matrices1Offset = instructions[instructionOffset + 2];
 
     KW_LOCAL_MEM REAL sMatrix2[NEW_BLOCK_PEELING_SIZE][PADDED_STATE_COUNT];
@@ -174,17 +182,8 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsEdgeFirstDerivatives(KW_GLOBAL_VAR R
     KW_LOCAL_MEM REAL sPartials1[PATTERN_BLOCK_SIZE][PADDED_STATE_COUNT];
     KW_LOCAL_MEM REAL sPartials2[PATTERN_BLOCK_SIZE][PADDED_STATE_COUNT];
 
-    /* TODO: Currently assumes MATRIX_BLOCK_SIZE >> matrixCount */\
-    KW_LOCAL_MEM REAL sWeights[MATRIX_BLOCK_SIZE];
-
-    for (int c = 0; c < categoryCount; c += KW_LOCAL_SIZE_0) {
-        int x = c + KW_LOCAL_ID_0;
-        if (x < categoryCount) {
-            sWeights[x] = weights[x];
-        }
-    }
-
-    KW_LOCAL_FENCE;
+    /* category weights from global memory, as in INTEGRATE_PARTIALS_X_GPU: a local copy of MATRIX_BLOCK_SIZE
+       overflowed with more categories (the AMD/Apple GPU table has 2 at padded 80/128 and 1 at 192/256) */
 
     REAL numerator = 0;
     REAL denominator = 0;
@@ -208,9 +207,10 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsEdgeFirstDerivatives(KW_GLOBAL_VAR R
             sPartials2[patIdx][state] = lPartial2 = 0;
         }
 
-        FMA(lPartial1, lPartial2 * sWeights[c], denominator);
+        FMA(lPartial1, lPartial2 * weights[c], denominator);
 
         REAL sum2 = 0;
+        KW_NO_UNROLL
         for (int i = 0; i < PADDED_STATE_COUNT; i += NEW_BLOCK_PEELING_SIZE) {
             /* load one row of matrices */
             if (patIdx < NEW_BLOCK_PEELING_SIZE) {
@@ -228,7 +228,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsEdgeFirstDerivatives(KW_GLOBAL_VAR R
             KW_LOCAL_FENCE;
         }
 
-        FMA(lPartial1, sum2 * sWeights[c], numerator);
+        FMA(lPartial1, sum2 * weights[c], numerator);
 
 //        partials1 += totalPatterns * PADDED_STATE_COUNT;
 //        partials2 += totalPatterns * PADDED_STATE_COUNT;
@@ -286,7 +286,7 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesEdgeFirstDerivatives(KW_GLOBAL_VAR REA
                                                                KW_GLOBAL_VAR unsigned int* KW_RESTRICT instructions,
                                                                KW_GLOBAL_VAR REAL* KW_RESTRICT weights,
                                                                int skip,
-                                                               int totalPatterns, int categoryCount) {
+                                                               int totalPatterns, int categoryCount, int partialsStride, int statesStride) {
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     todo(); // TODO
 #else // GPU implementation
@@ -300,8 +300,8 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesEdgeFirstDerivatives(KW_GLOBAL_VAR REA
     int node = KW_GROUP_ID_1 + skip;
     int instructionOffset = node * 3;
 
-    unsigned int states1Offset   = instructions[instructionOffset + 0];
-    unsigned int partials2Offset = instructions[instructionOffset + 1];
+    POOL_OFFSET  states1Offset   = POOL_SLOT(instructions[instructionOffset + 0], statesStride);
+    POOL_OFFSET  partials2Offset = POOL_SLOT(instructions[instructionOffset + 1], partialsStride);
     unsigned int matrices1Offset = instructions[instructionOffset + 2];
 
     KW_LOCAL_MEM REAL sMatrix2[NEW_BLOCK_PEELING_SIZE][PADDED_STATE_COUNT];
@@ -309,17 +309,8 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesEdgeFirstDerivatives(KW_GLOBAL_VAR REA
     KW_LOCAL_MEM REAL sPartials1[PATTERN_BLOCK_SIZE][PADDED_STATE_COUNT];
     KW_LOCAL_MEM REAL sPartials2[PATTERN_BLOCK_SIZE][PADDED_STATE_COUNT];
 
-    /* TODO: Currently assumes MATRIX_BLOCK_SIZE >> matrixCount */\
-    KW_LOCAL_MEM REAL sWeights[MATRIX_BLOCK_SIZE];
-
-    for (int c = 0; c < categoryCount; c += KW_LOCAL_SIZE_0) {
-        int x = c + KW_LOCAL_ID_0;
-        if (x < categoryCount) {
-            sWeights[x] = weights[x];
-        }
-    }
-
-    KW_LOCAL_FENCE;
+    /* category weights from global memory, as in INTEGRATE_PARTIALS_X_GPU: a local copy of MATRIX_BLOCK_SIZE
+       overflowed with more categories (the AMD/Apple GPU table has 2 at padded 80/128 and 1 at 192/256) */
 
     REAL numerator = 0;
     REAL denominator = 0;
@@ -345,9 +336,10 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesEdgeFirstDerivatives(KW_GLOBAL_VAR REA
             sPartials2[patIdx][state] = lPartial2 = 0;
         }
 
-        FMA(lPartial1, lPartial2 * sWeights[c], denominator);
+        FMA(lPartial1, lPartial2 * weights[c], denominator);
 
         REAL sum2 = 0;
+        KW_NO_UNROLL
         for (int i = 0; i < PADDED_STATE_COUNT; i += NEW_BLOCK_PEELING_SIZE) {
             /* load one row of matrices */
             if (patIdx < NEW_BLOCK_PEELING_SIZE) {
@@ -365,7 +357,7 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesEdgeFirstDerivatives(KW_GLOBAL_VAR REA
             KW_LOCAL_FENCE;
         }
 
-        FMA(lPartial1, sum2 * sWeights[c], numerator);
+        FMA(lPartial1, sum2 * weights[c], numerator);
 
 //        partials1 += totalPatterns * PADDED_STATE_COUNT;
 //        partials2 += totalPatterns * PADDED_STATE_COUNT;
@@ -407,6 +399,7 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesEdgeFirstDerivatives(KW_GLOBAL_VAR REA
 
 #endif
 }
+#endif // CUDA_TENSOR_CORES
 
 KW_GLOBAL_KERNEL void kernelPartialsStatesCrossProducts(KW_GLOBAL_VAR REAL* KW_RESTRICT out,
                                                         const KW_GLOBAL_VAR int*  KW_RESTRICT states0,
@@ -421,7 +414,9 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesCrossProducts(KW_GLOBAL_VAR REAL* KW_R
                                                         const int categoryCount,
                                                         const int rateOffset,
                                                         const int accumulate,
-                                                        const int missingState) {
+                                                        const int missingState,
+                 const int partialsStride,
+                 const int statesStride) {
 
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     todo(); // Not implemented
@@ -465,8 +460,8 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesCrossProducts(KW_GLOBAL_VAR REAL* KW_R
 //        KW_LOCAL_FENCE; // TODO necessary?
 
         const int instructionOffset = (skip + node) * 2;
-        const int statesOffset = instructions[instructionOffset + 0];
-        const int preOffset = instructions[instructionOffset + 1];
+        const POOL_OFFSET statesOffset = POOL_SLOT(instructions[instructionOffset + 0], statesStride);
+        const POOL_OFFSET preOffset = POOL_SLOT(instructions[instructionOffset + 1], partialsStride);
 
         const REAL edgeLength = lengths0[skip + node];
 
@@ -515,9 +510,9 @@ KW_GLOBAL_KERNEL void kernelPartialsStatesCrossProducts(KW_GLOBAL_VAR REAL* KW_R
 
                 patternDenominator += innerProduct[0] * weight;
                 numerator += pre[i] * post[j] * weight * scale;
-            }
 
-//            KW_LOCAL_FENCE; // TODO necessary?
+                KW_LOCAL_FENCE; // every thread has read pre, post and innerProduct[0] before they are overwritten
+            }
 
             if (patternDenominator > (REAL) 0.0) {
                 acrossPatterns += numerator * inPatternWeights[pattern] / patternDenominator;
@@ -550,7 +545,8 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsCrossProducts(KW_GLOBAL_VAR REAL* KW
                                                           const int totalNodes,
                                                           const int categoryCount,
                                                           const int rateOffset,
-                                                          const int accumulate) {
+                                                          const int accumulate,
+                 const int partialsStride) {
 
 #ifdef FW_OPENCL_CPU // CPU/MIC implementation
     todo(); // Not implemented
@@ -592,8 +588,8 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsCrossProducts(KW_GLOBAL_VAR REAL* KW
          node += numNodeBlocks) {
 
         const int instructionOffset = (skip + node) * 2;
-        const int preOffset = instructions[instructionOffset + 0];
-        const int postOffset = instructions[instructionOffset + 1];
+        const POOL_OFFSET preOffset = POOL_SLOT(instructions[instructionOffset + 0], partialsStride);
+        const POOL_OFFSET postOffset = POOL_SLOT(instructions[instructionOffset + 1], partialsStride);
 
         const REAL edgeLength = lengths0[skip + node];
 
@@ -635,6 +631,8 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsCrossProducts(KW_GLOBAL_VAR REAL* KW
 
                 patternDenominator += innerProduct[0] * weight;
                 numerator += post[i] * pre[j] * weight * scale;
+
+                KW_LOCAL_FENCE; // every thread has read pre, post and innerProduct[0] before they are overwritten
             }
 
             if (patternDenominator > (REAL) 0.0) {

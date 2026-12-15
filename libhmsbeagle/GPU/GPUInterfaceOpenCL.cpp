@@ -48,6 +48,14 @@
             BLOCK_PEELING_SIZE_##prec##_##state##impl2, \
             SLOW_REWEIGHING_##prec##_##state, \
             MULTIPLY_BLOCK_SIZE_##prec##impl3, \
+            BASTA_SUM_INTERVAL_BLOCK_SIZE_##prec##_##state, \
+            BASTA_SUM_ACROSS_BLOCK_SIZE_##prec##_##state, \
+			BLOCK_PEELING_SIZE_SCA_##prec##_##state, \
+            BASTA_SLAB_OPS_PER_BLOCK_##prec##_##state, \
+            BASTA_HAZARD_MAX_INTERVALS_PER_BLOCK_##prec##_##state, \
+            BASTA_PROJECT_OPS_PER_BLOCK_##prec##_##state, \
+            BASTA_HEIG_OPS_PER_BLOCK_##prec##_##state, \
+            BASTA_COAL_EVENTS_PER_BLOCK_##prec##_##state, \
             0,0,0,0);
 
 namespace opencl_device {
@@ -65,6 +73,10 @@ GPUInterface::GPUInterface() {
     openClProgram = NULL;
     openClGenericVendor = false;
     openClBaseAlign = 1;
+    openClStage = NULL;
+    openClStageSize = 0;
+    openClStageUsed = 0;
+    openClUnflushed = 0;
 
     supportDoublePrecision = true;
 
@@ -85,6 +97,12 @@ GPUInterface::~GPUInterface() {
 #endif
 
     // TODO: cleanup kernels
+
+    if (openClCommandQueues != NULL && !openClStageEvents.empty()) {
+        SAFE_CL(clFinish(openClCommandQueues[0]));
+        ReleaseStage();
+    }
+    free(openClStage);
 
 #ifdef BEAGLE_DEBUG_MEMORY
     if (debugPeakBytes > 0 || debugErrors > 0)
@@ -110,21 +128,41 @@ GPUInterface::~GPUInterface() {
 }
 
 int GPUInterface::Initialize() {
+    const OpenCLDiscoveryApi discoveryApi = {clGetPlatformIDs, clGetDeviceIDs};
+    return Initialize(discoveryApi);
+}
+
+int GPUInterface::Initialize(const OpenCLDiscoveryApi& discoveryApi) {
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr,"\t\t\tEntering GPUInterface::Initialize\n");
 #endif
 
     cl_uint numPlatforms = 0;
-    SAFE_CL(clGetPlatformIDs(0, NULL, &numPlatforms));
+    cl_int status = discoveryApi.getPlatformIds(0, NULL, &numPlatforms);
+    if (status != CL_SUCCESS || numPlatforms == 0)
+        return 0;
+
     cl_platform_id* platforms = new cl_platform_id[numPlatforms];
-    SAFE_CL(clGetPlatformIDs(numPlatforms, platforms, NULL));
+    status = discoveryApi.getPlatformIds(numPlatforms, platforms, NULL);
+    if (status != CL_SUCCESS) {
+        delete[] platforms;
+        return 0;
+    }
 
     int deviceAdded = 0;
     for (int i=0; i<numPlatforms; i++) {
         cl_uint numDevices = 0;
-        SAFE_CL(clGetDeviceIDs(platforms[i], CL_DEVICE_TYPE_ALL, 0, NULL, &numDevices));
+        status = discoveryApi.getDeviceIds(platforms[i], CL_DEVICE_TYPE_ALL, 0, NULL,
+                                           &numDevices);
+        if (status != CL_SUCCESS || numDevices == 0)
+            continue;
         cl_device_id* deviceIds = new cl_device_id[numDevices];
-        SAFE_CL(clGetDeviceIDs(platforms[i], CL_DEVICE_TYPE_ALL, numDevices, deviceIds, NULL));
+        status = discoveryApi.getDeviceIds(platforms[i], CL_DEVICE_TYPE_ALL, numDevices,
+                                           deviceIds, NULL);
+        if (status != CL_SUCCESS) {
+            delete[] deviceIds;
+            continue;
+        }
         for (int j=0; j<numDevices; j++) {
             openClDeviceId = deviceIds[j];
             BeagleDeviceImplementationCodes deviceCode = GetDeviceImplementationCode(-1);
@@ -318,7 +356,7 @@ void GPUInterface::SetDevice(int deviceNumber,
                              int paddedPatternCount,
                              int unpaddedPatternCount,
                              int tipCount,
-                             long flags) {
+                             long long flags) {
 
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr,"\t\t\tEntering GPUInterface::SetDevice\n");
@@ -356,6 +394,9 @@ void GPUInterface::SetDevice(int deviceNumber,
         openClGenericVendor = true;
         openClBaseAlign = ((requested + deviceAlign - 1) / deviceAlign) * deviceAlign;
         fprintf(stderr, "BEAGLE_DEBUG_OPENCL_ALIGN: every sub-buffer is a cl_mem, offsets aligned to %lu bytes\n",
+                (unsigned long) openClBaseAlign);
+    } else if (openClGenericVendor) { // the alignment AlignMemOffset uses, for tests that size the pools
+        fprintf(stderr, "OpenCL (BEAGLE_DEBUG_MEMORY): offsets aligned to %lu bytes, the device's base alignment\n",
                 (unsigned long) openClBaseAlign);
     }
 #endif
@@ -521,10 +562,29 @@ void GPUInterface::SynchronizeHost() {
     // }
 
     SAFE_CL(clFinish(openClCommandQueues[0]));
+    ReleaseStage();
 
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr,"\t\t\tLeaving  GPUInterface::SynchronizeHost\n");
 #endif
+}
+
+void GPUInterface::ReleaseStage() {
+    for (size_t i = 0; i < openClStageEvents.size(); i++)
+        SAFE_CL(clReleaseEvent(openClStageEvents[i]));
+    openClStageEvents.clear();
+    openClStageUsed = 0;
+}
+
+// Apple's OpenCL (M1 Max) delivered another write's bytes for a non-blocking write left unsubmitted while some 150-200
+// later fused calls (a write and a launch each) were queued behind it (fusedbench --check, stress (a)). A flush every
+// few dozen commands bounds that queue (every 128 passed, 512 failed); a flush after every write cost fused BEAST runs
+// 11-20%, one every 16-64 commands at most 2%.
+void GPUInterface::CountCommand() {
+    if (++openClUnflushed >= 32) {
+        SAFE_CL(clFlush(openClCommandQueues[0]));
+        openClUnflushed = 0;
+    }
 }
 
 void GPUInterface::SynchronizeDevice() {
@@ -587,9 +647,10 @@ void GPUInterface::LaunchKernel(GPUFunction deviceFunction,
     fprintf(stderr,"\t\t\tEntering GPUInterface::LaunchKernel\n");
 #endif
 
+    const bool debugArgs = (getenv("BEAGLE_DEBUG_KERNEL_ARGS") != NULL);
     char kernelNameBuf[256] = {0};
-    clGetKernelInfo(deviceFunction, CL_KERNEL_FUNCTION_NAME, sizeof(kernelNameBuf), kernelNameBuf, NULL);
-    if (getenv("BEAGLE_DEBUG_KERNEL_ARGS")) {
+    if (debugArgs) {
+        clGetKernelInfo(deviceFunction, CL_KERNEL_FUNCTION_NAME, sizeof(kernelNameBuf), kernelNameBuf, NULL);
         fprintf(stderr, "[LaunchKernel] %s: parameterCountV=%d totalParameterCount=%d\n",
                 kernelNameBuf, parameterCountV, totalParameterCount);
     }
@@ -598,7 +659,7 @@ void GPUInterface::LaunchKernel(GPUFunction deviceFunction,
     va_start(parameters, totalParameterCount);
     for(int i = 0; i < parameterCountV; i++) {
         void* param = (void*)(size_t)va_arg(parameters, GPUPtr);
-        if (getenv("BEAGLE_DEBUG_KERNEL_ARGS")) {
+        if (debugArgs) {
             fprintf(stderr, "[LaunchKernel] %s: ptr arg[%d] = %p\n", kernelNameBuf, i, param);
             fflush(stderr);
         }
@@ -607,7 +668,7 @@ void GPUInterface::LaunchKernel(GPUFunction deviceFunction,
     }
     for(int i = parameterCountV; i < totalParameterCount; i++) {
         unsigned int param = va_arg(parameters, unsigned int);
-        if (getenv("BEAGLE_DEBUG_KERNEL_ARGS")) {
+        if (debugArgs) {
             fprintf(stderr, "[LaunchKernel] %s: int arg[%d] = %u (signed: %d)\n", kernelNameBuf, i, param, (int)param);
             fflush(stderr);
         }
@@ -627,7 +688,7 @@ void GPUInterface::LaunchKernel(GPUFunction deviceFunction,
     globalWorkSize[1] = block.y * grid.y;
     globalWorkSize[2] = block.z * grid.z;
 
-    if (getenv("BEAGLE_DEBUG_KERNEL_ARGS")) {
+    if (debugArgs) {
         fprintf(stderr, "[LaunchKernel] %s: block=(%d,%d,%d) grid=(%d,%d,%d) local=(%zu,%zu,%zu) global=(%zu,%zu,%zu)\n",
                 kernelNameBuf, block.x, block.y, block.z, grid.x, grid.y, grid.z,
                 localWorkSize[0], localWorkSize[1], localWorkSize[2],
@@ -645,7 +706,7 @@ void GPUInterface::LaunchKernel(GPUFunction deviceFunction,
     printf("local = %lu\n\n", local);
 #endif
 
-    if (getenv("BEAGLE_DEBUG_KERNEL_ARGS")) {
+    if (debugArgs) {
         size_t maxLocal = 0;
         clGetKernelWorkGroupInfo(deviceFunction, openClDeviceId, CL_KERNEL_WORK_GROUP_SIZE,
                                   sizeof(maxLocal), &maxLocal, NULL);
@@ -657,7 +718,7 @@ void GPUInterface::LaunchKernel(GPUFunction deviceFunction,
         fflush(stderr);
     }
 
-    if (getenv("BEAGLE_DEBUG_KERNEL_ARGS")) {
+    if (debugArgs) {
         fprintf(stderr, "[LaunchKernel] %s: about to enqueue\n", kernelNameBuf);
         fflush(stderr);
     }
@@ -672,8 +733,9 @@ void GPUInterface::LaunchKernel(GPUFunction deviceFunction,
         SAFE_CL(clEnqueueNDRangeKernel(openClCommandQueues[0], deviceFunction, 3, NULL,
                                        globalWorkSize, localWorkSize, 0, NULL, NULL));
     }
+    CountCommand();
 
-    if (getenv("BEAGLE_DEBUG_KERNEL_ARGS")) {
+    if (debugArgs) {
         fprintf(stderr, "[LaunchKernel] %s: enqueued OK, calling clFinish\n", kernelNameBuf);
         fflush(stderr);
         clFinish(openClCommandQueues[0]);
@@ -698,9 +760,10 @@ void GPUInterface::LaunchKernelConcurrent(GPUFunction deviceFunction,
     fprintf(stderr,"\t\t\tEntering GPUInterface::LaunchKernel\n");
 #endif
 
+    const bool debugArgs = (getenv("BEAGLE_DEBUG_KERNEL_ARGS") != NULL);
     char kernelNameBuf[256] = {0};
-    clGetKernelInfo(deviceFunction, CL_KERNEL_FUNCTION_NAME, sizeof(kernelNameBuf), kernelNameBuf, NULL);
-    if (getenv("BEAGLE_DEBUG_KERNEL_ARGS")) {
+    if (debugArgs) {
+        clGetKernelInfo(deviceFunction, CL_KERNEL_FUNCTION_NAME, sizeof(kernelNameBuf), kernelNameBuf, NULL);
         fprintf(stderr, "[LaunchKernelConcurrent] %s: parameterCountV=%d totalParameterCount=%d streamIndex=%d waitIndex=%d\n",
                 kernelNameBuf, parameterCountV, totalParameterCount, streamIndex, waitIndex);
     }
@@ -709,7 +772,7 @@ void GPUInterface::LaunchKernelConcurrent(GPUFunction deviceFunction,
     va_start(parameters, totalParameterCount);
     for(int i = 0; i < parameterCountV; i++) {
         void* param = (void*)(size_t)va_arg(parameters, GPUPtr);
-        if (getenv("BEAGLE_DEBUG_KERNEL_ARGS")) {
+        if (debugArgs) {
             fprintf(stderr, "[LaunchKernelConcurrent] %s: ptr arg[%d] = %p\n", kernelNameBuf, i, param);
             fflush(stderr);
         }
@@ -718,7 +781,7 @@ void GPUInterface::LaunchKernelConcurrent(GPUFunction deviceFunction,
     }
     for(int i = parameterCountV; i < totalParameterCount; i++) {
         unsigned int param = va_arg(parameters, unsigned int);
-        if (getenv("BEAGLE_DEBUG_KERNEL_ARGS")) {
+        if (debugArgs) {
             fprintf(stderr, "[LaunchKernelConcurrent] %s: int arg[%d] = %u (signed: %d)\n", kernelNameBuf, i, param, (int)param);
             fflush(stderr);
         }
@@ -738,7 +801,7 @@ void GPUInterface::LaunchKernelConcurrent(GPUFunction deviceFunction,
     globalWorkSize[1] = block.y * grid.y;
     globalWorkSize[2] = block.z * grid.z;
 
-    if (getenv("BEAGLE_DEBUG_KERNEL_ARGS")) {
+    if (debugArgs) {
         fprintf(stderr, "[LaunchKernelConcurrent] %s: block=(%d,%d,%d) grid=(%d,%d,%d) local=(%zu,%zu,%zu) global=(%zu,%zu,%zu)\n",
                 kernelNameBuf, block.x, block.y, block.z, grid.x, grid.y, grid.z,
                 localWorkSize[0], localWorkSize[1], localWorkSize[2],
@@ -763,7 +826,7 @@ void GPUInterface::LaunchKernelConcurrent(GPUFunction deviceFunction,
         dims = 2;
     }
 
-    if (getenv("BEAGLE_DEBUG_KERNEL_ARGS")) {
+    if (debugArgs) {
         fprintf(stderr, "[LaunchKernelConcurrent] %s: about to enqueue (dims=%d)\n", kernelNameBuf, dims);
         fflush(stderr);
     }
@@ -807,7 +870,8 @@ void GPUInterface::LaunchKernelConcurrent(GPUFunction deviceFunction,
                                        globalWorkSize, localWorkSize,
                                        0, NULL, NULL));
     // }
-    if (getenv("BEAGLE_DEBUG_KERNEL_ARGS")) {
+    CountCommand();
+    if (debugArgs) {
         fprintf(stderr, "[LaunchKernelConcurrent] %s: enqueued OK, calling clFinish\n", kernelNameBuf);
         fflush(stderr);
         clFinish(openClCommandQueues[0]);
@@ -818,6 +882,14 @@ void GPUInterface::LaunchKernelConcurrent(GPUFunction deviceFunction,
     fprintf(stderr,"\t\t\tLeaving  GPUInterface::LaunchKernel\n");
 #endif
 }
+
+// CUDA Graphs API: stubs (OpenCL has no equivalent abstraction).
+bool GPUInterface::SupportsGraphCapture() { return false; }
+bool GPUInterface::BeginGraphCapture()    { return false; }
+void* GPUInterface::EndGraphCapture()     { return NULL;  }
+bool GPUInterface::LaunchGraph(void*)     { return false; }
+void GPUInterface::SynchronizeGraph()     { }
+void GPUInterface::DestroyGraph(void*)    { }
 
 void* GPUInterface::MallocHost(size_t memSize) {
 #ifdef BEAGLE_DEBUG_FLOW
@@ -902,6 +974,7 @@ void GPUInterface::UnmapMemory(GPUPtr dPtr, void* hPtr) {
 #endif
 
     SAFE_CL(clEnqueueUnmapMemObject(openClCommandQueues[0], dPtr, hPtr, 0, NULL, NULL));
+    CountCommand();
 
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr,"\t\t\tLeaving GPUInterface::UnmapMemory\n");
@@ -925,6 +998,33 @@ GPUPtr GPUInterface::AllocateMemory(size_t memSize) {
 
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr, "\t\t\tLeaving  GPUInterface::AllocateMemory\n");
+#endif
+
+    return data;
+}
+
+GPUPtr GPUInterface::TryAllocateMemory(size_t memSize) {
+#ifdef BEAGLE_DEBUG_FLOW
+    fprintf(stderr,"\t\t\tEntering GPUInterface::TryAllocateMemory\n");
+#endif
+
+    GPUPtr data;
+
+    int err;
+    data = clCreateBuffer(openClContext, CL_MEM_READ_WRITE, memSize, NULL, &err);
+    if (err == CL_MEM_OBJECT_ALLOCATION_FAILURE || err == CL_OUT_OF_RESOURCES ||
+        err == CL_INVALID_BUFFER_SIZE || err == CL_OUT_OF_HOST_MEMORY) { // also a size above CL_DEVICE_MAX_MEM_ALLOC_SIZE
+        data = (GPUPtr) NULL;
+    } else {
+        SAFE_CL(err);
+
+#ifdef BEAGLE_DEBUG_MEMORY
+        DebugAddBuffer(data, memSize);
+#endif
+    }
+
+#ifdef BEAGLE_DEBUG_FLOW
+    fprintf(stderr, "\t\t\tLeaving  GPUInterface::TryAllocateMemory\n");
 #endif
 
     return data;
@@ -1096,6 +1196,10 @@ void GPUInterface::MemsetZero(GPUPtr dest,
 #endif
 }
 
+void GPUInterface::MemsetZeroAsync(GPUPtr dest,
+                                   size_t byteCount) {
+    MemsetZero(dest, byteCount);
+}
 
 void GPUInterface::MemcpyHostToDevice(GPUPtr dest,
                                       const void* src,
@@ -1104,11 +1208,57 @@ void GPUInterface::MemcpyHostToDevice(GPUPtr dest,
     fprintf(stderr, "\t\t\tEntering GPUInterface::MemcpyHostToDevice\n");
 #endif
 
-    SAFE_CL(clEnqueueWriteBuffer(openClCommandQueues[0], dest, CL_TRUE, 0, memSize, src, 0,
-                                 NULL, NULL));
+    if (memSize == 0) // e.g. upPartials' multi-grid pointers for a call of 0 operations; ROCm rejects it (CL_INVALID_VALUE)
+        return;
+
+    // Large copies (initial data) stay blocking; small ones (operations, branch lengths, eigen systems) are
+    // staged, so the host does not wait for the work queued before them
+    const size_t stageLimit = 1 << 20;
+    if (memSize > stageLimit) {
+        SAFE_CL(clEnqueueWriteBuffer(openClCommandQueues[0], dest, CL_TRUE, 0, memSize, src, 0,
+                                     NULL, NULL));
+    } else {
+        if (openClStage == NULL) {
+            openClStageSize = 4 * stageLimit;
+            openClStage = (char*) malloc(openClStageSize);
+            if (openClStage == NULL) {
+                fprintf(stderr, "\nOpenCL error: failed to allocate %lu bytes of staging memory\n",
+                        (unsigned long) openClStageSize);
+                exit(-1);
+            }
+        }
+        if (openClStageUsed + memSize > openClStageSize) { // full: wait for the staged writes, then reuse
+            SAFE_CL(clWaitForEvents((cl_uint) openClStageEvents.size(), openClStageEvents.data()));
+            ReleaseStage();
+        }
+        char* staged = openClStage + openClStageUsed;
+        memcpy(staged, src, memSize);
+        openClStageUsed += (memSize + 63) & ~((size_t) 63);
+        cl_event written;
+        SAFE_CL(clEnqueueWriteBuffer(openClCommandQueues[0], dest, CL_FALSE, 0, memSize, staged, 0,
+                                     NULL, &written));
+        openClStageEvents.push_back(written);
+        CountCommand();
+    }
 
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr, "\t\t\tLeaving  GPUInterface::MemcpyHostToDevice\n");
+#endif
+}
+
+void GPUInterface::MemcpyHostToDeviceNoWait(GPUPtr dest,
+                                            const void* src,
+                                            size_t memSize) {
+#ifdef BEAGLE_DEBUG_FLOW
+    fprintf(stderr, "\t\t\tEntering GPUInterface::MemcpyHostToDeviceNoWait\n");
+#endif
+
+    SAFE_CL(clEnqueueWriteBuffer(openClCommandQueues[0], dest, CL_FALSE, 0, memSize, src, 0,
+                                 NULL, NULL));
+    CountCommand();
+
+#ifdef BEAGLE_DEBUG_FLOW
+    fprintf(stderr, "\t\t\tLeaving  GPUInterface::MemcpyHostToDeviceNoWait\n");
 #endif
 }
 
@@ -1121,6 +1271,7 @@ void GPUInterface::MemcpyDeviceToHost(void* dest,
 
     SAFE_CL(clEnqueueReadBuffer(openClCommandQueues[0], src, CL_TRUE, 0, memSize, dest, 0,
                                 NULL, NULL));
+    ReleaseStage(); // the queue is in order: every write staged before this read has completed
 
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr, "\t\t\tLeaving  GPUInterface::MemcpyDeviceToHost\n");
@@ -1138,6 +1289,7 @@ void GPUInterface::MemcpyDeviceToDevice(GPUPtr dest,
 
     SAFE_CL(clEnqueueCopyBuffer(openClCommandQueues[0], src, dest, 0, 0, memSize, 0,
                                  NULL, NULL));
+    CountCommand();
 
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr, "\t\t\tLeaving  GPUInterface::MemcpyDeviceToDevice\n");
@@ -1336,7 +1488,7 @@ void GPUInterface::PrintfDeviceInt(GPUPtr dPtr,
     free(hPtr);
 }
 
-long GPUInterface::GetDeviceTypeFlag(int deviceNumber) {
+long long GPUInterface::GetDeviceTypeFlag(int deviceNumber) {
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr, "\t\t\tEntering GPUInterface::GetDeviceTypeFlag\n");
 #endif
@@ -1352,7 +1504,7 @@ long GPUInterface::GetDeviceTypeFlag(int deviceNumber) {
     SAFE_CL(clGetDeviceInfo(deviceId, CL_DEVICE_TYPE,
                             sizeof(cl_device_type), &deviceType, NULL));
 
-    long deviceTypeFlag;
+    long long deviceTypeFlag;
     if (deviceType == CL_DEVICE_TYPE_GPU)
         deviceTypeFlag = BEAGLE_FLAG_PROCESSOR_GPU;
     else if (deviceType == CL_DEVICE_TYPE_CPU)
@@ -1390,7 +1542,7 @@ BeagleDeviceImplementationCodes GPUInterface::GetDeviceImplementationCode(int de
                             sizeof(cl_platform_id), &platform, NULL));
     SAFE_CL(clGetPlatformInfo(platform, CL_PLATFORM_NAME, param_size, platform_string, NULL));
 
-    long deviceTypeFlag = GetDeviceTypeFlag(deviceNumber);
+    long long deviceTypeFlag = GetDeviceTypeFlag(deviceNumber);
 
     if (!strncmp("Intel", platform_string, strlen("Intel"))) {
         if (deviceTypeFlag == BEAGLE_FLAG_PROCESSOR_CPU)
@@ -1551,4 +1703,3 @@ void GPUInterface::ReleaseDevice(int deviceNumber) {
 
 
 }; // namespace
-

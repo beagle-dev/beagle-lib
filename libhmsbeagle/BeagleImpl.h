@@ -44,8 +44,8 @@ public:
                                int scaleBufferCount,
                                int resourceNumber,
                                int pluginResourceNumber,
-                               long preferenceFlags,
-                               long requirementFlags) = 0;
+                               long long preferenceFlags,
+                               long long requirementFlags) = 0;
 
     virtual int getInstanceDetails(BeagleInstanceDetails* returnInfo) = 0;
 
@@ -129,6 +129,10 @@ public:
                                          const int* secondDerivativeIndices,
                                          const double* edgeLengths,
                                          int count) = 0;
+    
+    virtual int updateTransitionMatricesGrad(const int* probabilityIndices,
+                                             const double* edgeLengths,
+                                             int count) = 0;
 
     virtual int updateTransitionMatricesWithModelCategories(int* eigenIndices,
                                          const int* probabilityIndices,
@@ -299,6 +303,177 @@ public:
     virtual int ensureBufferCounts(int partialsBufferCount, int matrixBufferCount, int scaleBufferCount) {
         return BEAGLE_ERROR_NO_IMPLEMENTATION;
     }
+
+	virtual int updateBastaPartials(const int* operations,
+	     							int operationCount,
+	     							const int* intervals,
+	     							int intervalCount,
+                                    int populationSizesIndex,
+                                    int coalescentIndex) = 0;
+    
+    virtual int updateBastaPartialsGrad(const int* operations,
+	     							int operationCount,
+	     							const int* intervals,
+	     							int intervalCount,
+                                    int populationSizesIndex,
+                                    int coalescentIndex) = 0;
+                                   
+	virtual int accumulateBastaPartials(const int* operations,
+	     				  			    int operationCount,
+	     				  			    const int* segments,
+	     				  			    int segmentCount,
+                                        const double* intervalLengths,
+                                        const int populationSizesIndex,
+                                        int coalescentIndex,
+                                        double* out) = 0;
+    virtual int accumulateBastaPartialsGrad(const int* operations,
+	     				  			    int operationCount,
+	     				  			    const int* segments,
+	     				  			    int segmentCount,
+                                        const double* intervalLengths,
+                                        const int populationSizesIndex,
+                                        int coalescentIndex,
+                                        int eigenIndex,
+                                        int partialAdjointBufferBase,
+                                        int matrixAdjointBufferBase,
+                                        double* popSizeGradOut,
+                                        double* out) = 0;
+
+    virtual int uploadBastaSlabMetadata(const int* packed,
+                                        int packedLen) = 0;
+
+    virtual int getBastaSlabConstants(int* opsPerBlock,
+                                      int* indexOffsetPat) = 0;
+
+    virtual int allocateBastaBuffers(int bufferCount,
+                                     int bufferLength,
+                                     int partialsCount,
+                                     int initial,
+                                     int numThreads) = 0;
+
+    virtual int allocateBastaGradBuffers(int partialsCount) = 0;
+
+    virtual int getBastaBuffer(int bufferIndex,
+                               double* out) = 0;
+
+    virtual int accumulateEigenBasisGradient(int eigenIndex,
+                                             int matrixAdjointBufferBase,
+                                             const double* branchLengths,
+                                             int matrixCount,
+                                             int hasComplexEigenvalues,
+                                             double* outRateGradient) = 0;
+                                   
+    // BASTA population-size buffers (beagleSetBastaPopulationSizes and the two below); appended, so that the
+    // existing slots keep their places
+    virtual int setBastaPopulationSizes(const double* combinedSizesIntegrals,
+                                        int requiredStorageSize) = 0;
+
+    virtual int setBastaPopulationSizesBuffer(const double* combinedSizesIntegrals,
+                                              int requiredStorageSize,
+                                              int bufferIndex) = 0;
+
+    virtual int setCurrentPopulationSizeBuffer(int bufferIndex) = 0;
+
+    // the BASTA functions with 9-integer operations (BEAGLE_BASTA_OP_COUNT_V5), whose population sizes come from the
+    // current population-size buffer
+    virtual int updateBastaPartials_v5(const int* operations,
+                                       int operationCount,
+                                       const int* intervals,
+                                       int intervalCount,
+                                       int populationSizesIndex,
+                                       int coalescentIndex) = 0;
+
+    virtual int updateBastaPartialsGrad_v5(const int* operations,
+                                           int operationCount,
+                                           const int* intervals,
+                                           int intervalCount,
+                                           int populationSizesIndex,
+                                           int coalescentIndex) = 0;
+
+    virtual int accumulateBastaPartials_v5(const int* operations,
+                                           int operationCount,
+                                           const int* segments,
+                                           int segmentCount,
+                                           const double* intervalLengths,
+                                           const int populationSizesIndex,
+                                           int coalescentIndex,
+                                           double* out) = 0;
+
+    virtual int accumulateBastaPartialsGrad_v5(const int* operations,
+                                               int operationCount,
+                                               const int* segments,
+                                               int segmentCount,
+                                               const double* intervalLengths,
+                                               const int populationSizesIndex,
+                                               int coalescentIndex,
+                                               int eigenIndex,
+                                               int partialAdjointBufferBase,
+                                               int matrixAdjointBufferBase,
+                                               double* popSizeGradOut,
+                                               double* out) = 0;
+
+    virtual int allocateMtbdBuffers(int extinctionPointCapacity,
+                                    int tableNodeCapacity,
+                                    int operationCapacity,
+                                    double cellRateTime,
+                                    double blockRateTime,
+                                    int tableReadOrder,
+                                    int magnusOrder,
+                                    const MtbdTableIndexPlan* plan) = 0;
+
+    virtual int updateMtbdTable(const MtbdExtinctionGrid* grid,
+                                const double* pieceAges,
+                                const int* pieceSteps,
+                                const int* pieceEpochs,
+                                const double* changeTimes,
+                                const MtbdRateBuffers* rates) = 0;
+
+    virtual int updateMtbdPartials(const int* operations,
+                                   int operationCount,
+                                   const double* opAges,
+                                   const MtbdRateBuffers* rates) = 0;
+
+    virtual int updateMtbdPartialsIncremental(const int* operations,
+                                              int operationCount,
+                                              const double* opAges,
+                                              const int* trees,
+                                              int treeCount,
+                                              const double* treeAges,
+                                              const int* nodeRows,
+                                              const MtbdRateBuffers* rates,
+                                              double* outTreeLogLikelihoods) = 0;
+
+    virtual int accumulateMtbdPartials(const int* operations,
+                                       int operationCount,
+                                       const int* trees,
+                                       int treeCount,
+                                       const double* treeAges,
+                                       const MtbdRateBuffers* rates,
+                                       double* outTreeLogLikelihoods) = 0;
+
+    virtual int accumulateMtbdPartialsGrad(const int* operations,
+                                           int operationCount,
+                                           const int* trees,
+                                           int treeCount,
+                                           const double* treeAges,
+                                           const MtbdRateBuffers* rates,
+                                           int partialAdjointBufferBase,
+                                           int matrixAdjointBufferBase,
+                                           double* treeRateGradients) = 0;
+
+    virtual int updateMtbdFlowCellsGrad(const MtbdRateBuffers* rates,
+                                        int matrixAdjointBufferBase,
+                                        double* rateGradient) = 0;
+
+    virtual int updateMtbdExtinctionGrad(const MtbdRateBuffers* rates,
+                                         double* rateGradient) = 0;
+
+    virtual int getMtbdBuffer(int bufferIndex,
+                              double* out) = 0;
+
+    virtual int setMtbdBuffer(int bufferIndex,
+                              const double* in) = 0;
+
 //protected:
     int resourceNumber;
 };
@@ -316,13 +491,13 @@ public:
                                    int scaleBufferCount,
                                    int resourceNumber,
                                    int pluginResourceNumber,
-                                   long preferenceFlags,
-                                   long requirementFlags,
+                                   long long preferenceFlags,
+                                   long long requirementFlags,
                                    int* errorCode) = 0; // pure virtual
 
     virtual const char* getName() = 0; // pure virtual
 
-    virtual const long getFlags() = 0; // pure virtual
+    virtual const long long getFlags() = 0; // pure virtual
 };
 
 } // end namespace beagle
