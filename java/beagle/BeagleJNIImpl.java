@@ -344,6 +344,28 @@ public class BeagleJNIImpl implements Beagle {
         }
     }
 
+    public void calculateEdgeHessian(final int[] postBufferIndices,
+                                     final int[] preBufferIndices,
+                                     final int[] derivativeMatrixIndices,
+                                     final int[] categoryWeightsIndices,
+                                     int count,
+                                     final int[] preOrderOperations,
+                                     int operationCount,
+                                     double[] outSumDerivatives,
+                                     double[] outHessian) {
+        int errCode;
+        try {
+            errCode = BeagleJNIWrapper.INSTANCE.calculateEdgeHessian(instance, postBufferIndices, preBufferIndices,
+                    derivativeMatrixIndices, categoryWeightsIndices, count, preOrderOperations, operationCount,
+                    outSumDerivatives, outHessian);
+        } catch (UnsatisfiedLinkError e) { // a native library older than this jar
+            errCode = BeagleErrorCode.NO_IMPLEMENTATION_ERROR.getErrCode();
+        }
+        if (errCode != 0) {
+            throw new BeagleException("calculateEdgeHessian", errCode);
+        }
+    }
+
     public void calculateCrossProductDifferentials(final int[] postBufferIndices,
                                            		   final int[] preBufferIndices,
                                                    final int[] categoryRateIndices,

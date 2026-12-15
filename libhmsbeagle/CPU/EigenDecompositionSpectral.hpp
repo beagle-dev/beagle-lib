@@ -18,7 +18,7 @@ EigenDecompositionSpectral<BEAGLE_CPU_EIGEN_GENERIC>::EigenDecompositionSpectral
         int decompositionCount,
         int stateCount,
         int categoryCount,
-        long flags)
+        long long flags)
     : EigenDecomposition<BEAGLE_CPU_EIGEN_GENERIC>(decompositionCount, stateCount,
                                                    categoryCount, flags),
                                                    isComplex(kFlags & BEAGLE_FLAG_EIGEN_COMPLEX),
@@ -141,6 +141,21 @@ void EigenDecompositionSpectral<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatri
         REALTYPE** transitionMatrices,
         int count) {
     fprintf(stderr, "EigenDecompositionSpectral::updateTransitionMatrices should not be called\n");
+    exit(-1);
+}
+
+BEAGLE_CPU_EIGEN_TEMPLATE
+void EigenDecompositionSpectral<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatricesParallel(
+        int eigenIndex,
+        const int* probabilityIndices,
+        const int* firstDerivativeIndices,
+        const int* secondDerivativeIndices,
+        const double* edgeLengths,
+        const double* categoryRates,
+        REALTYPE** transitionMatrices,
+        int count,
+        int numThreads) {
+    fprintf(stderr, "EigenDecompositionSpectral::updateTransitionMatricesParallel should not be called\n");
     exit(-1);
 }
 

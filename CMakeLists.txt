@@ -25,12 +25,46 @@ set(BASTA_EXTENSION "BIT")
 
 option(BUILD_OPENCL "Build beagle with OpenCL library" ON)
 option(BUILD_CUDA "Build beagle with CUDA library" ON)
+# TinyGPU (macOS only: TinyGPU.app, IOKit): on by default where its kernel tools (nvcc, ptxas; libhmsbeagle/GPU/CMakeLists.txt's
+# lookups) are found, so a plain build elsewhere skips it; -DBUILD_TINYGPU=ON requires them
+if(NOT DEFINED BUILD_TINYGPU AND APPLE)
+	find_program(TINYGPU_NVCC NAMES nvcc HINTS "$ENV{HOME}/.local/bin" "/usr/local/cuda/bin")
+	find_program(TINYGPU_PTXAS NAMES ptxas HINTS "$ENV{HOME}/.local/bin" "/usr/local/cuda/bin")
+endif()
+if(APPLE AND TINYGPU_NVCC AND TINYGPU_PTXAS)
+	set(BUILD_TINYGPU_DEFAULT ON)
+else()
+	set(BUILD_TINYGPU_DEFAULT OFF)
+endif()
+option(BUILD_TINYGPU "Build beagle with TinyGPU library (an eGPU through TinyGPU.app, booted in C++)" ${BUILD_TINYGPU_DEFAULT})
+if(NOT BUILD_TINYGPU)
+	message(STATUS "TinyGPU: not built (macOS with nvcc and ptxas only; -DBUILD_TINYGPU=ON requires them)")
+endif()
+option(BUILD_METAL "Build beagle with Metal library (Apple GPUs, macOS only)" ${APPLE})
 option(BUILD_JNI "Build beagle with JNI library" ON)
 option(BUILD_OPENMP "Build beagle with OpenMP library" OFF)
 option(BUILD_SSE "Build beagle with SSE library" ON)
+# the BLAS of the CPU plugins on Linux and Windows (libhmsbeagle/CPU/CMakeLists.txt); macOS always uses Accelerate
+set(BEAGLE_CPU_BLAS "AUTO" CACHE STRING "CPU BLAS: AUTO (MKL on Intel, else OpenBLAS), MKL, OPENBLAS or NONE")
+set_property(CACHE BEAGLE_CPU_BLAS PROPERTY STRINGS AUTO MKL OPENBLAS NONE)
 option(BUILD_SPECTRAL "Build beagle with spectral representation" ON)
-option(BUILD_HIERARCHICAL "Build beagle with hierarchical representation" ON)
+# The hierarchical plugin and its tests are written for GCC and clang (__restrict__, __attribute__, setenv) and
+# have not been ported to MSVC, so it is off by default there
+if(MSVC)
+	set(BUILD_HIERARCHICAL_DEFAULT OFF)
+else()
+	set(BUILD_HIERARCHICAL_DEFAULT ON)
+endif()
+option(BUILD_HIERARCHICAL "Build beagle with hierarchical representation (GCC and clang only)" ${BUILD_HIERARCHICAL_DEFAULT})
+if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+	set(BUILD_FUSED_DEFAULT ON)
+else()
+	set(BUILD_FUSED_DEFAULT OFF)
+endif()
+option(BUILD_FUSED "Fused post-order implementation (hmsbeagle-opencl-fused; fused kernels in TinyGPU modules and hmsbeagle-metal); on by default on macOS and Linux; Apple GPUs use it by default" ${BUILD_FUSED_DEFAULT})
 option(BUILD_BIT "Build beagle with basta library" OFF)
+# MASCOT builds with clang, GCC and MSVC (MSVC: kernel A only)
+option(BUILD_MASCOT "Build the MASCOT structured-coalescent component" ON)
 
 # Old config.h settings
 
@@ -38,6 +72,7 @@ OPTION(BEAGLE_BENCHMARK "Print runtimes" OFF)
 OPTION(BEAGLE_DEBUG_FLOW "Print flow" OFF)
 OPTION(BEAGLE_DEBUG_VALUES "Print debug values" OFF)
 OPTION(BEAGLE_DEBUG_SYNCH "Synchronize threads on GPU for timing" OFF)
+OPTION(BEAGLE_TENSOR_CORES "Compile with support for tensor cores" OFF)
 OPTION(BEAGLE_BENCHMARK_ENERGY "Print energy consumption" OFF)
 OPTION(BEAGLE_BASTA_CPU_ACCUM "Use CPU for final accumulation for reduction" OFF)
 OPTION(BEAGLE_INDEX_CHECKS "Range-check partials, matrix and scale indices on the CPU (BEAGLE_ERROR_OUT_OF_RANGE); for CI and testing" OFF)
@@ -59,6 +94,10 @@ IF(BEAGLE_DEBUG_VALUES)
     ADD_DEFINITIONS(-DBEAGLE_DEBUG_VALUES)
 ENDIF(BEAGLE_DEBUG_VALUES)
 
+IF(BEAGLE_TENSOR_CORES)
+	ADD_DEFINITIONS(-DBEAGLE_TENSOR_CORES)
+ENDIF(BEAGLE_TENSOR_CORES)
+
 IF(BEAGLE_DEBUG_SYNCH)
 	ADD_DEFINITIONS(-DBEAGLE_DEBUG_SYNCH)
 ENDIF(BEAGLE_DEBUG_SYNCH)
@@ -67,7 +106,7 @@ IF(BEAGLE_BASTA_CPU_ACCUM)
 	ADD_DEFINITIONS(-DBEAGLE_BASTA_CPU_ACCUM)
 ENDIF(BEAGLE_BASTA_CPU_ACCUM)
 
-# a compile definition, so it applies whatever CMAKE_BUILD_TYPE is (the build type below is fixed to RelWithDebInfo)
+# a compile definition, so it applies whatever CMAKE_BUILD_TYPE is
 IF(BEAGLE_INDEX_CHECKS)
 	ADD_DEFINITIONS(-DBEAGLE_INDEX_CHECKS)
 ENDIF(BEAGLE_INDEX_CHECKS)
@@ -75,6 +114,10 @@ ENDIF(BEAGLE_INDEX_CHECKS)
 IF(BEAGLE_DEBUG_MEMORY)
 	ADD_DEFINITIONS(-DBEAGLE_DEBUG_MEMORY)
 ENDIF(BEAGLE_DEBUG_MEMORY)
+
+IF(BEAGLE_DEBUG_LOAD)
+	ADD_DEFINITIONS(-DBEAGLE_DEBUG_LOAD)
+ENDIF(BEAGLE_DEBUG_LOAD)
 
 add_definitions(
 	-DPACKAGE_BUGREPORT="beagle-dev@googlegroups.com"
@@ -88,22 +131,29 @@ add_definitions(
 
 set(CMAKE_CXX_STANDARD 17)
 
-#SET(CMAKE_BUILD_TYPE Debug)
-set(CMAKE_BUILD_TYPE RelWithDebInfo)
+if(NOT DEFINED CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif()
 
 ## flags for standard library
 #set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -stdlib=libstdc++")
 SET(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_CURRENT_SOURCE_DIR}/CMakeModules")
 
 if(WIN32)
-	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /Ox /Ot /MT")
+	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /MT")
 else(WIN32)
-	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++17 -O3 -pthread")
-	# the -O2 of RelWithDebInfo comes after CMAKE_CXX_FLAGS on the command line and would override the -O3
+	set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++17 -pthread")
+	# the -O2 of RelWithDebInfo comes after CMAKE_CXX_FLAGS on the command line and would override the -O3 below
 	string(REPLACE "-O2" "-O3" CMAKE_CXX_FLAGS_RELWITHDEBINFO "${CMAKE_CXX_FLAGS_RELWITHDEBINFO}")
-	#set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -O0 -pthread")
-	#set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} -O0")
 endif(WIN32)
+
+if (NOT "${CMAKE_BUILD_TYPE}" MATCHES Debug)
+        if(WIN32)
+	        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /Ox /Ot")
+        else(WIN32)
+	        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3")
+        endif(WIN32)
+endif()
 
 #if(NOT WIN32)
 #    add_definitions(-DHAVE_CONFIG_H)
@@ -182,6 +232,12 @@ if(APPLE)
 
 	# Seems necessary from macOS 10.15
 	set(CMAKE_INSTALL_RPATH "${CMAKE_INSTALL_PREFIX}/lib")
+elseif(UNIX)
+        # This tells libhmsbeagle.so to search the same directory to find plugins.
+        SET(CMAKE_INSTALL_RPATH "\$ORIGIN")
+        # $ORIGIN/{CPU,GPU,JNI} is so that libhmsbeagle.so can find the plugins in their build location.
+        # $ORIGIN/../libhmsbeagle is so that examples/* can find libhmsbeagle.so
+	SET(CMAKE_BUILD_RPATH "\$ORIGIN:\$ORIGIN/CPU:\$ORIGIN/GPU:\$ORIGIN/JNI:\$ORIGIN/../libhmsbeagle")
 endif(APPLE)
 
 if (BEAGLE_OPTIMIZE_FOR_NATIVE_ARCH)
@@ -197,6 +253,8 @@ if (BEAGLE_OPTIMIZE_FOR_NATIVE_ARCH)
 	endif()
 endif()
 
+# MASCOT's golden tests and tests/opencl (added by libhmsbeagle/GPU) are registered from inside libhmsbeagle
+enable_testing()
 add_subdirectory(libhmsbeagle)
 
 link_libraries(hmsbeagle)
@@ -206,7 +264,8 @@ enable_testing()
 add_subdirectory(examples)
 
 IF(BEAGLE_DEBUG_KERNELS)
-	add_subdirectory(tests/basta)
+    add_subdirectory(tests/tensor_cores)
+    add_subdirectory(tests/basta)
 ENDIF(BEAGLE_DEBUG_KERNELS)
 
 set(CPACK_PACKAGE_VERSION "${BEAGLE_VERSION}")
@@ -322,6 +381,10 @@ if(APPLE)
   	cpack_add_component(cuda
   			DISPLAY_NAME "CUDA plugin"
   			DESCRIPTION "CUDA plugin")
+
+	cpack_add_component(cuda_tensor_cores
+			DISPLAY_NAME "Tensor Cores plugin"
+			DESCRIPTION "Tensor Cores plugin")
 
   	cpack_add_component(opencl
   			DISPLAY_NAME "OpenCL plugin"

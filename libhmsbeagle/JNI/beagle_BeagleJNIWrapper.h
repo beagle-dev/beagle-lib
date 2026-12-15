@@ -274,10 +274,10 @@ JNIEXPORT jint JNICALL Java_beagle_BeagleJNIWrapper_updatePrePartials
 /*
  * Class:     beagle_BeagleJNIWrapper
  * Method:    updatePrePartialsByPartition
- * Signature: (I[III)I
+ * Signature: (I[II)I
  */
 JNIEXPORT jint JNICALL Java_beagle_BeagleJNIWrapper_updatePrePartialsByPartition
-  (JNIEnv *, jobject, jint, jintArray, jint, jint, jint);
+  (JNIEnv *, jobject, jint, jintArray, jint);
 
 /*
  * Class:     beagle_BeagleJNIWrapper
@@ -393,6 +393,14 @@ JNIEXPORT jint JNICALL Java_beagle_BeagleJNIWrapper_getSiteLogLikelihoods
  */
 JNIEXPORT jint JNICALL Java_beagle_BeagleJNIWrapper_calculateEdgeDifferentials
   (JNIEnv *, jobject, jint, jintArray, jintArray, jintArray, jintArray, jint, jdoubleArray, jdoubleArray, jdoubleArray);
+
+/*
+ * Class:     beagle_BeagleJNIWrapper
+ * Method:    calculateEdgeHessian
+ * Signature: (I[I[I[I[II[II[D[D)I
+ */
+JNIEXPORT jint JNICALL Java_beagle_BeagleJNIWrapper_calculateEdgeHessian
+  (JNIEnv *, jobject, jint, jintArray, jintArray, jintArray, jintArray, jint, jintArray, jint, jdoubleArray, jdoubleArray);
 
 /*
  * Class:     beagle_BeagleJNIWrapper

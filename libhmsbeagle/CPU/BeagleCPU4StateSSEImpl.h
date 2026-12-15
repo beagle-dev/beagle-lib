@@ -67,7 +67,7 @@ protected:
 public:
     virtual const char* getName();
 
-	virtual const long getFlags();
+	virtual const long long getFlags();
 
 protected:
     virtual int getPaddedPatternsModulus();
@@ -164,7 +164,7 @@ protected:
 public:
     virtual const char* getName();
 
-	virtual const long getFlags();
+	virtual const long long getFlags();
 
 protected:
     virtual int getPaddedPatternsModulus();
@@ -351,6 +351,9 @@ private:
                                                   int partitionCount,
                                                   double* outSumLogLikelihoodByPartition);
 
+    // beagleCalculateEdgeHessian's slot passes in SSE2 / NEON (BeagleCPU4StateSSEImpl.hpp)
+    virtual void calcHessianSlots(const HessianSlotPass& p);
+
 };
 
 
@@ -368,12 +371,12 @@ public:
                                    int scaleBufferCount,
                                    int resourceNumber,
                                    int pluginResourceNumber,
-                                   long preferenceFlags,
-                                   long requirementFlags,
+                                   long long preferenceFlags,
+                                   long long requirementFlags,
                                    int* errorCode);
 
     virtual const char* getName();
-    virtual const long getFlags();
+    virtual const long long getFlags();
 };
 
 }	// namespace cpu

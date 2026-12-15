@@ -28,8 +28,9 @@ class EigenDecompositionSquare: public EigenDecomposition<BEAGLE_CPU_EIGEN_GENER
 	using EigenDecomposition<BEAGLE_CPU_EIGEN_GENERIC>::kFlags;
 
 protected:
-    REALTYPE** gEMatrices; // kStateCount^2 flattened array
-    REALTYPE** gIMatrices; // kStateCount^2 flattened array
+    REALTYPE** gEMatrices;
+    REALTYPE** gIMatrices;
+    REALTYPE** gRawIMatrices;
     bool isComplex;
     int kEigenValuesSize;
 
@@ -43,7 +44,7 @@ public:
 	EigenDecompositionSquare(int decompositionCount,
 						     int stateCount,
 						     int categoryCount,
-						     long flags);
+						     long long flags);
 
 	virtual ~EigenDecompositionSquare();
 
@@ -60,6 +61,12 @@ public:
                                  const double* categoryRates,
                                  REALTYPE** transitionMatrices,
                                  int count);
+
+	virtual void updateTransitionMatricesParallel(int eigenIndex, const int* probabilityIndices,
+	                                      const int* firstDerivativeIndices,
+	                                      const int* secondDerivativeIndices, const double* edgeLengths,
+	                                      const double* categoryRates, REALTYPE** transitionMatrices, int count,
+	                                      int numThreads);
 
     virtual void updateTransitionMatricesWithModelCategories(int* eigenIndices,
                                  const int* probabilityIndices,
@@ -83,6 +90,11 @@ public:
     virtual AdjointIntegralPlan<REALTYPE>* getAdjointMethodsPtr(int eigenIndex) const;
 
     virtual void prepareAdjoint(int eigenIndex);
+
+	virtual int getRawEigenDecomposition(int eigenIndex,
+	                                     const REALTYPE** outEigenVectors,
+	                                     const REALTYPE** outInverseEigenVectors,
+	                                     const REALTYPE** outEigenValues);
 };
 
 }

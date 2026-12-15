@@ -1106,7 +1106,9 @@ int main(int argc, char** argv) {
             if (o.precision == "double") {
                 checkOk = lnRel <= 1e-10 && (std::isnan(maxdiff) || maxdiff <= 1e-12);
             } else {
-                checkOk = lnRel <= 1e-7 && (std::isnan(maxrel) || maxrel <= 1e-6);
+                // single precision against the double oracle: a partial is the result of a few dozen rounded
+                // operations, about 1e-6 relative at worst (1.01e-6 on arm64, where clang contracts a * b + c)
+                checkOk = lnRel <= 1e-7 && (std::isnan(maxrel) || maxrel <= 5e-6);
             }
             beagleFinalizeInstance(oracle.instance);
         }

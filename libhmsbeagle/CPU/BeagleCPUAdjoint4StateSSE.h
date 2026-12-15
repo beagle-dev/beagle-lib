@@ -27,11 +27,15 @@ namespace cpu {
 
 /*
  * The adjoint gradient of the rate matrix for 4 states and real eigenvalues, double precision, SSE2 / NEON: the
- * 4 x 4 gradient and each branch's outer product stay in vector registers. Base is a BeagleCPUAdjointSSE (or
- * derives from one), whose adjoint gradient is used for complex eigenvalues and rescaled partials.
+ * 4 x 4 gradient and each branch's outer product stay in vector registers. BaseImpl is a BeagleCPUAdjointSSE (or
+ * derives from one), whose adjoint gradient is used for complex eigenvalues.
  */
-template <typename Base>
-class BeagleCPUAdjoint4StateSSE : public Base {
+template <typename BaseImpl>
+class BeagleCPUAdjoint4StateSSE : public BaseImpl {
+
+    // A typedef, not the template parameter's name: MSVC looks Base up in BaseImpl first, and BaseImpl may have a Base
+    // of its own (BeagleCPUSpectralSSEImpl does)
+    typedef BaseImpl Base;
 
 protected:
     using Base::gEigenDecomposition;
@@ -44,6 +48,9 @@ protected:
     using Base::gPartials;
     using Base::gTipStates;
     using Base::gPatternWeights;
+    using Base::useBatchedAdjoint;
+    using Base::calcAdjointCrossProductsBatched;
+    using Base::adjointNodeLikelihoods;
     using typename Base::BranchEigenInfo;
     using Base::gBranchEigenInfo;
 
@@ -59,8 +66,8 @@ public:
                        int scaleBufferCount,
                        int resourceNumber,
                        int pluginResourceNumber,
-                       long preferenceFlags,
-                       long requirementFlags) override;
+                       long long preferenceFlags,
+                       long long requirementFlags) override;
 
     int setEigenDecomposition(int eigenIndex,
                               const double* inEigenVectors,

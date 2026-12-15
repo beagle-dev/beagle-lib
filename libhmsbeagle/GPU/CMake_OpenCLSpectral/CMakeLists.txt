@@ -5,32 +5,16 @@ include_directories(
 
 add_definitions(-DFW_OPENCL)
 
-if(WIN32)
-    set(CMD_NAME createOpenCLSpectralHeader.bat)
-else(WIN32)
-    set(CMD_NAME make_opencl_spectral_kernels.sh)
-endif(WIN32)
-
-add_custom_command(
-        OUTPUT ${CMAKE_CURRENT_SOURCE_DIR}/../kernels/BeagleOpenCLSpectral_kernels.h
-        COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/../kernels/${CMD_NAME}
-        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/../kernels
-        DEPENDS
-            "../kernels/kernels4.cu"
-            "../kernels/kernels4Derivatives.cu"
-            "../kernels/kernelsX.cu"
-            "../kernels/kernelsXDerivatives.cu"
-            "../kernels/kernelsAll.cu"
-            "../kernels/kernelsSpectralIfDef.cu"
-            "../kernels/kernelsSpectralIfDef4.cu"
-        COMMENT "Building OpenCL spectral kernels"
-        VERBATIM)
-
-add_custom_target(OpenCLSpectralKernels DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../kernels/BeagleOpenCLSpectral_kernels.h)
+# BeagleOpenCLSpectral_kernels.h's generation rule lives in the parent libhmsbeagle/GPU/CMakeLists.txt, shared with
+# TinyGPU's AMD spectral variants (TODO.md plan step S7.1), as CMake_OpenCL's OpenCLKernels wraps BeagleOpenCL_kernels.h's
+add_custom_target(OpenCLSpectralKernels)
+add_dependencies(OpenCLSpectralKernels _BeagleOpenCLSpectralKernelsFile)
 
 add_library(hmsbeagle-opencl-spectral SHARED
         ../BeagleGPUImpl.h
         ../BeagleGPUImpl.hpp
+        ../../HessianTopology.cpp
+        ../../HessianTopology.h
         ../BeagleGPUSpectralImpl.h
         ../BeagleGPUSpectralImpl.hpp
         ../GPUImplDefs.h
@@ -49,6 +33,9 @@ add_library(hmsbeagle-opencl-spectral SHARED
 add_dependencies(hmsbeagle-opencl-spectral OpenCLSpectralKernels)
 
 target_compile_definitions(hmsbeagle-opencl-spectral PRIVATE BEAGLE_SPECTRAL_KERNELS)
+if(BUILD_FUSED)
+	target_compile_definitions(hmsbeagle-opencl-spectral PRIVATE BEAGLE_SPECTRAL_FUSED)
+endif()
 
 target_link_libraries(hmsbeagle-opencl-spectral ${OpenCL_LIBRARIES})
 
@@ -63,4 +50,6 @@ SET_TARGET_PROPERTIES(hmsbeagle-opencl-spectral
     SUFFIX "${BEAGLE_PLUGIN_SUFFIX}"
     )
 
-target_compile_options(hmsbeagle-opencl-spectral PRIVATE -fvisibility=hidden -fvisibility-inlines-hidden)
+if(NOT MSVC)
+	target_compile_options(hmsbeagle-opencl-spectral PRIVATE -fvisibility=hidden -fvisibility-inlines-hidden)
+endif(NOT MSVC)

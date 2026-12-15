@@ -10,6 +10,8 @@
 #include <algorithm>
 
 #include "libhmsbeagle/CPU/EigenDecompositionCube.h"
+#include "libhmsbeagle/CPU/Precision.h"
+#include "libhmsbeagle/beagle.h"
 
 
 namespace beagle {
@@ -25,7 +27,7 @@ BEAGLE_CPU_EIGEN_TEMPLATE
 EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::EigenDecompositionCube(int decompositionCount,
 											         int stateCount,
 											         int categoryCount,
-                                                     long flags)
+                                                     long long flags)
 											         : EigenDecomposition<BEAGLE_CPU_EIGEN_GENERIC>(decompositionCount,
 																				stateCount,
 																				categoryCount,
@@ -40,9 +42,25 @@ EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::EigenDecompositionCube(int dec
     if (gCMatrices == NULL)
     	throw std::bad_alloc();
 
+    gRawEMatrices = (REALTYPE**) malloc(sizeof(REALTYPE*) * kEigenDecompCount);
+    if (gRawEMatrices == NULL)
+        throw std::bad_alloc();
+
+    gRawIMatrices = (REALTYPE**) malloc(sizeof(REALTYPE*) * kEigenDecompCount);
+    if (gRawIMatrices == NULL)
+        throw std::bad_alloc();
+
     for (int i = 0; i < kEigenDecompCount; i++) {
     	gCMatrices[i] = (REALTYPE*) malloc(sizeof(REALTYPE) * kStateCount * kStateCount * kStateCount);
     	if (gCMatrices[i] == NULL)
+    		throw std::bad_alloc();
+
+    	gRawEMatrices[i] = (REALTYPE*) malloc(sizeof(REALTYPE) * kStateCount * kStateCount);
+    	if (gRawEMatrices[i] == NULL)
+    		throw std::bad_alloc();
+
+    	gRawIMatrices[i] = (REALTYPE*) malloc(sizeof(REALTYPE) * kStateCount * kStateCount);
+    	if (gRawIMatrices[i] == NULL)
     		throw std::bad_alloc();
 
     	gEigenValues[i] = (REALTYPE*) malloc(sizeof(REALTYPE) * kStateCount);
@@ -60,9 +78,13 @@ EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::~EigenDecompositionCube() {
 
 	for(int i=0; i<kEigenDecompCount; i++) {
 		free(gCMatrices[i]);
+		free(gRawEMatrices[i]);
+		free(gRawIMatrices[i]);
 		free(gEigenValues[i]);
 	}
 	free(gCMatrices);
+	free(gRawEMatrices);
+	free(gRawIMatrices);
 	free(gEigenValues);
 	free(matrixTmp);
 	free(firstDerivTmp);
@@ -78,11 +100,11 @@ void EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::setEigenDecomposition(int
     if (kFlags & BEAGLE_FLAG_INVEVEC_STANDARD) {
         int l = 0;
         for (int i = 0; i < kStateCount; i++) {
-            gEigenValues[eigenIndex][i] = inEigenValues[i];
+            gEigenValues[eigenIndex][i] = static_cast<REALTYPE>(inEigenValues[i]);
             for (int j = 0; j < kStateCount; j++) {
                 for (int k = 0; k < kStateCount; k++) {
-                    gCMatrices[eigenIndex][l] = inEigenVectors[(i * kStateCount) + k]
-                            * inInverseEigenVectors[(k * kStateCount) + j];
+                    gCMatrices[eigenIndex][l] = static_cast<REALTYPE>(inEigenVectors[(i * kStateCount) + k]
+                            * inInverseEigenVectors[(k * kStateCount) + j]);
                     l++;
                 }
             }
@@ -90,11 +112,11 @@ void EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::setEigenDecomposition(int
     } else {
         int l = 0;
         for (int i = 0; i < kStateCount; i++) {
-            gEigenValues[eigenIndex][i] = inEigenValues[i];
+            gEigenValues[eigenIndex][i] = static_cast<REALTYPE>(inEigenValues[i]);
             for (int j = 0; j < kStateCount; j++) {
                 for (int k = 0; k < kStateCount; k++) {
-                    gCMatrices[eigenIndex][l] = inEigenVectors[(i * kStateCount) + k]
-                    * inInverseEigenVectors[k + (j*kStateCount)];
+                    gCMatrices[eigenIndex][l] = static_cast<REALTYPE>(inEigenVectors[(i * kStateCount) + k]
+                    * inInverseEigenVectors[k + (j*kStateCount)]);
                     l++;
                 }
             }
@@ -109,6 +131,19 @@ void EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::setEigenDecomposition(int
     std::copy(inInverseEigenVectors, inInverseEigenVectors + size, input.begin() + size);
     std::copy(inEigenValues, inEigenValues + kStateCount, input.begin() + 2 * size);
     gAdjointStale[eigenIndex] = true;
+
+    const int S2 = kStateCount * kStateCount;
+    beagleMemCpy(gRawEMatrices[eigenIndex], inEigenVectors, S2);
+    if (kFlags & BEAGLE_FLAG_INVEVEC_STANDARD) {
+        beagleMemCpy(gRawIMatrices[eigenIndex], inInverseEigenVectors, S2);
+    } else {
+        for (int i = 0; i < kStateCount; ++i) {
+            for (int j = 0; j < kStateCount; ++j) {
+                gRawIMatrices[eigenIndex][i * kStateCount + j] =
+                        inInverseEigenVectors[j * kStateCount + i];
+            }
+        }
+    }
 }
 
 BEAGLE_CPU_EIGEN_TEMPLATE
@@ -125,6 +160,21 @@ void EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::prepareAdjoint(int eigenI
     setStandardEigenDecomposition(*gAdjointStorage, eigenIndex, kStateCount, input, input + size,
                                   !(kFlags & BEAGLE_FLAG_INVEVEC_STANDARD), input + 2 * size);
     gAdjointStale[eigenIndex] = false;
+}
+
+BEAGLE_CPU_EIGEN_TEMPLATE
+int EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::getRawEigenDecomposition(
+        int eigenIndex,
+        const REALTYPE** outEigenVectors,
+        const REALTYPE** outInverseEigenVectors,
+        const REALTYPE** outEigenValues) {
+    if (eigenIndex < 0 || eigenIndex >= kEigenDecompCount) {
+        return BEAGLE_ERROR_OUT_OF_RANGE;
+    }
+    if (outEigenVectors != NULL) *outEigenVectors = gRawEMatrices[eigenIndex];
+    if (outInverseEigenVectors != NULL) *outInverseEigenVectors = gRawIMatrices[eigenIndex];
+    if (outEigenValues != NULL) *outEigenValues = gEigenValues[eigenIndex];
+    return BEAGLE_SUCCESS;
 }
 
 #define UNROLL
@@ -217,7 +267,7 @@ void EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatrices(
                 for (int l = 0; l < kCategoryCount; l++) {
 
                     for (int i = 0; i < kStateCount; i++) {
-                        matrixTmp[i] = exp(gEigenValues[eigenIndex][i] * ((REALTYPE)edgeLengths[u] * categoryRates[l]));
+                        matrixTmp[i] = static_cast<REALTYPE>(expm1(gEigenValues[eigenIndex][i] * ((REALTYPE)edgeLengths[u] * categoryRates[l])));
                     }
 
                     REALTYPE* tmpCMatrices = gCMatrices[eigenIndex];
@@ -241,6 +291,7 @@ void EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatrices(
 							sum += *tmpCMatrices++ * matrixTmp[k];
 						}
 #endif
+                            if (i == j) sum += 1;
                             if (sum > 0)
                                 transitionMat[n] = sum;
                             else
@@ -272,8 +323,9 @@ void EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatrices(
 
                     for (int i = 0; i < kStateCount; i++) {
                         REALTYPE scaledEigenValue = gEigenValues[eigenIndex][i] * ((REALTYPE)categoryRates[l]);
-                        matrixTmp[i] = exp(scaledEigenValue * ((REALTYPE)edgeLengths[u]));
-                        firstDerivTmp[i] = scaledEigenValue * matrixTmp[i];
+                        const REALTYPE expTmp = exp(scaledEigenValue * ((REALTYPE)edgeLengths[u]));
+                        matrixTmp[i] = expm1(scaledEigenValue * ((REALTYPE)edgeLengths[u]));
+                        firstDerivTmp[i] = scaledEigenValue * expTmp;
                     }
 
                     int m = 0;
@@ -286,6 +338,7 @@ void EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatrices(
                                 sumD1 += gCMatrices[eigenIndex][m] * firstDerivTmp[k];
                                 m++;
                             }
+                            if (i == j) sum += 1;
                             if (sum > 0)
                                 transitionMat[n] = sum;
                             else
@@ -311,8 +364,9 @@ void EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatrices(
 
                     for (int i = 0; i < kStateCount; i++) {
                         REALTYPE scaledEigenValue = gEigenValues[eigenIndex][i] * ((REALTYPE)categoryRates[l]);
-                        matrixTmp[i] = exp(scaledEigenValue * ((REALTYPE)edgeLengths[u]));
-                        firstDerivTmp[i] = scaledEigenValue * matrixTmp[i];
+                        const REALTYPE expTmp = exp(scaledEigenValue * ((REALTYPE)edgeLengths[u]));
+                        matrixTmp[i] = expm1(scaledEigenValue * ((REALTYPE)edgeLengths[u]));
+                        firstDerivTmp[i] = scaledEigenValue * expTmp;
                         secondDerivTmp[i] = scaledEigenValue * firstDerivTmp[i];
                     }
 
@@ -328,6 +382,7 @@ void EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatrices(
                                 sumD2 += gCMatrices[eigenIndex][m] * secondDerivTmp[k];
                                 m++;
                             }
+                            if (i == j) sum += 1;
                             if (sum > 0)
                                 transitionMat[n] = sum;
                             else
@@ -349,6 +404,28 @@ void EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatrices(
 //    }
 }
 
+BEAGLE_CPU_EIGEN_TEMPLATE
+void EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatricesParallel(
+    int eigenIndex,
+    const int* probabilityIndices,
+    const int* firstDerivativeIndices,
+    const int* secondDerivativeIndices,
+    const double* edgeLengths,
+    const double* categoryRates,
+    REALTYPE** transitionMatrices,
+    int count,
+    int numThreads)
+{
+	updateTransitionMatrices(
+			eigenIndex,
+			probabilityIndices,
+			firstDerivativeIndices,
+			secondDerivativeIndices,
+			edgeLengths,
+			categoryRates,
+			transitionMatrices,
+			count);
+}
 
 BEAGLE_CPU_EIGEN_TEMPLATE
 void EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatricesWithModelCategories(int* eigenIndices,
@@ -369,7 +446,7 @@ void EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatricesW
 			for (int l = 0; l < kCategoryCount; l++) {
 				
                 for (int i = 0; i < kStateCount; i++) {
-					matrixTmp[i] = exp(gEigenValues[eigenIndices[l]][i] * ((REALTYPE)edgeLengths[u]));
+					matrixTmp[i] = expm1(gEigenValues[eigenIndices[l]][i] * ((REALTYPE)edgeLengths[u]));
                 }
 				
                 REALTYPE* tmpCMatrices = gCMatrices[eigenIndices[l]];
@@ -393,6 +470,7 @@ void EigenDecompositionCube<BEAGLE_CPU_EIGEN_GENERIC>::updateTransitionMatricesW
 							sum += *tmpCMatrices++ * matrixTmp[k];
 						}
 #endif						
+						if (i == j) sum += 1;
 						if (sum > 0)
 							transitionMat[n] = sum;
 						else
@@ -424,8 +502,9 @@ if (T_PAD != 0) {
 				
 				for (int i = 0; i < kStateCount; i++) {
 					REALTYPE scaledEigenValue = gEigenValues[eigenIndices[l]][i];
-					matrixTmp[i] = exp(scaledEigenValue * ((REALTYPE)edgeLengths[u]));
-					firstDerivTmp[i] = scaledEigenValue * matrixTmp[i];
+					const REALTYPE expTmp = exp(scaledEigenValue * ((REALTYPE)edgeLengths[u]));
+					matrixTmp[i] = expm1(scaledEigenValue * ((REALTYPE)edgeLengths[u]));
+					firstDerivTmp[i] = scaledEigenValue * expTmp;
 				}
 				
 				int m = 0;
@@ -438,6 +517,7 @@ if (T_PAD != 0) {
 							sumD1 += gCMatrices[eigenIndices[l]][m] * firstDerivTmp[k];
 							m++;
 						}
+						if (i == j) sum += 1;
 						if (sum > 0)
 							transitionMat[n] = sum;
 						else
@@ -463,8 +543,9 @@ if (T_PAD != 0) {
 				
 				for (int i = 0; i < kStateCount; i++) {
 					REALTYPE scaledEigenValue = gEigenValues[eigenIndices[l]][i];
-					matrixTmp[i] = exp(scaledEigenValue * ((REALTYPE)edgeLengths[u]));
-					firstDerivTmp[i] = scaledEigenValue * matrixTmp[i];
+					const REALTYPE expTmp = exp(scaledEigenValue * ((REALTYPE)edgeLengths[u]));
+					matrixTmp[i] = expm1(scaledEigenValue * ((REALTYPE)edgeLengths[u]));
+					firstDerivTmp[i] = scaledEigenValue * expTmp;
 					secondDerivTmp[i] = scaledEigenValue * firstDerivTmp[i];
 				}
 				
@@ -480,6 +561,7 @@ if (T_PAD != 0) {
 							sumD2 += gCMatrices[eigenIndices[l]][m] * secondDerivTmp[k];
 							m++;
 						}
+						if (i == j) sum += 1;
 						if (sum > 0)
 							transitionMat[n] = sum;
 						else

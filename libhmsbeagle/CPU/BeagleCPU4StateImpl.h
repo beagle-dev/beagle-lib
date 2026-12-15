@@ -275,6 +275,9 @@ public:
                                  REALTYPE *cumulativeScaleFactors,
                                  const int  fillWithOnes);
 
+    // beagleCalculateEdgeHessian's slot passes with P_c in registers (BeagleCPU4StateImpl.hpp)
+    virtual void calcHessianSlots(const HessianSlotPass& p);
+
     virtual void rescalePartialsByPartition(REALTYPE *destP,
                                             REALTYPE *scaleFactors,
                                             REALTYPE *cumulativeScaleFactors,
@@ -298,12 +301,12 @@ public:
                                    int scaleBufferCount,
                                    int resourceNumber,
                                    int pluginResourceNumber,
-                                   long preferenceFlags,
-                                   long requirementFlags,
+                                   long long preferenceFlags,
+                                   long long requirementFlags,
                                    int* errorCode);
 
     virtual const char* getName();
-    virtual const long getFlags();
+    virtual const long long getFlags();
 };
 
 }	// namespace cpu

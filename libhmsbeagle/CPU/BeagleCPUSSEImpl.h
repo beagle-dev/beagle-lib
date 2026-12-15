@@ -83,7 +83,7 @@ protected:
 public:
     virtual const char* getName();
 
-    virtual const long getFlags();
+    virtual const long long getFlags();
 
 protected:
     virtual int getPaddedPatternsModulus();
@@ -158,7 +158,7 @@ protected:
 public:
     virtual const char* getName();
 
-    virtual const long getFlags();
+    virtual const long long getFlags();
 
 protected:
     virtual int getPaddedPatternsModulus();
@@ -306,6 +306,9 @@ private:
                   const double* matrices2,
                   int startPattern,
                   int endPattern);
+
+    // beagleCalculateEdgeHessian's slot passes in SSE2 / NEON (BeagleCPUSSEImpl.hpp)
+    void calcHessianSlots(const HessianSlotPass& p) override;
 };
 
 BEAGLE_CPU_FACTORY_TEMPLATE
@@ -322,12 +325,12 @@ public:
                                    int scaleBufferCount,
                                    int resourceNumber,
                                    int pluginResourceNumber,
-                                   long preferenceFlags,
-                                   long requirementFlags,
+                                   long long preferenceFlags,
+                                   long long requirementFlags,
                                    int* errorCode);
 
     virtual const char* getName();
-    virtual const long getFlags();
+    virtual const long long getFlags();
 };
 
 }	// namespace cpu

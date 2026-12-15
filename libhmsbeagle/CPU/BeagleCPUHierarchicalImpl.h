@@ -409,7 +409,7 @@ namespace beagle {
 
             const char* getName() override;
 
-            const long getFlags() override;
+            const long long getFlags() override;
 
             int createInstance(int tipCount,
                                int partialsBufferCount,
@@ -422,8 +422,8 @@ namespace beagle {
                                int scaleBufferCount,
                                int resourceNumber,
                                int pluginResourceNumber,
-                               long preferenceFlags,
-                               long requirementFlags) override;
+                               long long preferenceFlags,
+                               long long requirementFlags) override;
 
             int setTipStates(int tipIndex,
                              const int* inStates) override;
@@ -548,6 +548,17 @@ namespace beagle {
                                          double* outSumDerivatives,
                                          double* outSumSquaredDerivatives) override;
 
+            // not implemented for hierarchical bundles, as calculateEdgeDerivatives
+            int calculateEdgeHessian(const int* postBufferIndices,
+                                     const int* preBufferIndices,
+                                     const int* derivativeMatrixIndices,
+                                     const int* categoryWeightsIndices,
+                                     int count,
+                                     const BeagleOperation* preOrderOperations,
+                                     int operationCount,
+                                     double* outSumDerivatives,
+                                     double* outHessian) override;
+
             int calculateCrossProducts(const int* postBufferIndices,
                                        const int* preBufferIndices,
                                        const int* categoryRatesIndices,
@@ -603,7 +614,7 @@ namespace beagle {
                     int decompositionCount,
                     int stateCount,
                     int categoryCount,
-                    long flags) override;
+                    long long flags) override;
 
             int upPartials(bool byPartition,
                            const int* operations,
@@ -667,12 +678,12 @@ namespace beagle {
                                            int scaleBufferCount,
                                            int resourceNumber,
                                            int pluginResourceNumber,
-                                           long preferenceFlags,
-                                           long requirementFlags,
+                                           long long preferenceFlags,
+                                           long long requirementFlags,
                                            int* errorCode);
 
             virtual const char* getName();
-            virtual const long getFlags();
+            virtual const long long getFlags();
         };
 
     }

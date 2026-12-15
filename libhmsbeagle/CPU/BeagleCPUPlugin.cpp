@@ -33,6 +33,7 @@ Plugin("CPU", "CPU")
                                          BEAGLE_FLAG_EIGEN_COMPLEX | BEAGLE_FLAG_EIGEN_REAL |
                                          BEAGLE_FLAG_INVEVEC_STANDARD | BEAGLE_FLAG_INVEVEC_TRANSPOSED |
                                          BEAGLE_FLAG_PREORDER_TRANSPOSE_MANUAL | BEAGLE_FLAG_PREORDER_TRANSPOSE_AUTO |
+                                         BEAGLE_FLAG_ADJOINT_BATCHED |
                                          BEAGLE_FLAG_FRAMEWORK_CPU;
         resource.requiredFlags = BEAGLE_FLAG_FRAMEWORK_CPU;
 	beagleResources.push_back(resource);
@@ -50,7 +51,7 @@ Plugin("CPU", "CPU")
 
 
 extern "C" {
-__attribute__((visibility("default"))) void* plugin_init(void){
+BEAGLE_PLUGIN_EXPORT void* plugin_init(void){
 	return new beagle::cpu::BeagleCPUPlugin();
 }
 }

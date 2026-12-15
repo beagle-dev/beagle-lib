@@ -155,7 +155,10 @@ public interface Beagle extends Serializable {
      * @param matrixBufferCount    Number of transition matrix buffers (input)
      * @param scaleBufferCount     Number of scale buffers (input)
      * @throws BeagleException with NO_IMPLEMENTATION_ERROR when the implementation (or an older native library)
-     *         cannot grow buffers; OUT_OF_RANGE_ERROR or OUT_OF_MEMORY_ERROR leave the instance unchanged
+     *         cannot grow buffers; OUT_OF_RANGE_ERROR or OUT_OF_MEMORY_ERROR leave the instance unchanged (on a GPU,
+     *         after OUT_OF_MEMORY_ERROR the old contents are kept on a best-effort basis: if ensureBufferCounts(0, 0, 0)
+     *         then fails too, finalize the instance; on OpenCL a lazily committed allocation can still fail later
+     *         and exit)
      */
     void ensureBufferCounts(int partialsBufferCount, int matrixBufferCount, int scaleBufferCount);
 
@@ -604,6 +607,45 @@ public interface Beagle extends Serializable {
 	        double[] outDerivatives,
 	        double[] outSumDerivatives,
 	        double[] outSumSquaredDerivatives);
+
+    /**
+     * Calculate the Hessian (and gradient) of the log likelihood with respect to every branch
+     *
+     * Computes H[i][j] = d^2 log L / (d tau_i d tau_j) for all branches of one rooted tree, and optionally the
+     * gradient, where P_b = exp(tau_b A_b) in every rate category and derivativeMatrixIndices[b] holds A_b (as set by
+     * setDifferentialMatrix). Requires current post-order partials of every node (any scaling mode), BOTTOM
+     * pre-order partials of every non-root node computed with preOrderOperations (updatePrePartials; pre-order
+     * rescaling allowed), the root prior in the parent buffer of the root's children, category weights and pattern
+     * weights. preOrderOperations is the complete BOTTOM list, one operation per non-root node in any order, packed
+     * as in updatePrePartials (7 ints per operation); scale buffers are not read. Dense CPU implementations compute
+     * it, with the CPU threads set by setCPUThreadCount (THREADING_CPP), at any pattern count. Double-precision CUDA,
+     * OpenCL and TinyGPU instances compute it too (beagle.h has the conditions); other GPU instances report
+     * NO_IMPLEMENTATION_ERROR.
+     *
+     * @param postBufferIndices        post-order partials (or compact tip states) of each branch's child node
+     * @param preBufferIndices         BOTTOM pre-order partials of each branch's child node
+     * @param derivativeMatrixIndices  differential matrix A_b of each branch
+     * @param categoryWeightsIndices   category weights index (only [0] is used)
+     * @param count                    number of branches = number of non-root nodes
+     * @param preOrderOperations       the BOTTOM pre-order operations, 7 ints each
+     * @param operationCount           number of valid operations; must equal count
+     * @param outSumDerivatives        gradient, count values in branch order (output; may be null)
+     * @param outHessian               count * count values, row-major and symmetric, in branch order (output)
+     * @throws BeagleException with NO_IMPLEMENTATION_ERROR for spectral instances, GPU instances that do not compute
+     *         it (beagle.h), and a native library
+     *         older than this jar; with FLOATING_POINT_ERROR when a local likelihood underflowed or an output is not
+     *         finite (the outputs are still written)
+     */
+    void calculateEdgeHessian(
+            final int[] postBufferIndices,
+            final int[] preBufferIndices,
+            final int[] derivativeMatrixIndices,
+            final int[] categoryWeightsIndices,
+            int count,
+            final int[] preOrderOperations,
+            int operationCount,
+            double[] outSumDerivatives,
+            double[] outHessian);
 
     /**
      * Calculate differential w.r.t. substitution-model generator elements

@@ -34,8 +34,8 @@ namespace cpu {
 namespace spectral_sse4 {
 
 /*
- * (lo, hi) = exp(D t) (lo, hi): y_i = A_i u_i + B_i u_p(i), where A = exp(at) cos(bt) (exp(at) for a real
- * eigenvalue), B = exp(at) sin(bt) (0 for a real eigenvalue, negated for the second of a pair) and p(i) is the
+ * (lo, hi) = (exp(D t) - I) (lo, hi): y_i = A_i u_i + B_i u_p(i), where A = exp(at) cos(bt) - 1 (exp(at) - 1 for a
+ * real eigenvalue), B = exp(at) sin(bt) (0 for a real eigenvalue, negated for the second of a pair) and p(i) is the
  * other index of i's conjugate pair; B is negated going backward (P^T).
  */
 template <bool Backward>
@@ -65,6 +65,10 @@ inline void exponential(const int pairs, const double* A, const double* B, V_Rea
     hi = yhi;
 }
 
+/* a tip's partials by state, 4 for a missing one */
+alignas(16) static const double tipPartials4[5][4] = {
+    {1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}, {1, 1, 1, 1}};
+
 } // namespace spectral_sse4
 
 template <int T_PAD, int P_PAD>
@@ -84,8 +88,8 @@ int BeagleCPU4StateSpectralSSEImpl<T_PAD, P_PAD>::createInstance(int tipCount,
                                                                 int scaleBufferCount,
                                                                 int resourceNumber,
                                                                 int pluginResourceNumber,
-                                                                long preferenceFlags,
-                                                                long requirementFlags) {
+                                                                long long preferenceFlags,
+                                                                long long requirementFlags) {
     if (stateCount != 4) {
         return BEAGLE_ERROR_OUT_OF_RANGE;
     }
@@ -147,7 +151,8 @@ void BeagleCPU4StateSpectralSSEImpl<T_PAD, P_PAD>::postOrder(double* destP,
                                                             const int* states2, const double* partials2,
                                                             const int branchEigenIndex2,
                                                             const double* scaleFactors,
-                                                            int startPattern, int endPattern) {
+                                                            int startPattern, int endPattern,
+                                                            int currentPartition) {
     const bool singleChild = (states2 == nullptr && partials2 == nullptr);
     const BranchEigenInfo& info1 = gBranchEigenInfo[branchEigenIndex1];
     const BranchEigenInfo& info2 = gBranchEigenInfo[singleChild ? branchEigenIndex1 : branchEigenIndex2];
@@ -165,17 +170,22 @@ void BeagleCPU4StateSpectralSSEImpl<T_PAD, P_PAD>::postOrder(double* destP,
             uhi = VEC_LOAD(m.inverseColumns + 4 * state + 2);
         }
         spectral_sse4::exponential<false>(m.pairs, A, B, ulo, uhi);
-        simd::product4(m.columns, ulo, uhi, lo, hi);
+        const double* own = (x != nullptr) ? x : spectral_sse4::tipPartials4[state];
+        simd::product4(m.columns, ulo, uhi, VEC_LOADU(own), VEC_LOADU(own + 2), lo, hi);
         const V_Real zero = VEC_SETZERO();
         lo = VEC_MAX(zero, lo);
         hi = VEC_MAX(zero, hi);
     };
 
+    // each child's message max(P x, 0) for the cache
+    const typename Base::PostOrderCache cache =
+            this->beginPostOrderCache(branchEigenIndex1, singleChild ? -1 : branchEigenIndex2, currentPartition);
+
     for (int l = 0; l < kCategoryCount; l++) {
         const int catOffset = l * 4;
-        const double* A1 = info1.expatcosbt + catOffset;
+        const double* A1 = info1.expm1cosbt + catOffset;
         const double* B1 = info1.expatsinbt + catOffset;
-        const double* A2 = info2.expatcosbt + catOffset;
+        const double* A2 = info2.expm1cosbt + catOffset;
         const double* B2 = info2.expatsinbt + catOffset;
 
         for (int k = startPattern; k < endPattern; k++) {
@@ -187,6 +197,14 @@ void BeagleCPU4StateSpectralSSEImpl<T_PAD, P_PAD>::postOrder(double* destP,
             if (!singleChild) {
                 V_Real lo2, hi2;
                 propagate(m2, A2, B2, partials2 ? partials2 + v : nullptr, states2 ? states2[k] : 0, lo2, hi2);
+                if (cache.message1 != nullptr) {
+                    VEC_STOREU(cache.message1 + v, lo);
+                    VEC_STOREU(cache.message1 + v + 2, hi);
+                }
+                if (cache.message2 != nullptr) {
+                    VEC_STOREU(cache.message2 + v, lo2);
+                    VEC_STOREU(cache.message2 + v + 2, hi2);
+                }
                 lo = VEC_MULT(lo, lo2);
                 hi = VEC_MULT(hi, hi2);
             }
@@ -199,6 +217,8 @@ void BeagleCPU4StateSpectralSSEImpl<T_PAD, P_PAD>::postOrder(double* destP,
             VEC_STOREU(dest + 2, hi);
         }
     }
+
+    this->endPostOrderCache(cache, branchEigenIndex1, branchEigenIndex2, currentPartition);
 }
 
 template <int T_PAD, int P_PAD>
@@ -206,7 +226,8 @@ void BeagleCPU4StateSpectralSSEImpl<T_PAD, P_PAD>::preOrder(double* destP, Spect
                                                            const double* partials1, const int branchEigenIndex1,
                                                            const int* states2, const double* partials2,
                                                            const int branchEigenIndex2,
-                                                           int startPattern, int endPattern) {
+                                                           int startPattern, int endPattern,
+                                                           int currentPartition) {
     const bool hasSibling = (states2 != nullptr || partials2 != nullptr);
     const bool hasBranch = (type != SpectralPreOrder::TopRoot);
     const BranchEigenInfo* info1 = hasBranch ? &gBranchEigenInfo[branchEigenIndex1] : nullptr;
@@ -214,6 +235,9 @@ void BeagleCPU4StateSpectralSSEImpl<T_PAD, P_PAD>::preOrder(double* destP, Spect
     const Matrices4* m1 = hasBranch ? &gMatrices4[info1->eigenIndex] : nullptr;
     const Matrices4* m2 = hasSibling ? &gMatrices4[info2->eigenIndex] : nullptr;
     const V_Real zero = VEC_SETZERO();
+    typename Base::PreOrderCache cache =
+            this->beginPreOrderCache(type, hasSibling, branchEigenIndex1, branchEigenIndex2, currentPartition);
+    alignas(16) double computed[4];
 
     for (int l = 0; l < kCategoryCount; l++) {
         const int catOffset = l * 4;
@@ -225,7 +249,10 @@ void BeagleCPU4StateSpectralSSEImpl<T_PAD, P_PAD>::preOrder(double* destP, Spect
             const V_Real parentHi = VEC_LOADU(partials1 + v + 2);
 
             V_Real siblingLo, siblingHi; // max(P x, 0) of the sibling
-            if (hasSibling) {
+            if (hasSibling && cache.message != nullptr) {
+                siblingLo = VEC_LOADU(cache.message + v);
+                siblingHi = VEC_LOADU(cache.message + v + 2);
+            } else if (hasSibling) {
                 const double* x = partials2 ? partials2 + v : nullptr;
                 V_Real ulo, uhi;
                 if (x != nullptr) {
@@ -234,11 +261,15 @@ void BeagleCPU4StateSpectralSSEImpl<T_PAD, P_PAD>::preOrder(double* destP, Spect
                     ulo = VEC_LOAD(m2->inverseColumns + 4 * states2[k]);
                     uhi = VEC_LOAD(m2->inverseColumns + 4 * states2[k] + 2);
                 }
-                spectral_sse4::exponential<false>(m2->pairs, info2->expatcosbt + catOffset,
+                spectral_sse4::exponential<false>(m2->pairs, info2->expm1cosbt + catOffset,
                                                   info2->expatsinbt + catOffset, ulo, uhi);
-                simd::product4(m2->columns, ulo, uhi, siblingLo, siblingHi);
+                const double* own = (x != nullptr) ? x : spectral_sse4::tipPartials4[states2[k]];
+                simd::product4(m2->columns, ulo, uhi, VEC_LOADU(own), VEC_LOADU(own + 2), siblingLo, siblingHi);
                 siblingLo = VEC_MAX(zero, siblingLo);
                 siblingHi = VEC_MAX(zero, siblingHi);
+                VEC_STORE(computed, siblingLo);
+                VEC_STORE(computed + 2, siblingHi);
+                cache.computedMessage(v, computed, 4);
             }
 
             if (type == SpectralPreOrder::TopRoot) { // max(P x, 0) * root prior
@@ -254,14 +285,22 @@ void BeagleCPU4StateSpectralSSEImpl<T_PAD, P_PAD>::preOrder(double* destP, Spect
                 xlo = VEC_MULT(siblingLo, parentLo);
                 xhi = VEC_MULT(siblingHi, parentHi);
             }
-            V_Real ulo, uhi;
-            simd::product4(m1->transposeColumns, xlo, xhi, ulo, uhi);
-            spectral_sse4::exponential<true>(m1->pairs, info1->expatcosbt + catOffset,
-                                             info1->expatsinbt + catOffset, ulo, uhi);
             V_Real lo, hi;
-            simd::product4(m1->inverseTransposeColumns, ulo, uhi, lo, hi);
-            lo = VEC_MAX(zero, lo);
-            hi = VEC_MAX(zero, hi);
+            if (cache.pushDown != nullptr) { // TOP with a sibling
+                lo = VEC_LOADU(cache.pushDown + v);
+                hi = VEC_LOADU(cache.pushDown + v + 2);
+            } else {
+                V_Real ulo, uhi;
+                simd::product4(m1->transposeColumns, xlo, xhi, ulo, uhi);
+                spectral_sse4::exponential<true>(m1->pairs, info1->expm1cosbt + catOffset,
+                                                 info1->expatsinbt + catOffset, ulo, uhi);
+                simd::product4(m1->inverseTransposeColumns, ulo, uhi, xlo, xhi, lo, hi);
+                lo = VEC_MAX(zero, lo);
+                hi = VEC_MAX(zero, hi);
+                VEC_STORE(computed, lo);
+                VEC_STORE(computed + 2, hi);
+                cache.computedPushDown(v, computed, 4);
+            }
             if (hasSibling && type == SpectralPreOrder::Top) {
                 lo = VEC_MULT(lo, siblingLo);
                 hi = VEC_MULT(hi, siblingHi);
@@ -270,6 +309,8 @@ void BeagleCPU4StateSpectralSSEImpl<T_PAD, P_PAD>::preOrder(double* destP, Spect
             VEC_STOREU(dest + 2, hi);
         }
     }
+
+    this->endPreOrderCache(cache, branchEigenIndex1, branchEigenIndex2, currentPartition);
 }
 
 template <int T_PAD, int P_PAD>
@@ -279,7 +320,7 @@ void BeagleCPU4StateSpectralSSEImpl<T_PAD, P_PAD>::spectralPartialsPartials(doub
         const double* scaleFactors,
         int startPattern, int endPattern, int currentPartition) {
     postOrder(destP, nullptr, partials1, branchEigenIndex1, nullptr, partials2, branchEigenIndex2,
-              scaleFactors, startPattern, endPattern);
+              scaleFactors, startPattern, endPattern, currentPartition);
 }
 
 template <int T_PAD, int P_PAD>
@@ -289,7 +330,7 @@ void BeagleCPU4StateSpectralSSEImpl<T_PAD, P_PAD>::spectralStatesPartials(double
         const double* scaleFactors,
         int startPattern, int endPattern, int currentPartition) {
     postOrder(destP, states1, nullptr, branchEigenIndex1, nullptr, partials2, branchEigenIndex2,
-              scaleFactors, startPattern, endPattern);
+              scaleFactors, startPattern, endPattern, currentPartition);
 }
 
 template <int T_PAD, int P_PAD>
@@ -299,7 +340,7 @@ void BeagleCPU4StateSpectralSSEImpl<T_PAD, P_PAD>::spectralStatesStates(double* 
         const double* scaleFactors,
         int startPattern, int endPattern, int currentPartition) {
     postOrder(destP, states1, nullptr, branchEigenIndex1, states2, nullptr, branchEigenIndex2,
-              scaleFactors, startPattern, endPattern);
+              scaleFactors, startPattern, endPattern, currentPartition);
 }
 
 template <int T_PAD, int P_PAD>
@@ -309,7 +350,7 @@ void BeagleCPU4StateSpectralSSEImpl<T_PAD, P_PAD>::spectralDegree2Partials(doubl
         const double* scaleFactors,
         int startPattern, int endPattern, int currentPartition) {
     postOrder(destP, states1, states1 ? nullptr : partials1, branchEigenIndex1, nullptr, nullptr, -1,
-              scaleFactors, startPattern, endPattern);
+              scaleFactors, startPattern, endPattern, currentPartition);
 }
 
 template <int T_PAD, int P_PAD>
@@ -319,7 +360,7 @@ void BeagleCPU4StateSpectralSSEImpl<T_PAD, P_PAD>::spectralPrePartialsPartials(d
         const double* partials2, const int branchEigenIndex2,
         int startPattern, int endPattern, int currentPartition) {
     preOrder(destP, type, partials1, branchEigenIndex1, nullptr, partials2, branchEigenIndex2,
-             startPattern, endPattern);
+             startPattern, endPattern, currentPartition);
 }
 
 template <int T_PAD, int P_PAD>
@@ -329,7 +370,7 @@ void BeagleCPU4StateSpectralSSEImpl<T_PAD, P_PAD>::spectralPrePartialsStates(dou
         const int* states2, const int branchEigenIndex2,
         int startPattern, int endPattern, int currentPartition) {
     preOrder(destP, type, partials1, branchEigenIndex1, states2, nullptr, branchEigenIndex2,
-             startPattern, endPattern);
+             startPattern, endPattern, currentPartition);
 }
 
 template <int T_PAD, int P_PAD>
@@ -343,7 +384,7 @@ void BeagleCPU4StateSpectralSSEImpl<T_PAD, P_PAD>::calcDegree2PrePartials(double
     }
     // the same for bottom and top partials: P^T of the parent's pre-order partials through branchEigenIndex1
     preOrder(destP, SpectralPreOrder::Bottom, partials1, branchEigenIndex1, nullptr, nullptr, -1,
-             startPattern, endPattern);
+             startPattern, endPattern, currentPartition);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -360,8 +401,8 @@ inline BeagleImpl* BeagleCPU4StateSpectralSSEImplFactory::createImpl(int tipCoun
                                                                      int scaleBufferCount,
                                                                      int resourceNumber,
                                                                      int pluginResourceNumber,
-                                                                     long preferenceFlags,
-                                                                     long requirementFlags,
+                                                                     long long preferenceFlags,
+                                                                     long long requirementFlags,
                                                                      int* errorCode) {
 
     if (stateCount != 4 || !CPUSupportsSSE()) {
@@ -394,7 +435,7 @@ inline const char* BeagleCPU4StateSpectralSSEImplFactory::getName() {
     return "CPU-4State-Spectral-SSE-Double";
 }
 
-inline const long BeagleCPU4StateSpectralSSEImplFactory::getFlags() {
+inline const long long BeagleCPU4StateSpectralSSEImplFactory::getFlags() {
     return BeagleCPUSpectralSSEImplFactory().getFlags();
 }
 
