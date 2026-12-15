@@ -128,6 +128,11 @@ namespace beagle {
             std::vector<std::vector<int>> gTipRow;
             std::vector<int> gPatternCapacity;
             std::vector<size_t> gPatternOffset;
+            std::vector<int> gPatternStride;
+            std::vector<int> gAggregateOrder;
+            std::vector<HierarchicalAggregateBlock> gAggregateBlocks;
+            std::vector<REALTYPE> gAggregateScratch;
+            int kAggregateGroupMin = kHierarchicalAggregateGroupMin;
             size_t gRaggedSize = 0;
             std::vector<char> gTipPlanesEqual;
             unsigned long gClassGeneration = 0;

@@ -14,6 +14,7 @@
 #ifndef HIERARCHICALMETHODS_H_
 #define HIERARCHICALMETHODS_H_
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -42,6 +43,7 @@ const int kHierarchicalColumnMaxStates = 64;
 const int kHierarchicalFusedDefaultMinStates = 5;
 const size_t kHierarchicalTableBudget = 64 * 1024 * 1024;
 const int kHierarchicalAggregateMinStates = 9;
+const int kHierarchicalAggregateGroupMin = 4;
 const size_t kHierarchicalTopologyCacheSize = 8;
 const int kHierarchicalRaggedAlign = 8;
 const int kHierarchicalLiveTopologies = 3;
@@ -51,6 +53,16 @@ const int kHierarchicalMixedTopology = -2;
 inline double hierarchicalAggregateThreshold(int categoryCount) {
     return categoryCount <= 1 ? 0.08 : (categoryCount <= 3 ? 0.15 : 0.25);
 }
+
+inline int hierarchicalAggregateLanes(int categoryCount) {
+    return std::max(8, 128 / categoryCount);
+}
+
+struct HierarchicalAggregateBlock {
+    int first;
+    int count;
+    size_t offset;
+};
 
 enum HierarchicalAggregateMode {
     kHierarchicalAggregateOff = 0,
@@ -252,6 +264,14 @@ void hierarchicalClassify(const std::vector<int>& observedOffsets,
                           int patternCount,
                           std::vector<HierarchicalClass<REALTYPE>>& classes,
                           std::vector<int>& classOfPattern);
+
+template <typename REALTYPE>
+void hierarchicalMergeObserved(const HierarchicalOps& full,
+                               int stateCount,
+                               int patternCount,
+                               int groupMin,
+                               std::vector<int>& offsets,
+                               std::vector<int>& values);
 
 template <typename REALTYPE>
 void hierarchicalBuildReduced(const HierarchicalOps& full,

@@ -714,6 +714,156 @@ void hierarchicalLaneChild(const HierarchicalSlot<REALTYPE>& slot,
 }
 
 template <typename REALTYPE>
+static inline void hierarchicalBlockScaleRow(REALTYPE* __restrict__ out, REALTYPE a, const REALTYPE* __restrict__ x,
+                                             int n) {
+    for (int p = 0; p < n; p++)
+        out[p] = a * x[p];
+}
+
+template <typename REALTYPE>
+static inline void hierarchicalBlockAddRow(REALTYPE* __restrict__ out, const REALTYPE* __restrict__ x,
+                                           const REALTYPE* __restrict__ y, int n) {
+    for (int p = 0; p < n; p++)
+        out[p] = x[p] + y[p];
+}
+
+template <typename REALTYPE>
+static inline void hierarchicalBlockMulRow(REALTYPE* __restrict__ io, REALTYPE a, int n) {
+    for (int p = 0; p < n; p++)
+        io[p] *= a;
+}
+
+template <typename REALTYPE>
+static inline void hierarchicalBlockFmaRow(REALTYPE* __restrict__ io, REALTYPE a, const REALTYPE* __restrict__ v,
+                                           int n) {
+    for (int p = 0; p < n; p++)
+        io[p] = v[p] + a * io[p];
+}
+
+template <bool Multiply, typename REALTYPE>
+static inline void hierarchicalBlockOutRow(REALTYPE* __restrict__ out, REALTYPE a, const REALTYPE* __restrict__ in,
+                                           const REALTYPE* __restrict__ v, int n) {
+    for (int p = 0; p < n; p++) {
+        const REALTYPE val = v[p] + a * in[p];
+        out[p] = Multiply ? out[p] * val : val;
+    }
+}
+
+template <bool Multiply, int FixedCategories, typename REALTYPE>
+void hierarchicalBlockLaneSweep(const HierarchicalSlot<REALTYPE>& slot,
+                                const HierarchicalReduced<REALTYPE>& red,
+                                int stateCount,
+                                int categoryCount,
+                                int n,
+                                const REALTYPE* __restrict__ in,
+                                REALTYPE* __restrict__ out,
+                                REALTYPE* __restrict__ U) {
+    const int C = FixedCategories > 0 ? FixedCategories : categoryCount;
+    const int S = stateCount, Sc = red.stateCount, nInt = Sc - 1, nFull = S - 1;
+    const size_t fullBlock = (size_t) hierarchicalBlockLength(S);
+    const REALTYPE* H0 = slot.values.data();
+    const REALTYPE* zInt0 = slot.prZ0Internal.data();
+    const REALTYPE* pi = red.piRed.data();
+    const size_t stride = (size_t) n;
+    for (int x = 0; x < Sc; x++)
+        for (int l = 0; l < C; l++)
+            hierarchicalBlockScaleRow(U + ((size_t) x * C + l) * stride, pi[x], in + ((size_t) x * C + l) * stride, n);
+    const int* post = red.ops.postOps.data();
+    for (int t = 0; t < nInt; t++)
+        for (int l = 0; l < C; l++)
+            hierarchicalBlockAddRow(U + ((size_t) post[3 * t] * C + l) * stride,
+                                    U + ((size_t) post[3 * t + 1] * C + l) * stride,
+                                    U + ((size_t) post[3 * t + 2] * C + l) * stride, n);
+    {
+        const int r = red.laneRoot;
+        const int fr = red.localToFull[r] - S;
+        for (int l = 0; l < C; l++)
+            hierarchicalBlockMulRow(U + ((size_t) r * C + l) * stride, H0[l * fullBlock + fr], n);
+    }
+    const int* q = red.laneInternal.data();
+    const int ni = (int) red.laneInternal.size();
+    for (int j = 0; j < ni; j += 3)
+        for (int l = 0; l < C; l++)
+            hierarchicalBlockFmaRow(U + ((size_t) q[j] * C + l) * stride, H0[l * fullBlock + q[j + 2]],
+                                    U + ((size_t) q[j + 1] * C + l) * stride, n);
+    q = red.laneLeaf.data();
+    const int nl = (int) red.laneLeaf.size();
+    for (int j = 0; j < nl; j += 3)
+        for (int l = 0; l < C; l++) {
+            const size_t xo = ((size_t) q[j] * C + l) * stride;
+            hierarchicalBlockOutRow<Multiply>(out + xo, H0[l * fullBlock + q[j + 2]], in + xo,
+                                              U + ((size_t) q[j + 1] * C + l) * stride, n);
+        }
+    q = red.laneAggregate.data();
+    const int na = (int) red.laneAggregate.size();
+    for (int j = 0; j < na; j += 3)
+        for (int l = 0; l < C; l++) {
+            const size_t xo = ((size_t) q[j] * C + l) * stride;
+            hierarchicalBlockOutRow<Multiply>(out + xo, zInt0[(size_t) l * nFull + q[j + 2]], in + xo,
+                                              U + ((size_t) q[j + 1] * C + l) * stride, n);
+        }
+}
+
+inline void hierarchicalCloseObserved(const HierarchicalOps& full,
+                                      int stateCount,
+                                      int patternCount,
+                                      std::vector<int>& offsets,
+                                      std::vector<int>& values) {
+    const int S = stateCount, N = S - 1;
+    std::vector<int> outOffsets(patternCount + 1, 0), outValues;
+    std::vector<char> marked(2 * S - 1, 0), keep(S, 0);
+    for (int k = 0; k < patternCount; k++) {
+        for (int i = offsets[k]; i < offsets[k + 1]; i++)
+            for (int m = full.parentOf[values[i]]; m >= 0 && !marked[m]; m = full.parentOf[m])
+                marked[m] = 1;
+        for (int i = offsets[k]; i < offsets[k + 1]; i++)
+            keep[values[i]] = 1;
+        for (int t = 0; t < N; t++) {
+            if (!marked[full.postOps[3 * t]])
+                continue;
+            for (int ci = 1; ci <= 2; ci++)
+                if (full.postOps[3 * t + ci] < S)
+                    keep[full.postOps[3 * t + ci]] = 1;
+        }
+        for (int x = 0; x < S; x++)
+            if (keep[x]) {
+                outValues.push_back(x);
+                keep[x] = 0;
+            }
+        std::fill(marked.begin(), marked.end(), 0);
+        outOffsets[k + 1] = (int) outValues.size();
+    }
+    offsets.swap(outOffsets);
+    values.swap(outValues);
+}
+
+template <typename REALTYPE>
+void hierarchicalMergeObserved(const HierarchicalOps& full,
+                               int stateCount,
+                               int patternCount,
+                               int groupMin,
+                               std::vector<int>& offsets,
+                               std::vector<int>& values) {
+    std::vector<int> closedOffsets(offsets), closedValues(values), classOf;
+    hierarchicalCloseObserved(full, stateCount, patternCount, closedOffsets, closedValues);
+    std::vector<HierarchicalClass<REALTYPE>> closed;
+    hierarchicalClassify(closedOffsets, closedValues, patternCount, closed, classOf);
+    std::vector<int> count(closed.size(), 0);
+    for (int k = 0; k < patternCount; k++)
+        count[classOf[k]]++;
+    std::vector<int> outOffsets(1, 0), outValues;
+    for (int k = 0; k < patternCount; k++) {
+        const bool merge = count[classOf[k]] >= groupMin;
+        const std::vector<int>& from = merge ? closedOffsets : offsets;
+        const std::vector<int>& list = merge ? closedValues : values;
+        outValues.insert(outValues.end(), list.begin() + from[k], list.begin() + from[k + 1]);
+        outOffsets.push_back((int) outValues.size());
+    }
+    offsets.swap(outOffsets);
+    values.swap(outValues);
+}
+
+template <typename REALTYPE>
 void hierarchicalTransitionMatrices(const HierarchicalSlot<REALTYPE>& slot,
                                     const REALTYPE* pi,
                                     int stateCount,
