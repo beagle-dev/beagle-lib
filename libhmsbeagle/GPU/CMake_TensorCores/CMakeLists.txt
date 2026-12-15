@@ -36,6 +36,8 @@ add_custom_target(TensorCoresKernels DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../kern
 add_library(hmsbeagle-tensor-cores SHARED
         ../BeagleGPUImpl.h
         ../BeagleGPUImpl.hpp
+        ../../HessianTopology.cpp
+        ../../HessianTopology.h
         ../GPUImplDefs.h
         ../GPUImplHelper.cpp
         ../GPUImplHelper.h

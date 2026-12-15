@@ -1127,6 +1127,19 @@ int BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::calculateEdgeDerivatives(cons
 }
 
 BEAGLE_CPU_TEMPLATE
+int BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::calculateEdgeHessian(const int* postBufferIndices,
+                                                                        const int* preBufferIndices,
+                                                                        const int* derivativeMatrixIndices,
+                                                                        const int* categoryWeightsIndices,
+                                                                        int count,
+                                                                        const BeagleOperation* preOrderOperations,
+                                                                        int operationCount,
+                                                                        double* outSumDerivatives,
+                                                                        double* outHessian) {
+    return BEAGLE_ERROR_NO_IMPLEMENTATION;
+}
+
+BEAGLE_CPU_TEMPLATE
 int BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::calculateCrossProducts(const int* postBufferIndices,
                                                                           const int* preBufferIndices,
                                                                           const int* categoryRatesIndices,

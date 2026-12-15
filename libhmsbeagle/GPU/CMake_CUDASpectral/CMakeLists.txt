@@ -48,6 +48,8 @@ add_custom_target(CudaSpectralKernels DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../ker
 add_library(hmsbeagle-cuda-spectral SHARED
         ../BeagleGPUImpl.h
         ../BeagleGPUImpl.hpp
+        ../../HessianTopology.cpp
+        ../../HessianTopology.h
         ../BeagleGPUSpectralImpl.h
         ../BeagleGPUSpectralImpl.hpp
         ../GPUImplDefs.h

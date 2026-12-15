@@ -793,6 +793,146 @@ const long long BeagleCPUSSEImpl<BEAGLE_CPU_SSE_DOUBLE>::getFlags() {
 
 
 ///////////////////////////////////////////////////////////////////////////////
+// beagleCalculateEdgeHessian: the slot passes (HessianSlotPass, BeagleCPUImpl.hpp) in SSE2 / NEON for any state
+// count. The lift takes rows of P_c against pairs of a pattern row, as calcPartialsPartials does, for four outputs
+// of two pattern rows at a time (eight running sums, each loaded pair used four times); the slot (rows x S, in L1)
+// then gets one flat pass for the case-2 sums, the pdot and case 1, two vectors per step
+
+template <bool LIFT, int NX, bool PDOT>
+struct HessianSSESlots {
+    // y0 = P z0, y1 = P z1 for two pattern rows (z1 may be z0), P S x S with row stride ld; y0, y1 hold S each
+    static inline void liftRows(int S, const double* P, int ld, const double* z0, const double* z1,
+                                double* y0, double* y1) {
+        const int S2 = S & ~1; // the pairs; an odd S has one more column
+        int a = 0;
+        for (; a + 4 <= S; a += 4) {
+            const double* p0 = P + (size_t) a * ld;
+            const double* p1 = p0 + ld;
+            const double* p2 = p1 + ld;
+            const double* p3 = p2 + ld;
+            V_Real s00 = VEC_SETZERO(), s01 = VEC_SETZERO(), s02 = VEC_SETZERO(), s03 = VEC_SETZERO();
+            V_Real s10 = VEC_SETZERO(), s11 = VEC_SETZERO(), s12 = VEC_SETZERO(), s13 = VEC_SETZERO();
+            for (int j = 0; j < S2; j += 2) {
+                const V_Real u0 = VEC_LOADU(z0 + j), u1 = VEC_LOADU(z1 + j);
+                const V_Real q0 = VEC_LOADU(p0 + j), q1 = VEC_LOADU(p1 + j);
+                const V_Real q2 = VEC_LOADU(p2 + j), q3 = VEC_LOADU(p3 + j);
+                s00 = VEC_MADD(q0, u0, s00); s01 = VEC_MADD(q1, u0, s01);
+                s02 = VEC_MADD(q2, u0, s02); s03 = VEC_MADD(q3, u0, s03);
+                s10 = VEC_MADD(q0, u1, s10); s11 = VEC_MADD(q1, u1, s11);
+                s12 = VEC_MADD(q2, u1, s12); s13 = VEC_MADD(q3, u1, s13);
+            }
+            double h[8];
+            VEC_STOREU(h,     VEC_ADD(s00, VEC_SWAP(s00)));
+            VEC_STOREU(h + 2, VEC_ADD(s01, VEC_SWAP(s01)));
+            VEC_STOREU(h + 4, VEC_ADD(s02, VEC_SWAP(s02)));
+            VEC_STOREU(h + 6, VEC_ADD(s03, VEC_SWAP(s03)));
+            y0[a] = h[0]; y0[a + 1] = h[2]; y0[a + 2] = h[4]; y0[a + 3] = h[6];
+            VEC_STOREU(h,     VEC_ADD(s10, VEC_SWAP(s10)));
+            VEC_STOREU(h + 2, VEC_ADD(s11, VEC_SWAP(s11)));
+            VEC_STOREU(h + 4, VEC_ADD(s12, VEC_SWAP(s12)));
+            VEC_STOREU(h + 6, VEC_ADD(s13, VEC_SWAP(s13)));
+            y1[a] = h[0]; y1[a + 1] = h[2]; y1[a + 2] = h[4]; y1[a + 3] = h[6];
+            if (S2 < S) {
+                const double t0 = z0[S - 1], t1 = z1[S - 1];
+                const double r0 = p0[S - 1], r1 = p1[S - 1], r2 = p2[S - 1], r3 = p3[S - 1];
+                y0[a] += r0 * t0; y0[a + 1] += r1 * t0; y0[a + 2] += r2 * t0; y0[a + 3] += r3 * t0;
+                y1[a] += r0 * t1; y1[a + 1] += r1 * t1; y1[a + 2] += r2 * t1; y1[a + 3] += r3 * t1;
+            }
+        }
+        for (; a < S; a++) { // the last S mod 4 outputs
+            const double* pa = P + (size_t) a * ld;
+            double v0 = 0.0, v1 = 0.0;
+            for (int j = 0; j < S; j++) { v0 += pa[j] * z0[j]; v1 += pa[j] * z1[j]; }
+            y0[a] = v0; y1[a] = v1;
+        }
+    }
+
+    struct Sums { V_Real x[4], c; };
+
+    // the flat pass from element o, two elements: case 2, pdot, case 1
+    static inline void pair(size_t o, double* z, const double* const* X, const double* f, const double* sv, Sums& a) {
+        V_Real y = VEC_LOADU(z + o);
+        for (int r = 0; r < NX; r++) a.x[r] = VEC_MADD(VEC_LOADU(X[r] + o), y, a.x[r]);
+        if (PDOT) {
+            y = VEC_MULT(y, VEC_LOADU(f + o));
+            a.c = VEC_MADD(y, VEC_LOADU(sv + o), a.c);
+            VEC_STOREU(z + o, y);
+        }
+    }
+
+    static inline double total(V_Real u, V_Real v) {
+        double lanes[2];
+        VEC_STOREU(lanes, VEC_ADD(u, v));
+        return lanes[0] + lanes[1];
+    }
+
+    static void run(const HessianSlotPass& p, int s0, int s1) {
+        const int S = p.states;
+        const size_t R = (size_t) p.rows * S;
+        const double* X[4] = {p.X, p.X + R, p.X + 2 * R, p.X + 3 * R};
+        double* y0 = p.scratch; // two pattern rows
+        double* y1 = p.scratch + S;
+        for (int s = s0; s < s1; s++) {
+            double* z = p.Z + (size_t) s * R;
+            if (LIFT) {
+                int l = 0;
+                for (; l + 2 <= p.rows; l += 2) {
+                    double* z0 = z + (size_t) l * S;
+                    liftRows(S, p.P, p.ldP, z0, z0 + S, y0, y1);
+                    std::copy(y0, y0 + S, z0);
+                    std::copy(y1, y1 + S, z0 + S);
+                }
+                if (l < p.rows) {
+                    double* z0 = z + (size_t) l * S;
+                    liftRows(S, p.P, p.ldP, z0, z0, y0, y1);
+                    std::copy(y0, y0 + S, z0);
+                }
+            }
+            if (NX == 0 && !PDOT)
+                continue;
+            Sums a, b;
+            for (int r = 0; r < 4; r++) a.x[r] = b.x[r] = VEC_SETZERO();
+            a.c = b.c = VEC_SETZERO();
+            size_t o = 0;
+            for (; o + 4 <= R; o += 4) {
+                pair(o, z, X, p.f, p.sv, a);
+                pair(o + 2, z, X, p.f, p.sv, b);
+            }
+            if (o + 2 <= R) { pair(o, z, X, p.f, p.sv, a); o += 2; }
+            double xs[4], c1 = 0.0;
+            for (int r = 0; r < NX; r++) xs[r] = total(a.x[r], b.x[r]);
+            if (PDOT) c1 = total(a.c, b.c);
+            if (o < R) { // an odd R
+                double y = z[o];
+                for (int r = 0; r < NX; r++) xs[r] += X[r][o] * y;
+                if (PDOT) { y *= p.f[o]; c1 += y * p.sv[o]; z[o] = y; }
+            }
+            double* xa = p.xAcc + (size_t) 4 * s;
+            for (int r = 0; r < NX; r++) xa[r] += xs[r];
+            if (PDOT) p.c1Acc[s] += c1;
+        }
+    }
+};
+
+// With a BLAS (BEAGLE_HAVE_BLAS, BeagleCPUAdjointBatched.hpp) the lift is the base class's GEMM, which is faster
+// than the SSE lift above for S > 4 (Accelerate: about 4x at S = 20 and 61); the rest of the pass is SSE either way
+BEAGLE_CPU_SSE_TEMPLATE
+void BeagleCPUSSEImpl<BEAGLE_CPU_SSE_DOUBLE>::calcHessianSlots(const HessianSlotPass& p) {
+#if defined(BEAGLE_HAVE_BLAS)
+    if (p.lifted > 0 && p.states > 4) {
+        HessianSlotPass lift = p;
+        lift.n = p.lifted; lift.nX = 0; lift.f = nullptr;
+        BeagleCPUImpl<BEAGLE_CPU_SSE_DOUBLE>::calcHessianSlots(lift);
+        HessianSlotPass rest = p;
+        rest.lifted = 0;
+        hessianSlotsDispatch<HessianSSESlots>(rest);
+        return;
+    }
+#endif
+    hessianSlotsDispatch<HessianSSESlots>(p);
+}
+
+///////////////////////////////////////////////////////////////////////////////
 // BeagleImplFactory public methods
 
 BEAGLE_CPU_FACTORY_TEMPLATE

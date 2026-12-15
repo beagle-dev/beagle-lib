@@ -20,6 +20,8 @@ add_dependencies(OpenCLKernels _BeagleOpenCLKernelsFile)
 add_library(hmsbeagle-opencl SHARED
         ../BeagleGPUImpl.h
         ../BeagleGPUImpl.hpp
+        ../../HessianTopology.cpp
+        ../../HessianTopology.h
         ../GPUImplDefs.h
         ../GPUImplHelper.cpp
         ../GPUImplHelper.h

@@ -17,6 +17,7 @@
 #include "libhmsbeagle/config.h"
 #endif
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -394,6 +395,13 @@ void KernelLauncher::LoadKernels() {
     }
 
     kAdjoint = !kCPUImplementation || (kFlags & BEAGLE_FLAG_SPECTRAL_REPRESENTATION) != 0;
+    // the edge Hessian: loaded at its first call (supportsHessian)
+    fHessianZero = fHessianBranch = fHessianBranchSites = fHessianSlotSums = fHessianNode = 0;
+    fHessianChildDots = fHessianWalk = fHessianGemm = fHessianOuter = fHessianChain = fHessianChainReduce = fHessianAssemble = 0;
+    kHessianChainX = false;
+    fHessianBeta = 0;
+    kHessian = false;
+    kHessianLoaded = false;
     if (kAdjoint) {
         if (kPaddedStateCount == 4) {
             fAdjointMerged4 = gpu->GetFunction("kernelAdjointMerged4");
@@ -1106,6 +1114,152 @@ void KernelLauncher::PartialsPartialsCrossProducts(GPUPtr out,
 #ifdef BEAGLE_DEBUG_FLOW
     fprintf(stderr, "\t\tLeaving KernelLauncher::PartialsPartialsCrossProducts\n");
 #endif
+}
+
+static unsigned int hessianBlocks(unsigned int n, unsigned int size) { return (n + size - 1) / size; }
+
+// The edge Hessian's kernels, at its first call: GPUs only, never OpenCL CPU devices, and only modules that have every
+// kernel (the double-precision CUDA modules and, once BuildHessianProgram builds it, OpenCL's Hessian program), each
+// able to run its launch's block size
+bool KernelLauncher::supportsHessian() {
+    if (kHessianLoaded)
+        return kHessian;
+    kHessianLoaded = true;
+    kHessian = false;
+    if (kCPUImplementation || !gpu->BuildHessianProgram())
+        return false;
+    fHessianZero        = gpu->TryGetFunction("kernelHessianZero");
+    fHessianBranch      = gpu->TryGetFunction("kernelHessianBranch");
+    fHessianBranchSites = gpu->TryGetFunction("kernelHessianBranchSites");
+    fHessianSlotSums    = gpu->TryGetFunction("kernelHessianSlotSums");
+    fHessianNode        = gpu->TryGetFunction("kernelHessianNode");
+    fHessianChildDots   = gpu->TryGetFunction("kernelHessianChildDots");
+    fHessianWalk        = gpu->TryGetFunction("kernelHessianWalk");
+    fHessianGemm        = gpu->TryGetFunction("kernelHessianGemm");
+    fHessianOuter       = gpu->TryGetFunction("kernelHessianOuter");
+    fHessianBeta        = gpu->TryGetFunction("kernelHessianBeta");
+    fHessianAssemble    = gpu->TryGetFunction("kernelHessianAssemble");
+    fHessianChain       = gpu->TryGetFunction("kernelHessianChain4"); // optional, as a pair with the reduce
+    if (!fHessianChain) {
+        fHessianChain = gpu->TryGetFunction("kernelHessianChainX");
+        kHessianChainX = fHessianChain != 0;
+    }
+    fHessianChainReduce = gpu->TryGetFunction("kernelHessianChainReduce");
+    if (fHessianChain && !gpu->KernelFitsBlock(fHessianChain, hessianChainBlock()))
+        fHessianChain = 0;
+    if (fHessianChainReduce && !gpu->KernelFitsBlock(fHessianChainReduce, HESSIAN_BLOCK))
+        fHessianChainReduce = 0;
+    const GPUFunction blocks128[] = {fHessianZero, fHessianBranch, fHessianBranchSites, fHessianSlotSums, fHessianNode,
+                                     fHessianChildDots, fHessianWalk, fHessianBeta};
+    const GPUFunction blocks256[] = {fHessianGemm, fHessianOuter, fHessianAssemble};
+    for (GPUFunction f : blocks128)
+        if (!f || !gpu->KernelFitsBlock(f, HESSIAN_BLOCK)) return false;
+    for (GPUFunction f : blocks256)
+        if (!f || !gpu->KernelFitsBlock(f, HESSIAN_TILE * HESSIAN_TILE)) return false;
+    kHessian = true;
+    return true;
+}
+
+void KernelLauncher::HessianZero(GPUPtr x, unsigned int n) {
+    Dim3Int block(128), grid(std::max(1u, std::min(hessianBlocks(n, 128), 65535u)));
+    gpu->LaunchKernel(fHessianZero, block, grid, 1, 2, x, n);
+}
+
+void KernelLauncher::HessianBranch(GPUPtr G, GPUPtr Zv, GPUPtr Sv, GPUPtr rowSc, GPUPtr partials, GPUPtr states,
+                                   GPUPtr matrices, GPUPtr rec, unsigned int slots, unsigned int R, unsigned int Cp,
+                                   unsigned int p0, unsigned int PP, unsigned int S, unsigned int qLikeP) {
+    Dim3Int block(128), grid(hessianBlocks(R, 128), slots);
+    gpu->LaunchKernel(fHessianBranch, block, grid, 8, 16, G, Zv, Sv, rowSc, partials, states, matrices, rec,
+                      R, Cp, p0, PP, S, qLikeP, kPartialsStride, kStatesStride);
+}
+
+void KernelLauncher::HessianBeta(GPUPtr beta, GPUPtr scales, GPUPtr rec, unsigned int nodes, unsigned int R,
+                                 unsigned int Cp, unsigned int p0, unsigned int PP, unsigned int scaleStride) {
+    Dim3Int block(128), grid(hessianBlocks(R, 128));
+    gpu->LaunchKernel(fHessianBeta, block, grid, 3, 9, beta, scales, rec, nodes, R, Cp, p0, PP, scaleStride);
+}
+
+void KernelLauncher::HessianBranchSites(GPUPtr rowSc, GPUPtr gS, GPUPtr gW, GPUPtr hS, GPUPtr catW, GPUPtr patW,
+                                        GPUPtr flags, GPUPtr beta, unsigned int slots, unsigned int R,
+                                        unsigned int Cp, unsigned int p0, unsigned int K, unsigned int useBeta) {
+    Dim3Int block(128), grid(hessianBlocks(Cp, 128), slots);
+    gpu->LaunchKernel(fHessianBranchSites, block, grid, 8, 13, rowSc, gS, gW, hS, catW, patW, flags, beta, R, Cp, p0,
+                      K, useBeta);
+}
+
+void KernelLauncher::HessianSlotSums(GPUPtr Dg, GPUPtr gW, GPUPtr hS, unsigned int slots, unsigned int Cp,
+                                     unsigned int m) {
+    Dim3Int block(128), grid(slots);
+    gpu->LaunchKernel(fHessianSlotSums, block, grid, 3, 5, Dg, gW, hS, Cp, m);
+}
+
+void KernelLauncher::HessianNode(GPUPtr G, GPUPtr Zv, GPUPtr Sv, GPUPtr NV, GPUPtr partials, GPUPtr catW, GPUPtr patW,
+                                 GPUPtr flags, GPUPtr rec, GPUPtr beta, GPUPtr scales, unsigned int nodes,
+                                 unsigned int R, unsigned int Cp, unsigned int p0, unsigned int PP, unsigned int S,
+                                 unsigned int K, unsigned int useBeta, unsigned int scaleStride) {
+    Dim3Int block(128), grid(hessianBlocks(Cp, 128), nodes);
+    gpu->LaunchKernel(fHessianNode, block, grid, 11, 20, G, Zv, Sv, NV, partials, catW, patW, flags, rec, beta, scales,
+                      R, Cp, p0, PP, S, K, kPartialsStride, useBeta, scaleStride);
+}
+
+void KernelLauncher::HessianChildDots(GPUPtr G, GPUPtr NV, GPUPtr A, GPUPtr rec, unsigned int nodes, unsigned int R,
+                                      unsigned int m) {
+    Dim3Int block(128), grid(nodes, 3);
+    gpu->LaunchKernel(fHessianChildDots, block, grid, 4, 6, G, NV, A, rec, R, m);
+}
+
+void KernelLauncher::HessianWalk(GPUPtr G, GPUPtr NV, GPUPtr A, GPUPtr matrices, GPUPtr rec, unsigned int hs0,
+                                 unsigned int hs1, unsigned int first, unsigned int walkers, unsigned int R,
+                                 unsigned int Cp, unsigned int S, unsigned int m) {
+    Dim3Int block(128), grid(walkers);
+    gpu->LaunchKernel(fHessianWalk, block, grid, 5, 12, G, NV, A, matrices, rec, hs0, hs1, first, R, Cp, S, m);
+}
+
+// the chained walk's block: HESSIAN_BLOCK threads, except kernelHessianChainX at 48 padded states
+unsigned int KernelLauncher::hessianChainBlock() const {
+    return (kHessianChainX && kPaddedStateCount > 32) ? HESSIAN_CHAINX_WIDE_BLOCK : HESSIAN_BLOCK;
+}
+
+unsigned int KernelLauncher::hessianChainChunks(unsigned int K, unsigned int Cp) const {
+    return kHessianChainX ? K * hessianBlocks(Cp, hessianChainBlock() / HESSIAN_CHAIN_WALKERS)
+                          : hessianBlocks(K * Cp, HESSIAN_BLOCK);
+}
+
+void KernelLauncher::HessianChain(GPUPtr G, GPUPtr NV, GPUPtr A, GPUPtr matrices, GPUPtr tiles, GPUPtr steps,
+                                  GPUPtr table, GPUPtr lightTable, unsigned int first, unsigned int count,
+                                  unsigned int Z, unsigned int R, unsigned int Cp, unsigned int S, unsigned int m) {
+    Dim3Int block(hessianChainBlock()), grid(count * Z);
+    if (kHessianChainX)
+        gpu->LaunchKernel(fHessianChain, block, grid, 8, 14, G, NV, A, matrices, tiles, steps, table, lightTable,
+                          first, Z, R, Cp, S, m);
+    else
+        gpu->LaunchKernel(fHessianChain, block, grid, 8, 13, G, NV, A, matrices, tiles, steps, table, lightTable,
+                          first, Z, R, Cp, m);
+}
+
+void KernelLauncher::HessianChainReduce(GPUPtr A, GPUPtr tiles, GPUPtr steps, GPUPtr table, GPUPtr lightTable,
+                                        unsigned int first, unsigned int count, unsigned int Z, unsigned int m) {
+    Dim3Int block(HESSIAN_BLOCK), grid(count);
+    gpu->LaunchKernel(fHessianChainReduce, block, grid, 5, 8, A, tiles, steps, table, lightTable, first, Z, m);
+}
+
+void KernelLauncher::HessianGemm(GPUPtr G, GPUPtr NV, GPUPtr A, GPUPtr rec, unsigned int first, unsigned int tiles,
+                                 unsigned int R, unsigned int m) {
+    Dim3Int block(16, 16), grid(tiles);
+    gpu->LaunchKernel(fHessianGemm, block, grid, 4, 7, G, NV, A, rec, first, R, m);
+}
+
+void KernelLauncher::HessianOuter(GPUPtr gW, GPUPtr gS, GPUPtr A, unsigned int Cp, unsigned int m) {
+    const unsigned int T = hessianBlocks(m, 16);
+    Dim3Int block(16, 16), grid(T, T);
+    gpu->LaunchKernel(fHessianOuter, block, grid, 3, 5, gW, gS, A, Cp, m);
+}
+
+void KernelLauncher::HessianAssemble(GPUPtr H, GPUPtr A, GPUPtr Dg, GPUPtr slotOf, GPUPtr flags, unsigned int m,
+                                     int packed) {
+    const unsigned int T = hessianBlocks(m, 16);
+    Dim3Int block(16, 16), grid(T, T);
+    gpu->LaunchKernel(fHessianAssemble, block, grid, 5, 7, H, A, Dg, slotOf, flags, m, packed);
 }
 
 void KernelLauncher::MultipleNodeSiteReduction(GPUPtr outSiteValues,

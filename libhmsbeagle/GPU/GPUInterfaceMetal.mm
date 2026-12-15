@@ -499,6 +499,14 @@ void GPUInterface::LaunchKernelConcurrent(GPUFunction deviceFunction,
 }
 
 bool GPUInterface::SupportsGraphCapture() { return false; }
+
+// The edge Hessian has no Metal kernels: KernelLauncher::supportsHessian() is false and beagleCalculateEdgeHessian
+// returns BEAGLE_ERROR_NO_IMPLEMENTATION
+bool GPUInterface::BuildHessianProgram() { return false; }
+
+bool GPUInterface::KernelFitsBlock(GPUFunction, size_t) { return false; }
+
+GPUFunction GPUInterface::TryGetFunction(const char*) { return NULL; }
 bool GPUInterface::BeginGraphCapture()    { return false; }
 void* GPUInterface::EndGraphCapture()     { return NULL;  }
 bool GPUInterface::LaunchGraph(void*)     { return false; }

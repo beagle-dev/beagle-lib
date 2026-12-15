@@ -20,6 +20,7 @@
     #include "libhmsbeagle/GPU/kernels/kernelsAll.cu" // This file includes the non-state-count specific kernels
     extern "C" {
 #endif
+#ifndef FW_HESSIAN_ONLY // the OpenCL Hessian program (GPUInterface::BuildHessianProgram) has only kernelsAll.cu's Hessian kernels
 
 #define multBy4(x)  ((x) << 2)
 #define multBy16(x) ((x) << 4)
@@ -2320,7 +2321,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsAutoScale(KW_GLOBAL_VAR REAL* partia
                                                 KW_GLOBAL_VAR REAL* partials3,
                                                 KW_GLOBAL_VAR REAL* matrices1,
                                                 KW_GLOBAL_VAR REAL* matrices2,
-                                                KW_GLOBAL_VAR signed char* scalingFactors,
+                                                KW_GLOBAL_VAR AUTO_SCALE_EXPONENT* scalingFactors,
                                                 int endPattern) {
     REAL sum1;
     REAL sum2;
@@ -2673,6 +2674,8 @@ KW_GLOBAL_KERNEL void kernelIntegrateLikelihoodsAutoScaling(KW_GLOBAL_VAR REAL* 
     #include "kernelsFused.cu"
 #endif // CUDA_FUSED
 
+
+#endif // FW_HESSIAN_ONLY
 
 #ifdef CUDA
 } // extern "C"

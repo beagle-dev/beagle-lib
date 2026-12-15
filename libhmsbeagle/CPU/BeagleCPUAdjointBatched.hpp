@@ -43,8 +43,22 @@
 #include <type_traits>
 #include <vector>
 
+// gemm and syrkLower call a CBLAS (BEAGLE_HAVE_BLAS): Accelerate on macOS, else MKL or OpenBLAS as the build chose
+// (BEAGLE_CPU_BLAS, libhmsbeagle/CPU/CMakeLists.txt); otherwise they use the loops below
 #if defined(__APPLE__) && defined(BEAGLE_HAVE_ACCELERATE)
 #include <Accelerate/Accelerate.h>
+#define BEAGLE_HAVE_BLAS 1
+#if __has_include(<vecLib/thread_api.h>)
+#include <vecLib/thread_api.h>
+#define BEAGLE_HAVE_BLAS_THREADING 1
+#endif
+#elif defined(BEAGLE_HAVE_MKL)
+#include <mkl.h>
+#define BEAGLE_HAVE_BLAS 1
+#elif defined(BEAGLE_HAVE_OPENBLAS)
+#include <cblas.h>
+#include <mutex>
+#define BEAGLE_HAVE_BLAS 1
 #endif
 
 namespace beagle {
@@ -52,28 +66,191 @@ namespace cpu {
 
 namespace adjoint_batched {
 
-// Row-major C (m x n) = alpha op(A) B + beta C, op(A) = A (m x k, row stride lda) or A^T (A stored k x m)
-inline void gemm(bool transA, int m, int n, int k, double alpha, const double* A, int lda,
+// <a, b> over n doubles with 8 independent partial sums (one serial sum is not vectorized without reassociation)
+inline double dot(const double* a, const double* b, size_t n) {
+    double acc[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    size_t x = 0;
+    for (; x + 8 <= n; x += 8)
+        for (int j = 0; j < 8; j++) acc[j] += a[x + j] * b[x + j];
+    double sum = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+    for (; x < n; x++) sum += a[x] * b[x];
+    return sum;
+}
+
+// The plain-loop C = alpha A B^T + beta C (rows of A against rows of B, both of length k): 4 x 4 blocks of dot products,
+// so each loaded element feeds 4 multiply-adds, with 2 partial sums per product (32 accumulators); the edges use dot
+inline void gemmNTLoops(int m, int n, int k, double alpha, const double* A, int lda,
+                        const double* B, int ldb, double beta, double* C, int ldc) {
+    const int m4 = m - m % 4, n4 = n - n % 4;
+    const size_t k2 = (size_t) k - (size_t) k % 2;
+    for (int i = 0; i < m4; i += 4) {
+        const double* a[4];
+        for (int r = 0; r < 4; ++r) a[r] = A + (size_t) (i + r) * lda;
+        for (int j = 0; j < n4; j += 4) {
+            const double* b[4];
+            for (int c = 0; c < 4; ++c) b[c] = B + (size_t) (j + c) * ldb;
+            double acc[4][4][2] = {};
+            for (size_t p = 0; p < k2; p += 2)
+                for (int r = 0; r < 4; ++r)
+                    for (int c = 0; c < 4; ++c)
+                        for (int h = 0; h < 2; ++h) acc[r][c][h] += a[r][p + h] * b[c][p + h];
+            for (int r = 0; r < 4; ++r)
+                for (int c = 0; c < 4; ++c) {
+                    double v = acc[r][c][0] + acc[r][c][1];
+                    if (k2 < (size_t) k) v += a[r][k2] * b[c][k2];
+                    double& out = C[(size_t) (i + r) * ldc + j + c];
+                    out = ((beta == 0.0) ? 0.0 : beta * out) + alpha * v;
+                }
+        }
+        for (int r = 0; r < 4; ++r)
+            for (int j = n4; j < n; ++j) {
+                double& out = C[(size_t) (i + r) * ldc + j];
+                out = ((beta == 0.0) ? 0.0 : beta * out) + alpha * dot(a[r], B + (size_t) j * ldb, (size_t) k);
+            }
+    }
+    for (int i = m4; i < m; ++i)
+        for (int j = 0; j < n; ++j) {
+            double& out = C[(size_t) i * ldc + j];
+            out = ((beta == 0.0) ? 0.0 : beta * out) + alpha * dot(A + (size_t) i * lda, B + (size_t) j * ldb, (size_t) k);
+        }
+}
+
+// Row-major C (m x n) = alpha op(A) op(B) + beta C. op(A) = A (m x k, row stride lda) or A^T (A stored k x m);
+// op(B) = B (k x n, row stride ldb) or B^T (B stored n x k). Returns at once when m or n is 0. Also used by
+// beagleCalculateEdgeHessian (BeagleCPUImpl.hpp).
+inline void gemm(bool transA, bool transB, int m, int n, int k, double alpha, const double* A, int lda,
                  const double* B, int ldb, double beta, double* C, int ldc) {
-#if defined(__APPLE__) && defined(BEAGLE_HAVE_ACCELERATE)
-    cblas_dgemm(CblasRowMajor, transA ? CblasTrans : CblasNoTrans, CblasNoTrans,
+    if (m <= 0 || n <= 0)
+        return;
+#if defined(BEAGLE_HAVE_BLAS)
+    cblas_dgemm(CblasRowMajor, transA ? CblasTrans : CblasNoTrans, transB ? CblasTrans : CblasNoTrans,
                 m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
 #else
+    if (transB && !transA) { // rows of A against rows of B
+        gemmNTLoops(m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
+        return;
+    }
     for (int i = 0; i < m; ++i) {
-        double* c = C + i * ldc;
+        double* c = C + (size_t) i * ldc;
         for (int j = 0; j < n; ++j) {
             c[j] = (beta == 0.0) ? 0.0 : beta * c[j];
         }
         for (int p = 0; p < k; ++p) {
-            const double a = alpha * (transA ? A[p * lda + i] : A[i * lda + p]);
+            const double a = alpha * (transA ? A[(size_t) p * lda + i] : A[(size_t) i * lda + p]);
             if (a != 0.0) {
-                const double* b = B + p * ldb;
-                for (int j = 0; j < n; ++j) {
-                    c[j] += a * b[j];
+                if (transB) {
+                    for (int j = 0; j < n; ++j) {
+                        c[j] += a * B[(size_t) j * ldb + p];
+                    }
+                } else {
+                    const double* b = B + (size_t) p * ldb;
+                    for (int j = 0; j < n; ++j) {
+                        c[j] += a * b[j];
+                    }
                 }
             }
         }
     }
+#endif
+}
+
+// Row-major C (m x n) = alpha op(A) B + beta C, op(A) = A (m x k, row stride lda) or A^T (A stored k x m)
+inline void gemm(bool transA, int m, int n, int k, double alpha, const double* A, int lda,
+                 const double* B, int ldb, double beta, double* C, int ldc) {
+    gemm(transA, false, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
+}
+
+// The lower triangle, diagonal included, of row-major C (n x n) += alpha A A^T, with A n x k (row stride lda).
+// The strict upper triangle is not touched.
+inline void syrkLower(int n, int k, double alpha, const double* A, int lda, double* C, int ldc) {
+    if (n <= 0 || k <= 0)
+        return;
+#if defined(BEAGLE_HAVE_BLAS)
+    cblas_dsyrk(CblasRowMajor, CblasLower, CblasNoTrans, n, k, alpha, A, lda, 1.0, C, ldc);
+#else
+    for (int i = 0; i < n; ++i) {
+        const double* a = A + (size_t) i * lda;
+        double* c = C + (size_t) i * ldc;
+        for (int j = 0; j <= i; ++j) {
+            c[j] += alpha * dot(a, A + (size_t) j * lda, (size_t) k);
+        }
+    }
+#endif
+}
+
+// Limit BLAS to `threads` threads on the calling thread, so that BLAS uses only the threads the BEAGLE instance has
+// and BEAGLE is not already using: 1 for work on several BEAGLE threads or on a single-threaded instance, the
+// instance's thread count when one thread does all the work. Returns the previous setting for blasThreadingRestore,
+// or -1 where there is nothing to change.
+//   - Accelerate (macOS 15 and later) and MKL (mkl_set_num_threads_local, whose previous value 0 means the global
+//     setting) keep the setting per thread. Accelerate has only single- and multi-threaded, so threads > 1 leaves it.
+//   - OpenBLAS has one setting for the process, so the threads inside a Begin are counted: the first sets
+//     min(threads, the count it found), a later one (BEAGLE work running concurrently) sets 1, and the last restores
+//     the count the first found.
+#if defined(BEAGLE_HAVE_OPENBLAS)
+struct OpenBlasThreading {
+    std::mutex m;
+    int inside = 0;  // threads between blasThreadsBegin and blasThreadingRestore
+    int saved = 1;   // OpenBLAS's thread count before the first of them
+};
+inline OpenBlasThreading& openBlasThreading() {
+    static OpenBlasThreading state;
+    return state;
+}
+#endif
+
+inline int blasThreadsBegin(int threads) {
+    threads = std::max(threads, 1);
+#if defined(BEAGLE_HAVE_BLAS_THREADING)
+    if (threads == 1) {
+        if (__builtin_available(macOS 15.0, iOS 18.0, *)) {
+            const int saved = (int) BLASGetThreading();
+            BLASSetThreading(BLAS_THREADING_SINGLE_THREADED);
+            return saved;
+        }
+    }
+#elif defined(BEAGLE_HAVE_MKL)
+    return mkl_set_num_threads_local(threads);
+#elif defined(BEAGLE_HAVE_OPENBLAS)
+    OpenBlasThreading& state = openBlasThreading();
+    std::lock_guard<std::mutex> lock(state.m);
+    if (state.inside++ == 0) {
+        state.saved = openblas_get_num_threads();
+        const int use = std::min(threads, state.saved);
+        if (use != state.saved)
+            openblas_set_num_threads(use);
+    } else if (openblas_get_num_threads() > 1) {
+        openblas_set_num_threads(1);
+    }
+    return 0;
+#endif
+    (void) threads;
+    return -1;
+}
+
+inline int blasSingleThreadedBegin() {
+    return blasThreadsBegin(1);
+}
+
+inline void blasThreadingRestore(int saved) {
+#if defined(BEAGLE_HAVE_BLAS_THREADING)
+    if (saved >= 0) {
+        if (__builtin_available(macOS 15.0, iOS 18.0, *)) {
+            BLASSetThreading((enum BLAS_THREADING) saved);
+        }
+    }
+#elif defined(BEAGLE_HAVE_MKL)
+    if (saved >= 0)
+        mkl_set_num_threads_local(saved);
+#elif defined(BEAGLE_HAVE_OPENBLAS)
+    if (saved < 0)
+        return;
+    OpenBlasThreading& state = openBlasThreading();
+    std::lock_guard<std::mutex> lock(state.m);
+    if (--state.inside == 0 && openblas_get_num_threads() != state.saved)
+        openblas_set_num_threads(state.saved);
+#else
+    (void) saved;
 #endif
 }
 

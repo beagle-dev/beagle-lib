@@ -20,6 +20,7 @@
 #endif
     extern "C" {
 #endif
+#ifndef FW_HESSIAN_ONLY // the OpenCL Hessian program (GPUInterface::BuildHessianProgram) has only kernelsAll.cu's Hessian kernels
 
 ///////////////////////////////////////////////////////////////////////////////
 // kernel macros CPU
@@ -1237,7 +1238,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsAutoScale(KW_GLOBAL_VAR REAL* partia
                                                              KW_GLOBAL_VAR REAL* partials3,
                                                              KW_GLOBAL_VAR REAL* matrices1,
                                                              KW_GLOBAL_VAR REAL* matrices2,
-                                                             KW_GLOBAL_VAR signed char* scalingFactors,
+                                                             KW_GLOBAL_VAR AUTO_SCALE_EXPONENT* scalingFactors,
                                                              int totalPatterns) {
     REAL sum1 = 0;
     REAL sum2 = 0;
@@ -1437,6 +1438,8 @@ KW_GLOBAL_KERNEL void kernelIntegrateLikelihoodsAutoScaling(KW_GLOBAL_VAR REAL* 
 #ifdef CUDA_FUSED
     #include "kernelsFused.cu"
 #endif // CUDA_FUSED
+
+#endif // FW_HESSIAN_ONLY
 
 #ifdef CUDA
 } // extern "C"

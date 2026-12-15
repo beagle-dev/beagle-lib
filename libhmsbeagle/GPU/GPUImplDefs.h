@@ -94,6 +94,9 @@ enum BeagleDeviceImplementationCodes {
     #define SCALING_EXPONENT_THRESHOLD 200 // TODO: find optimal value for SCALING_EXPONENT_THRESHOLD
     #define SCALING_THRESHOLD_LOWER 6.22301528e-61 // TODO: find optimal value for SCALING_THRESHOLD
     #define SCALING_THRESHOLD_UPPER 1.60693804e60 // TODO: find optimal value for SCALING_THRESHOLD
+    // AUTO scaling's stored exponents (one per pattern and category): a row is rescaled only past
+    // SCALING_EXPONENT_THRESHOLD, so its exponent is at least 200 in magnitude and needs 16 bits (as on the CPU)
+    #define AUTO_SCALE_EXPONENT short
     #define BASTA_ANCHOR_TRIGGER ((REAL) 700.0)
     #define BASTA_ANCHOR_RELEASE ((REAL) 560.0)
 #else
@@ -105,6 +108,7 @@ enum BeagleDeviceImplementationCodes {
     #define SCALING_EXPONENT_THRESHOLD 20 // TODO: find optimal value for SCALING_EXPONENT_THRESHOLD
     #define SCALING_THRESHOLD_LOWER 9.53674316e-7 // TODO: find optimal value for SCALING_THRESHOLD
     #define SCALING_THRESHOLD_UPPER 1048576 // TODO: find optimal value for SCALING_THRESHOLD
+    #define AUTO_SCALE_EXPONENT signed char // AUTO scaling's stored exponents, within -149..128
     #define BASTA_ANCHOR_TRIGGER ((REAL) 80.0)
     #define BASTA_ANCHOR_RELEASE ((REAL) 64.0)
 #endif
@@ -272,6 +276,13 @@ enum BeagleDeviceImplementationCodes {
     static inline __attribute__((device)) double ldexp(double x, int e) { return __builtin_ldexp(x, e); }
     static inline __attribute__((device)) float  fabs(float x) { return __builtin_fabsf(x); }
     static inline __attribute__((device)) double fabs(double x) { return __builtin_fabs(x); }
+    // the edge Hessian's (kernelsAll.cu): size_t, the classification functions, and int min and max
+    typedef __SIZE_TYPE__ size_t;
+    static inline __attribute__((device)) int    isnan(double x) { return __builtin_isnan(x); }
+    static inline __attribute__((device)) int    isinf(double x) { return __builtin_isinf(x); }
+    static inline __attribute__((device)) int    min(int a, int b) { return a < b ? a : b; }
+    static inline __attribute__((device)) int    max(int a, int b) { return a > b ? a : b; }
+    static inline __attribute__((device)) double fmax(double x, double y) { return __builtin_fmax(x, y); }
     // OpenCL's sincos(x, &cos), which returns the sine: SPECTRAL_SINCOS's non-CUDA form
     static inline __attribute__((device)) float  sincos(float x, float* c) { *c = __ocml_cos_f32(x); return __ocml_sin_f32(x); }
     static inline __attribute__((device)) double sincos(double x, double* c) { *c = __ocml_cos_f64(x); return __ocml_sin_f64(x); }
@@ -899,6 +910,32 @@ enum BeagleDeviceImplementationCodes {
                                                     to[m] = (toType) from[m]; \
                                                 } \
                                             }
+
+// The edge Hessian's records (BeagleGPUImpl::calcEdgeHessianDevice writes them, kernelsAll.cu reads them): uint fields
+#define HESSIAN_BLOCK 128          // threads of the row and reduction kernels
+#define HESSIAN_TILE  16           // the tile edge of Gemm and Outer
+#define HESSIAN_ROOT  0xFFFFFFFFu  // a node record's slot at the root
+#define HESSIAN_BREC  5   // per slot: post pool slot (states slot if compact), compact, pre slot, P offset, Q offset
+#define HESSIAN_NREC  6   // per node: k slot (HESSIAN_ROOT at the root), c1, c2, q slot, post slot of k, AUTO scale
+                          // buffer of k (HESSIAN_NONE: none)
+#define HESSIAN_NONE  0xFFFFFFFFu
+#define HESSIAN_HREC  10  // per half-step (k, c): first walker (a running count), lo = begin(c), c, child1 of c,
+                          // node of c, node of k, side of c in k (0 or 1), other child, k slot (HESSIAN_ROOT at the
+                          // root), P_c offset
+#define HESSIAN_GREC  5   // per Gemm tile: i0, ni, j0, nj, node k
+#define HESSIAN_NV    7   // vectors per node: f1, f2, w, eta1, eta2, xi1, xi2 (kernelsAll.cu)
+#define HESSIAN_CHAIN_WALKERS 8  // walkers per block of the chained walk (kernelHessianChain4, kernelHessianChainX)
+#define HESSIAN_CHAINX_WIDE_BLOCK 64 // threads of kernelHessianChainX at 48 padded states (HESSIAN_BLOCK below)
+#define HESSIAN_SREC  10  // per step of a chain segment: c, node of c, child1 of c, P_c offset, node of k = parent(c),
+                          // side of c in k, other child of k, k slot (HESSIAN_ROOT at the root), then the first light
+                          // walker and the light walker count (0: none; the heavy step of a light-wide k only)
+#define HESSIAN_TSTART 6  // the chain tile record's field of its first walker's first step
+#define HESSIAN_TREC  (HESSIAN_TSTART + HESSIAN_CHAIN_WALKERS) // per chain tile: first step record, deepest start,
+                          // first walker, walker count, its first row of the launch's split table, its index in the
+                          // launch's light table (HESSIAN_NONE: no light sides), then each walker's first step (index
+                          // into the segment, counted from its top)
+#define HESSIAN_LIGHT 8   // light sides: a wide node whose smaller child has at most this many walkers
+#define HESSIAN_CHAIN_TABLE_BYTES ((size_t) 256 << 20) // the chained walk's split tables, at most
 
 typedef struct Dim3Int Dim3Int;
 

@@ -351,6 +351,9 @@ private:
                                                   int partitionCount,
                                                   double* outSumLogLikelihoodByPartition);
 
+    // beagleCalculateEdgeHessian's slot passes in SSE2 / NEON (BeagleCPU4StateSSEImpl.hpp)
+    virtual void calcHessianSlots(const HessianSlotPass& p);
+
 };
 
 

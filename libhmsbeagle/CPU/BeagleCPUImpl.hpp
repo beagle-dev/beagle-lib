@@ -72,6 +72,7 @@
 #include <cfloat>
 #include <algorithm>
 #include <climits>
+#include <limits>
 #include <cstdint>
 #include <chrono>
 
@@ -238,11 +239,42 @@ BeagleCPUImpl<BEAGLE_CPU_GENERIC>::~BeagleCPUImpl() {
     delete gEigenDecomposition;
 
     stopThreads();
+    stopHessianThreads();
 
     // allocated also when auto-partitioning ends up disabled
     free(gAutoPartitionOperations);
     free(gAutoPartitionIndices);
     free(gAutoPartitionOutSumLogLikelihoods);
+}
+
+BEAGLE_CPU_TEMPLATE
+typename BeagleCPUImpl<BEAGLE_CPU_GENERIC>::threadData* BeagleCPUImpl<BEAGLE_CPU_GENERIC>::hessianThreads(int threads) {
+    if (kHessianThreadCount != threads) {
+        stopHessianThreads();
+        gHessianThreads = new threadData[threads];
+        kHessianThreadCount = threads;
+        for (int i = 0; i < threads; i++)
+            gHessianThreads[i].t = std::thread(&BeagleCPUImpl<BEAGLE_CPU_GENERIC>::threadWaiting, this,
+                                               &gHessianThreads[i]);
+    }
+    return gHessianThreads;
+}
+
+BEAGLE_CPU_TEMPLATE
+void BeagleCPUImpl<BEAGLE_CPU_GENERIC>::stopHessianThreads() {
+    if (gHessianThreads == nullptr)
+        return;
+    for (int i = 0; i < kHessianThreadCount; i++) {
+        threadData* td = &gHessianThreads[i];
+        std::unique_lock<std::mutex> l(td->m);
+        td->stop = true;
+        td->cv.notify_one();
+    }
+    for (int i = 0; i < kHessianThreadCount; i++)
+        gHessianThreads[i].t.join();
+    delete[] gHessianThreads;
+    gHessianThreads = nullptr;
+    kHessianThreadCount = 0;
 }
 
 BEAGLE_CPU_TEMPLATE
@@ -654,6 +686,9 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::setCPUThreadCount(int threadCount) {
 
     if (threadCount < 1)
         return BEAGLE_ERROR_OUT_OF_RANGE;
+
+    // the Hessian takes all of these threads, whatever the pattern count (its pool restarts on its next call)
+    kRequestedThreadCount = (kFlags & BEAGLE_FLAG_THREADING_CPP) ? threadCount : 1;
 
     // the previous pool and auto-partition buffers; setPatternPartitions starts a new pool
     stopThreads();
@@ -3837,6 +3872,820 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calculateCrossProducts(const int *postBuf
             outSumSquaredDerivatives);
 }
 
+/*
+ * beagleCalculateEdgeHessian on the dense CPU implementations: the Hessian of log L with respect to every branch
+ * length, from the stored post-order partials p_k, BOTTOM pre-order partials q_k, transition matrices P_k and
+ * differential matrices Q_k, in one extra post-order sweep.
+ *
+ * Per pattern and rate category, with z_c = P_c p_c, u_c = Q_c p_c, s_k = Q_k^T q_k and l_k = <p_k, q_k>
+ * (<.,.> sums over states and over categories with the category weights):
+ *   - the derivative vectors zdot_{c,i} = d z_c / d tau_i for i in the subtree of c are seeded at c as P_c u_c and
+ *     lifted through every later branch: pdot_{k,i} = rho_k zdot_{c1,i} o z_c2, then zdot_{k,i} = P_k pdot_{k,i};
+ *   - case 2, i under child c1 and j under child c2 of k:  sum_s omega_s <zdot_{c1,i} o zdot_{c2,j}, q_k> / l'_k;
+ *   - case 1, k a strict ancestor of i:                     sum_s omega_s <pdot_{k,i}, s_k> / l_k;
+ *   - diagonal:  sum_s omega_s <u_i, s_i> / l_i;   gradient g_i = <u_i, q_i> / l_i;
+ *   - H = A + A^T + diag - sum_s omega_s g g^T.
+ * The stored partials may be rescaled (any scaling mode). rho_k = l_k / l'_k, with l'_k = <z_c1 o z_c2, q_k>, is
+ * the inverse of node k's own post-order scale factor, so no scale buffer is read, and every ratio takes its
+ * numerator and denominator from the same node, so post- and pre-order rescaling cancel.
+ *
+ * Patterns go in blocks of B (at most 64, with the m x K x B x S zdot matrix within a scratch
+ * budget of 64 MiB per job, or BEAGLE_HESSIAN_SCRATCH_BYTES). Per block, the lifts and case 2 are GEMMs, case 1 a
+ * GEMV and the outer product a SYRK (adjoint_batched::gemm and syrkLower, Accelerate on macOS). The per-slot work
+ * of a pass over a subtree (the lift, the thin case 2, pdot and case 1) goes through calcHessianSlots, which the
+ * 4-state class overrides with P_c in registers and every pattern row read and written once, and the SSE classes
+ * with SSE2 / NEON (the generic-state SSE class keeps the BLAS lift when the build has a BLAS).
+ *
+ * With CPU threads (setCPUThreadCount under THREADING_CPP, whatever the pattern count: unlike the partials, the work
+ * per pattern grows with m^2), the Hessian runs on its own pool of that many threads (hessianThreads). The patterns
+ * are split into J contiguous jobs, each with its own m x m accumulator, which it zeroes itself:
+ * J = min(threads, patterns / 16, accumulator budget / 8 m^2), with a budget
+ * of 1 GiB (or BEAGLE_HESSIAN_ACCUMULATOR_BYTES). The jobs are summed in order, so a given J is reproducible. The
+ * threads the jobs leave become slot workers: each job gets W = threads / J workers (itself and W - 1 pool threads of
+ * its own), and a node's passes over its descendant slots (the lifts, case 2 and pdot / case 1) are split over them
+ * when each part has at least 2^18 flops (or BEAGLE_HESSIAN_SLOT_FLOPS). The parts write disjoint slots of zdot and
+ * disjoint entries of A, so the result does not depend on W beyond the GEMM row tiling. Every job and worker runs its
+ * BLAS single-threaded (Accelerate on macOS 15 and later), since they already fill the cores. After the jobs, their
+ * sum, H in 64 x 64 tiles and its scatter into branch order are split over the pool too.
+ */
+
+// in BeagleCPUAdjointBatched.hpp, included at the end of this file
+namespace adjoint_batched {
+inline void gemm(bool transA, bool transB, int m, int n, int k, double alpha, const double* A, int lda,
+                 const double* B, int ldb, double beta, double* C, int ldc);
+inline void syrkLower(int n, int k, double alpha, const double* A, int lda, double* C, int ldc);
+inline double dot(const double* a, const double* b, size_t n);
+inline int blasThreadsBegin(int threads);
+inline int blasSingleThreadedBegin();
+inline void blasThreadingRestore(int saved);
+}
+
+// C (rows x NS, row stride NS) = In (rows x NS, row stride ldi) times Mt (NS x NS, contiguous), unrolled at compile
+// time; C may be In (each row is read before it is written)
+template <int NS>
+inline void hessianTimesFixed(int rows, const double* In, int ldi, const double* Mt, double* C) {
+    for (int r = 0; r < rows; r++) {
+        const double* in = In + (size_t) r * ldi;
+        double o[NS];
+        for (int a = 0; a < NS; a++) o[a] = in[0] * Mt[a];
+        for (int b = 1; b < NS; b++)
+            for (int a = 0; a < NS; a++) o[a] += in[b] * Mt[b * NS + a];
+        double* out = C + (size_t) r * NS;
+        for (int a = 0; a < NS; a++) out[a] = o[a];
+    }
+}
+
+// z = z o f in place, returning <z o f, w> (8 partial sums, as adjoint_batched::dot)
+inline double hessianScaleDot(double* BEAGLE_RESTRICT z, const double* BEAGLE_RESTRICT f,
+                              const double* BEAGLE_RESTRICT w, size_t n) {
+    double acc[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    size_t x = 0;
+    for (; x + 8 <= n; x += 8)
+        for (int j = 0; j < 8; j++) {
+            const double v = z[x + j] * f[x + j];
+            z[x + j] = v;
+            acc[j] += v * w[x + j];
+        }
+    double sum = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+    for (; x < n; x++) {
+        const double v = z[x] * f[x];
+        z[x] = v;
+        sum += v * w[x];
+    }
+    return sum;
+}
+
+// for the calcHessianSlots overrides: runs Kernel<LIFT, NX, PDOT>::run(p, s0, s1) on the lifted slots, then on
+// the rest without the lift (LIFT and PDOT, the pdot / case 1, fixed at compile time, as is NX)
+template <template <bool, int, bool> class Kernel>
+inline void hessianSlotsDispatch(const HessianSlotPass& p) {
+    auto run = [&p](bool lift, int s0, int s1) {
+        if (s0 >= s1) return;
+        const bool pdot = p.f != nullptr;
+        const int code = (lift ? 10 : 0) + (pdot ? 5 : 0) + p.nX;
+        switch (code) {
+#define BEAGLE_HESSIAN_SLOTS_CASE(L, D, N) case (L ? 10 : 0) + (D ? 5 : 0) + N: Kernel<L, N, D>::run(p, s0, s1); break;
+            BEAGLE_HESSIAN_SLOTS_CASE(true, true, 0)  BEAGLE_HESSIAN_SLOTS_CASE(true, true, 1)
+            BEAGLE_HESSIAN_SLOTS_CASE(true, true, 2)  BEAGLE_HESSIAN_SLOTS_CASE(true, true, 3)
+            BEAGLE_HESSIAN_SLOTS_CASE(true, true, 4)  BEAGLE_HESSIAN_SLOTS_CASE(true, false, 0)
+            BEAGLE_HESSIAN_SLOTS_CASE(true, false, 1) BEAGLE_HESSIAN_SLOTS_CASE(true, false, 2)
+            BEAGLE_HESSIAN_SLOTS_CASE(true, false, 3) BEAGLE_HESSIAN_SLOTS_CASE(true, false, 4)
+            BEAGLE_HESSIAN_SLOTS_CASE(false, true, 0)  BEAGLE_HESSIAN_SLOTS_CASE(false, true, 1)
+            BEAGLE_HESSIAN_SLOTS_CASE(false, true, 2)  BEAGLE_HESSIAN_SLOTS_CASE(false, true, 3)
+            BEAGLE_HESSIAN_SLOTS_CASE(false, true, 4)  BEAGLE_HESSIAN_SLOTS_CASE(false, false, 1)
+            BEAGLE_HESSIAN_SLOTS_CASE(false, false, 2) BEAGLE_HESSIAN_SLOTS_CASE(false, false, 3)
+            BEAGLE_HESSIAN_SLOTS_CASE(false, false, 4)
+#undef BEAGLE_HESSIAN_SLOTS_CASE
+            default: break; // nothing to do
+        }
+    };
+    run(true, 0, p.lifted);
+    run(false, p.lifted, p.n);
+}
+
+BEAGLE_CPU_TEMPLATE
+int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calculateEdgeHessian(const int* postBufferIndices,
+                                                             const int* preBufferIndices,
+                                                             const int* derivativeMatrixIndices,
+                                                             const int* categoryWeightsIndices,
+                                                             int count,
+                                                             const BeagleOperation* preOrderOperations,
+                                                             int operationCount,
+                                                             double* outSumDerivatives,
+                                                             double* outHessian) {
+    if (denseMatricesOnDemand())
+        return BEAGLE_ERROR_NO_IMPLEMENTATION;
+    if (postBufferIndices == NULL || preBufferIndices == NULL || derivativeMatrixIndices == NULL ||
+        categoryWeightsIndices == NULL || preOrderOperations == NULL || outHessian == NULL)
+        return BEAGLE_ERROR_GENERAL;
+    if (count < 1 || operationCount != count)
+        return BEAGLE_ERROR_OUT_OF_RANGE;
+    const int weightsIndex = categoryWeightsIndices[0];
+    if (weightsIndex < 0 || weightsIndex >= kEigenDecompCount || gCategoryWeights[weightsIndex] == NULL)
+        return BEAGLE_ERROR_OUT_OF_RANGE;
+
+    HessianTopology t;
+    const HessianInstanceView policy(this);
+    const int rc = buildHessianTopology(policy, postBufferIndices, preBufferIndices, derivativeMatrixIndices, count,
+                                        preOrderOperations, t);
+    if (rc != BEAGLE_SUCCESS)
+        return rc;
+
+    std::vector<double> categoryWeights(kCategoryCount);
+    for (int c = 0; c < kCategoryCount; c++)
+        categoryWeights[c] = (double) gCategoryWeights[weightsIndex][c];
+
+    return calcEdgeHessian(t, categoryWeights.data(), outSumDerivatives, outHessian);
+}
+
+BEAGLE_CPU_TEMPLATE
+int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessian(const HessianTopology& t,
+                                                        const double* catW,
+                                                        double* outSumDerivatives,
+                                                        double* outHessian) {
+    const int m = t.m, S = kStateCount, K = kCategoryCount;
+
+    // budgets: scratch per job (the zdot matrix G holds m K B S doubles), and all jobs' m x m accumulators together
+    auto bytesFromEnv = [](const char* name, size_t fallback) {
+        const char* env = getenv(name);
+        const unsigned long long v = env ? strtoull(env, NULL, 10) : 0;
+        return v > 0 ? (size_t) v : fallback;
+    };
+    const size_t budget = bytesFromEnv("BEAGLE_HESSIAN_SCRATCH_BYTES", (size_t) 64 << 20);
+    const size_t accumulatorBudget = bytesFromEnv("BEAGLE_HESSIAN_ACCUMULATOR_BYTES", (size_t) 1 << 30);
+    // the least work (flops) per worker for a node's slots to be split over a job's workers
+    const size_t slotFlops = bytesFromEnv("BEAGLE_HESSIAN_SLOT_FLOPS", (size_t) 1 << 18);
+
+    // jobs: one per pool thread when the patterns are auto-partitioned, capped by the accumulator budget; each takes
+    // a contiguous range of the patterns, and the jobs are reduced in order (reproducible for a given job count).
+    // The threads the jobs leave go to slot workers: each job has W - 1 helper threads of its own, which take parts of
+    // a node's slots (the descendant branches) when a node has enough work
+    // The threads are setCPUThreadCount's, on the Hessian's own pool (hessianThreads): unlike the partials, with no
+    // least pattern count, since the work per pattern grows with m^2
+    int J = 1, W = 1;
+    const int threads = kRequestedThreadCount;
+    const bool threaded = threads > 1;
+    if (threaded && kPatternCount > 1) {
+        const size_t accumulatorBytes = sizeof(double) * (size_t) m * m;
+        // at least 16 patterns per job: fewer leave the GEMMs thin and cost an m x m reduction each
+        J = (int) std::min<size_t>({(size_t) threads, (size_t) std::max(1, kPatternCount / 16),
+                                    std::max<size_t>(1, accumulatorBudget / accumulatorBytes)});
+    }
+    if (threaded && m > 1)
+        W = std::min(threads / J, m); // J = 1 runs on the calling thread, so its helpers are pool threads 0..W-2
+
+    // everything is allocated here, before any job starts: std::bad_alloc becomes BEAGLE_ERROR_OUT_OF_MEMORY with
+    // the outputs untouched
+    std::vector<HessianJob> jobs(J);
+    const size_t perPattern = sizeof(double) * (size_t) m * K * S;
+    for (int j = 0; j < J; j++) {
+        HessianJob& job = jobs[j];
+        job.first = (int) (((long long) kPatternCount * j) / J);
+        job.count = (int) (((long long) kPatternCount * (j + 1)) / J) - job.first;
+        job.B = (int) std::max<size_t>(1, std::min<size_t>({budget / perPattern, (size_t) 64,
+                                                            (size_t) std::max(job.count, 1)}));
+        const size_t V = (size_t) K * job.B * S;
+        // at least 4 slots (the thin case 2 keeps up to 4 there), at most m; the W workers' tiles share a quarter of
+        // the budget
+        job.TX = (int) std::min<size_t>(std::max<size_t>(4, budget / 4 / W / (sizeof(double) * V)), (size_t) m);
+        job.A.reset(new double[(size_t) m * m]); job.D.assign(m, 0.0); job.grad.assign(m, 0.0);
+        job.G.resize((size_t) m * V);
+        for (std::vector<double>* v : {&job.z1, &job.z2, &job.u, &job.pz, &job.sv, &job.w, &job.f1, &job.f2})
+            v->resize(V);
+        // T: the slots of one pass over a subtree (lift, thin case 2, pdot / case 1 while the slots are in cache; the
+        // lift GEMMs for S > 4 run through Lt): the X tile size, a quarter of the budget
+        job.T = job.TX;
+        job.workers.resize(W);
+        for (HessianWorker& worker : job.workers) {
+            worker.X.resize((size_t) job.TX * V);
+            worker.Lt.resize((size_t) job.T * job.B * S);
+            worker.Pd.resize((size_t) S * S);
+            worker.acc.resize((size_t) 5 * job.T);
+        }
+        job.helperBase = (J == 1) ? 0 : j * W + 1;
+        job.slotFlops = slotFlops;
+        job.Pd.resize((size_t) S * S); job.Qd.resize((size_t) S * S);
+        job.pb.resize((size_t) job.B * S); job.qb.resize((size_t) job.B * S);
+        job.g.resize((size_t) m * job.B); job.gs.resize((size_t) m * job.B);
+        for (std::vector<double>* v : {&job.lPrime, &job.lk, &job.rho, &job.omega})
+            v->resize(job.B);
+    }
+
+    threadData* pool = threaded ? hessianThreads(threads) : nullptr;
+    if (J == 1) {
+        // BLAS gets the instance's threads that the job leaves: one with helpers (the workers fill the cores, and
+        // each runs its BLAS single-threaded), else all of them (one on a single-threaded instance)
+        const int blasThreading = adjoint_batched::blasThreadsBegin((W > 1) ? 1 : blasThreadsOfInstance());
+        jobs[0].returnCode = calcEdgeHessianRange(t, catW, jobs[0]);
+        adjoint_batched::blasThreadingRestore(blasThreading);
+    } else {
+        std::vector<std::future<void>> done;
+        done.reserve(J);
+        for (int j = 0; j < J; j++) {
+            HessianJob* job = &jobs[j];
+            std::packaged_task<void()> task([this, &t, catW, job]() {
+                const int blasThreading = adjoint_batched::blasSingleThreadedBegin(); // J jobs fill the cores
+                job->returnCode = calcEdgeHessianRange(t, catW, *job);
+                adjoint_batched::blasThreadingRestore(blasThreading);
+            });
+            done.push_back(task.get_future());
+            threadData* td = &pool[j * W]; // its helpers are the next W - 1 pool threads
+            std::unique_lock<std::mutex> lock(td->m);
+            td->jobs.push(std::move(task));
+            lock.unlock();
+            td->cv.notify_one();
+        }
+        for (std::future<void>& d : done)
+            d.wait();
+    }
+
+    bool floatingPoint = false;
+    for (int j = 0; j < J; j++) {
+        if (jobs[j].returnCode != BEAGLE_SUCCESS)
+            return jobs[j].returnCode;
+        floatingPoint |= jobs[j].floatingPoint;
+    }
+
+    // the m x m work after the jobs, in P parts over the pool threads (part 0 on this thread): part p runs f(p)
+    const int P = threaded ? std::max(1, std::min(threads, m / 64)) : 1;
+    auto inParts = [&](const std::function<void(int)>& f) {
+        std::vector<std::future<void>> done;
+        done.reserve(P - 1);
+        for (int p = 1; p < P; p++) {
+            std::packaged_task<void()> task([&f, p]() { f(p); });
+            done.push_back(task.get_future());
+            threadData* td = &pool[p - 1];
+            std::unique_lock<std::mutex> lock(td->m);
+            td->jobs.push(std::move(task));
+            lock.unlock();
+            td->cv.notify_one();
+        }
+        f(0);
+        for (std::future<void>& d : done)
+            d.wait();
+    };
+    auto rowsOf = [m, P](int p, int& r0, int& r1) {
+        r0 = (int) (((long long) m * p) / P);
+        r1 = (int) (((long long) m * (p + 1)) / P);
+    };
+
+    // the jobs' sums into job 0's, in job order (the rows split over the parts)
+    double* A = jobs[0].A.get();
+    std::vector<double>& D = jobs[0].D;
+    std::vector<double>& grad = jobs[0].grad;
+    if (J > 1) {
+        inParts([&](int p) {
+            int r0, r1;
+            rowsOf(p, r0, r1);
+            for (int j = 1; j < J; j++) {
+                const double* Aj = jobs[j].A.get();
+                for (size_t x = (size_t) r0 * m; x < (size_t) r1 * m; x++) A[x] += Aj[x];
+            }
+        });
+        for (int j = 1; j < J; j++) {
+            for (int x = 0; x < m; x++) { D[x] += jobs[j].D[x]; grad[x] += jobs[j].grad[x]; }
+            jobs[j].A.reset();
+        }
+    }
+
+    // H in slot order, in place: H[i][j] = H[j][i] = A[i][j] - A[j][i] (i < j: the case sums minus the outer product),
+    // H[i][i] = D[i] - A[i][i]. In tiles of 64 x 64, so that A[j][i] is not read down a column; the parts take the
+    // tile rows in turn (row I has the tiles I, I + 1, ...)
+    const int TB = 64, nb = (m + TB - 1) / TB;
+    inParts([&](int p) {
+        for (int I = p; I < nb; I += P) {
+            const int x0 = I * TB, x1 = std::min(m, x0 + TB);
+            for (int x = x0; x < x1; x++) {
+                double* ax = A + (size_t) x * m;
+                ax[x] = D[x] - ax[x];
+                for (int y = x + 1; y < x1; y++) {
+                    const double v = ax[y] - A[(size_t) y * m + x];
+                    ax[y] = v;
+                    A[(size_t) y * m + x] = v;
+                }
+            }
+            for (int y0 = x1; y0 < m; y0 += TB) {
+                const int y1 = std::min(m, y0 + TB);
+                for (int x = x0; x < x1; x++) {
+                    double* ax = A + (size_t) x * m;
+                    for (int y = y0; y < y1; y++) {
+                        const double v = ax[y] - A[(size_t) y * m + x];
+                        ax[y] = v;
+                        A[(size_t) y * m + x] = v;
+                    }
+                }
+            }
+        }
+    });
+
+    // out in branch order, row by row (each row of H scattered within one row of out), with the finiteness check
+    const int* branchOf = t.branch.data();
+    std::vector<char> nonFinite(P, 0);
+    inParts([&](int p) {
+        int r0, r1;
+        rowsOf(p, r0, r1);
+        bool bad = false;
+        for (int x = r0; x < r1; x++) {
+            const double* hx = A + (size_t) x * m;
+            double* out = outHessian + (size_t) branchOf[x] * m;
+            for (int y = 0; y < m; y++) {
+                out[branchOf[y]] = hx[y];
+                bad |= !std::isfinite(hx[y]);
+            }
+        }
+        nonFinite[p] = bad;
+    });
+    for (int p = 0; p < P; p++)
+        if (nonFinite[p]) floatingPoint = true;
+    if (outSumDerivatives != NULL)
+        for (int x = 0; x < m; x++) {
+            outSumDerivatives[branchOf[x]] = grad[x];
+            if (!std::isfinite(grad[x])) floatingPoint = true;
+        }
+    return floatingPoint ? BEAGLE_ERROR_FLOATING_POINT : BEAGLE_SUCCESS;
+}
+
+BEAGLE_CPU_TEMPLATE
+int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeHessianRange(const HessianTopology& t,
+                                                             const double* catW,
+                                                             HessianJob& job) {
+    const int m = t.m, S = kStateCount, K = kCategoryCount;
+    const int SP = kPartialsPaddedStateCount, ST = kTransPaddedStateCount;
+    const size_t PP = (size_t) kPaddedPatternCount;
+    const double minNormal = (double) std::numeric_limits<REALTYPE>::min();
+    const double residualTolerance = (sizeof(REALTYPE) == sizeof(double)) ? 1e-8 : 1e-4;
+    const int B = job.B, TX = job.TX, T = job.T;
+
+    // accumulators: A holds case 1 and case 2 above the diagonal ([i][j], i < j) and sum omega g g^T on and below it.
+    // G: zdot (or pdot) of every slot, element (cat, slot, l, a) at ((cat m + slot) Bk + l) S + a, for pattern
+    // first + s0 + l of the block; X: the weighted case-2 copy of TX slots (also the lift's temporary). Per-node
+    // vectors: element (cat, l, a) at (cat Bk + l) S + a; Pd: P_c of each category as doubles
+    double* A = job.A.get();
+    std::vector<double>& D = job.D;
+    std::vector<double>& grad = job.grad;
+    std::vector<double>& G = job.G;
+    std::vector<double>& z1 = job.z1;
+    std::vector<double>& z2 = job.z2;
+    std::vector<double>& u = job.u;
+    std::vector<double>& pz = job.pz;
+    std::vector<double>& sv = job.sv;
+    std::vector<double>& w = job.w;
+    std::vector<double>& f1 = job.f1;
+    std::vector<double>& f2 = job.f2;
+    std::vector<double>& Pd = job.Pd;
+    std::vector<double>& Qd = job.Qd;
+    std::vector<double>& pb = job.pb;
+    std::vector<double>& qb = job.qb;
+    std::vector<double>& g = job.g;
+    std::vector<double>& gs = job.gs;
+    std::vector<double>& lPrime = job.lPrime;
+    std::vector<double>& lk = job.lk;
+    std::vector<double>& rho = job.rho;
+    std::vector<double>& omega = job.omega;
+    bool& floatingPoint = job.floatingPoint;
+
+    auto bad = [minNormal](double x) { return !(x >= minNormal) || !std::isfinite(x); };
+    auto partial = [&](int buffer, int c, int s) { return gPartials[buffer] + ((size_t) c * PP + s) * SP; };
+    auto matrix = [&](int index, int c) { return gTransitionMatrices[index] + (size_t) c * kMatrixSize; };
+
+    // S x S products of Bk-pattern blocks: unrolled loops for S <= 4, where a BLAS call costs more than the work
+    const bool smallS = S <= 4;
+    const bool isDouble = std::is_same<REALTYPE, double>::value;
+    // one category's matrix as doubles: the stored one (row stride ST) on double instances, else a copy into tmp
+    auto matrixD = [&](int index, int cat, double* tmp, int& ld) -> const double* {
+        const REALTYPE* M = matrix(index, cat);
+        if (isDouble) { ld = ST; return reinterpret_cast<const double*>(M); }
+        for (int a = 0; a < S; a++)
+            for (int b = 0; b < S; b++) tmp[a * S + b] = (double) M[a * ST + b];
+        ld = S;
+        return tmp;
+    };
+    // C (rows x S, row stride S) = In (rows x S, row stride ldi) times M^T (transM) or M, with M S x S (row stride
+    // ldm). C may be In (in place) only when smallS
+    auto times = [&](int rows, const double* In, int ldi, const double* M, int ldm, bool transM, double* C) {
+        if (rows <= 0)
+            return;
+        if (!smallS) {
+            adjoint_batched::gemm(false, transM, rows, S, S, 1.0, In, ldi, M, ldm, 0.0, C, S);
+            return;
+        }
+        double Mt[16]; // out[a] = sum_b in[b] Mt[b][a], with Mt = M^T (transM) or M
+        for (int b = 0; b < S; b++)
+            for (int a = 0; a < S; a++) Mt[b * S + a] = transM ? M[a * ldm + b] : M[b * ldm + a];
+        switch (S) {
+            case 1: hessianTimesFixed<1>(rows, In, ldi, Mt, C); break;
+            case 2: hessianTimesFixed<2>(rows, In, ldi, Mt, C); break;
+            case 3: hessianTimesFixed<3>(rows, In, ldi, Mt, C); break;
+            default: hessianTimesFixed<4>(rows, In, ldi, Mt, C); break;
+        }
+    };
+
+    // the slots [a, b) of one pass, split over the job's workers when each part has at least slotFlops of work
+    // (flopsPerSlot each): part w runs f(lo, hi, w), part 0 on this thread and the others on the job's helper threads.
+    // The parts write disjoint slots of G and disjoint entries of A, and each uses only its worker's scratch
+    const int W = (int) job.workers.size();
+    auto forSlots = [&](int a, int b, size_t flopsPerSlot, const std::function<void(int, int, int)>& f) {
+        const int n = b - a;
+        if (n <= 0)
+            return;
+        const size_t parts = std::min<size_t>({(size_t) W, (size_t) n,
+                                               (size_t) n * flopsPerSlot / std::max<size_t>(1, job.slotFlops)});
+        if (parts <= 1) {
+            f(a, b, 0);
+            return;
+        }
+        const int P = (int) parts;
+        std::vector<std::future<void>> done;
+        done.reserve(P - 1);
+        for (int w = 1; w < P; w++) {
+            const int lo = a + (int) (((long long) n * w) / P), hi = a + (int) (((long long) n * (w + 1)) / P);
+            std::packaged_task<void()> task([&f, lo, hi, w]() {
+                const int blasThreading = adjoint_batched::blasSingleThreadedBegin();
+                f(lo, hi, w);
+                adjoint_batched::blasThreadingRestore(blasThreading);
+            });
+            done.push_back(task.get_future());
+            threadData* td = &gHessianThreads[job.helperBase + w - 1];
+            std::unique_lock<std::mutex> lock(td->m);
+            td->jobs.push(std::move(task));
+            lock.unlock();
+            td->cv.notify_one();
+        }
+        f(a, a + (int) (n / P), 0);
+        for (std::future<void>& d : done)
+            d.wait();
+    };
+
+    // zero the accumulator here, in the job's own thread (and its workers'), not before the jobs start
+    forSlots(0, m, job.slotFlops, [&](int lo, int hi, int) {
+        std::fill(A + (size_t) lo * m, A + (size_t) hi * m, 0.0);
+    });
+
+    for (int s0 = 0; s0 < job.count; s0 += B) {
+        const int Bk = std::min(B, job.count - s0);
+        const size_t R = (size_t) Bk * S;           // one slot's row length in one category
+        const size_t L = (size_t) K * R;            // one node vector
+        auto Grow = [&](int cat, int slot) { return G.data() + ((size_t) cat * m + slot) * R; };
+        auto pattern = [&](int l) { return job.first + s0 + l; };
+        // the block's patterns of one category of a partials buffer as doubles (row stride SP, or a copy into tmp)
+        auto partialsD = [&](int buffer, int cat, double* tmp, int& ld) -> const double* {
+            const REALTYPE* p = partial(buffer, cat, pattern(0));
+            if (isDouble) { ld = SP; return reinterpret_cast<const double*>(p); }
+            for (int l = 0; l < Bk; l++)
+                for (int a = 0; a < S; a++) tmp[(size_t) l * S + a] = (double) p[(size_t) l * SP + a];
+            ld = S;
+            return tmp;
+        };
+        bool allNonNegative = true;
+        for (int l = 0; l < Bk; l++) {
+            omega[l] = gPatternWeights[pattern(l)];
+            if (omega[l] < 0.0) allNonNegative = false;
+        }
+
+        // the per-child part of node k's step: z_c, u_c, s_c, l_c, g_c, h_c and the seed zdot_{c,c} = P_c u_c
+        auto childScalars = [&](int c, double* zc) {
+            const bool compact = t.compact[c];
+            const int* states = compact ? gTipStates[t.post[c]] + pattern(0) : NULL;
+            for (int cat = 0; cat < K; cat++) {
+                int ldP, ldQ, ldp, ldq;
+                const double* Pc = matrixD(t.P[c], cat, Pd.data(), ldP);
+                const double* Qc = matrixD(t.Q[c], cat, Qd.data(), ldQ);
+                double* zv = zc + (size_t) cat * R;
+                double* uv = u.data() + (size_t) cat * R;
+                if (compact) { // column y; a missing state (y >= S) has an all-ones partial
+                    for (int l = 0; l < Bk; l++) {
+                        const int y = states[l];
+                        for (int a = 0; a < S; a++) {
+                            zv[(size_t) l * S + a] = (y < S) ? Pc[a * ldP + y] : 1.0;
+                            uv[(size_t) l * S + a] = (y < S) ? Qc[a * ldQ + y] : 0.0;
+                        }
+                    }
+                } else {
+                    const double* pc = partialsD(t.post[c], cat, pb.data(), ldp);
+                    times(Bk, pc, ldp, Pc, ldP, true, zv);  // z_c = P_c p_c
+                    times(Bk, pc, ldp, Qc, ldQ, true, uv);  // u_c = Q_c p_c
+                }
+                const double* qc = partialsD(t.pre[c], cat, qb.data(), ldq);
+                times(Bk, qc, ldq, Qc, ldQ, false, sv.data() + (size_t) cat * R);  // s_c = Q_c^T q_c
+                times(Bk, uv, S, Pc, ldP, true, Grow(cat, c));
+            }
+            // l_c, g_c = <u_c, q_c> / l_c and h_c = <u_c, s_c> / l_c per pattern
+            for (int l = 0; l < Bk; l++) {
+                const int s = pattern(l);
+                double lc = 0.0, num = 0.0, num2 = 0.0;
+                for (int cat = 0; cat < K; cat++) {
+                    const REALTYPE* qc = partial(t.pre[c], cat, s);
+                    const double* uv = u.data() + (size_t) cat * R + (size_t) l * S;
+                    const double* svl = sv.data() + (size_t) cat * R + (size_t) l * S;
+                    double lv = 0.0, gv = 0.0, hv = 0.0;
+                    if (compact) {
+                        const int y = states[l];
+                        if (y < S) lv = (double) qc[y];
+                        else for (int a = 0; a < S; a++) lv += (double) qc[a];
+                    } else {
+                        const REALTYPE* pc = partial(t.post[c], cat, s);
+                        for (int a = 0; a < S; a++) lv += (double) pc[a] * (double) qc[a];
+                    }
+                    for (int a = 0; a < S; a++) { gv += uv[a] * (double) qc[a]; hv += uv[a] * svl[a]; }
+                    lc += catW[cat] * lv; num += catW[cat] * gv; num2 += catW[cat] * hv;
+                }
+                if (bad(lc)) floatingPoint = true;
+                const double gc = num / lc;
+                g[(size_t) c * Bk + l] = gc;
+                grad[c] += omega[l] * gc;
+                D[c] += omega[l] * (num2 / lc);
+            }
+        };
+
+        // one pass over the slots [lo, hi) (at most T) by worker wk, category by category through calcHessianSlots:
+        // the lift zdot_{c,i} = P_c pdot_{c,i} of the slots below c (none when c < 0), case 2 against the nX rows
+        // per category of Xs, and pdot_{k,i} = zdot_{c,i} o f with case 1 when f is set. The per-slot sums are left
+        // in the worker's acc: case 2 at [4 (i - lo) + r], case 1 at [4 T + i - lo]
+        auto slotPass = [&](int c, int lo, int hi, int wk, int nX, const double* Xs, const double* f) {
+            HessianWorker& worker = job.workers[wk];
+            const int n = hi - lo;
+            if (n <= 0)
+                return;
+            double* xAcc = worker.acc.data();
+            double* c1Acc = xAcc + (size_t) 4 * T;
+            std::fill(xAcc, xAcc + (size_t) 4 * n, 0.0);
+            std::fill(c1Acc, c1Acc + n, 0.0);
+            HessianSlotPass p;
+            p.states = S; p.rows = Bk; p.n = n; p.nX = nX;
+            p.lifted = (c >= 0) ? std::max(0, std::min(n, c - lo)) : 0;
+            p.xAcc = xAcc; p.c1Acc = c1Acc; p.scratch = worker.Lt.data();
+            for (int cat = 0; cat < K; cat++) {
+                p.Z = Grow(cat, lo);
+                if (p.lifted > 0) p.P = matrixD(t.P[c], cat, worker.Pd.data(), p.ldP);
+                p.X = (nX > 0) ? Xs + (size_t) cat * nX * R : nullptr;
+                p.f = f ? f + (size_t) cat * R : nullptr;
+                p.sv = sv.data() + (size_t) cat * R;
+                calcHessianSlots(p);
+            }
+        };
+        // case 1 of the last pass of worker wk over [lo, hi): A[i][k] += its sum
+        auto addCase1 = [&](int lo, int hi, int wk, int k) {
+            const double* c1Acc = job.workers[wk].acc.data() + (size_t) 4 * T;
+            for (int i = lo; i < hi; i++) A[(size_t) i * m + k] += c1Acc[i - lo];
+        };
+
+        // node k (slot k, or the root when k < 0) with children c1 and c2 (c2 < 0 at a degree-2 node). The scalars
+        // come first (both children, l'_k, l_k, rho_k and the weights), then the passes over the subtree rows
+        auto nodeStep = [&](int k, int c1, int c2) -> int {
+            const int qBuffer = (k >= 0) ? t.pre[k] : t.rootPre;
+            childScalars(c1, z1.data());
+            if (c2 >= 0) childScalars(c2, z2.data());
+            // the unscaled product z_c1 o z_c2 and l'_k = <z_c1 o z_c2, q_k>
+            for (size_t x = 0; x < L; x++) pz[x] = (c2 >= 0) ? z1[x] * z2[x] : z1[x];
+            for (int l = 0; l < Bk; l++) {
+                double lp = 0.0;
+                for (int cat = 0; cat < K; cat++) {
+                    const REALTYPE* qk = partial(qBuffer, cat, pattern(l));
+                    const double* pzl = pz.data() + (size_t) cat * R + (size_t) l * S;
+                    double v = 0.0;
+                    for (int a = 0; a < S; a++) v += pzl[a] * (double) qk[a];
+                    lp += catW[cat] * v;
+                }
+                if (bad(lp)) floatingPoint = true;
+                lPrime[l] = lp;
+            }
+            // case-2 weights w = omega w_cat q_k / l'_k
+            if (c2 >= 0) {
+                for (int cat = 0; cat < K; cat++)
+                    for (int l = 0; l < Bk; l++) {
+                        const REALTYPE* qk = partial(qBuffer, cat, pattern(l));
+                        double* wl = w.data() + (size_t) cat * R + (size_t) l * S;
+                        for (int a = 0; a < S; a++) // formed by division (l'_k may be tiny)
+                            wl[a] = omega[l] * catW[cat] * (double) qk[a] / lPrime[l];
+                    }
+            }
+            if (k >= 0) {
+                // l_k, rho_k = l_k / l'_k, and the consistency of the stored p_k with rho_k (z_c1 o z_c2)
+                for (int l = 0; l < Bk; l++) {
+                    const int s = pattern(l);
+                    double lv = 0.0;
+                    for (int cat = 0; cat < K; cat++) {
+                        const REALTYPE* pk = partial(t.post[k], cat, s);
+                        const REALTYPE* qk = partial(qBuffer, cat, s);
+                        double v = 0.0;
+                        for (int a = 0; a < S; a++) v += (double) pk[a] * (double) qk[a];
+                        lv += catW[cat] * v;
+                    }
+                    if (bad(lv)) floatingPoint = true;
+                    lk[l] = lv;
+                    rho[l] = lv / lPrime[l];
+                    if (!bad(lv) && !bad(lPrime[l])) {
+                        double maxPz = 0.0, residual = 0.0;
+                        for (int cat = 0; cat < K; cat++) {
+                            const REALTYPE* pk = partial(t.post[k], cat, s);
+                            const double* pzl = pz.data() + (size_t) cat * R + (size_t) l * S;
+                            for (int a = 0; a < S; a++) {
+                                maxPz = std::max(maxPz, std::fabs(pzl[a]));
+                                residual = std::max(residual, std::fabs((double) pk[a] * lPrime[l] - pzl[a] * lv));
+                            }
+                        }
+                        if (!(residual <= residualTolerance * maxPz * lv))
+                            return BEAGLE_ERROR_GENERAL; // the post-order partials were not built from these matrices
+                    }
+                }
+                // case-1 weights sv = omega w_cat s_k / l_k, with s_k = Q_k^T q_k
+                for (int cat = 0; cat < K; cat++) {
+                    int ldQ, ldq;
+                    const double* Qk = matrixD(t.Q[k], cat, Qd.data(), ldQ);
+                    const double* qk = partialsD(qBuffer, cat, qb.data(), ldq);
+                    double* svc = sv.data() + (size_t) cat * R;
+                    times(Bk, qk, ldq, Qk, ldQ, false, svc);
+                    for (int l = 0; l < Bk; l++) {
+                        const double scale = omega[l] * catW[cat] / lk[l];
+                        for (int a = 0; a < S; a++) svc[(size_t) l * S + a] *= scale;
+                    }
+                }
+                // pdot_{k,i} = zdot_{c1,i} o f1 with f1 = rho_k z_c2 (and symmetrically); degree 2: f1 = rho_k
+                for (int cat = 0; cat < K; cat++)
+                    for (int l = 0; l < Bk; l++)
+                        for (int a = 0; a < S; a++) {
+                            const size_t x = (size_t) cat * R + (size_t) l * S + a;
+                            f1[x] = (c2 >= 0) ? rho[l] * z2[x] : rho[l];
+                            f2[x] = (c2 >= 0) ? rho[l] * z1[x] : 0.0;
+                        }
+            }
+
+            const int b1 = t.begin[c1], n1 = c1 - b1 + 1;
+            const size_t liftFlops = 2 * L * S, pdotFlops = 2 * L;
+            if (c2 < 0) { // degree 2: lift and pdot / case 1 in one pass (nothing at a degree-2 root)
+                if (k >= 0)
+                    forSlots(b1, c1 + 1, liftFlops + pdotFlops, [&](int lo, int hi, int wk) {
+                        for (int i0 = lo; i0 < hi; i0 += T) {
+                            const int i1 = std::min(i0 + T, hi);
+                            slotPass(c1, i0, i1, wk, 0, nullptr, f1.data());
+                            addCase1(i0, i1, wk, k);
+                        }
+                    });
+                return BEAGLE_SUCCESS;
+            }
+            const int b2 = t.begin[c2], n2 = c2 - b2 + 1;
+            if (std::min(n1, n2) <= 4) {
+                // case 2 with a side of at most 4 slots (a GEMM this thin is memory-bound): lift that side and keep
+                // it weighted in X, then one pass over the other side lifts each slot, takes its case-2 dot products
+                // and its pdot / case 1
+                const bool firstSmall = n1 <= n2;
+                const int cs = firstSmall ? c1 : c2, cl = firstSmall ? c2 : c1;
+                const int sb = t.begin[cs], sn = cs - sb + 1, lb = t.begin[cl];
+                double* X = job.workers[0].X.data(); // read by every worker
+                slotPass(cs, sb, cs + 1, 0, 0, nullptr, nullptr);
+                for (int cat = 0; cat < K; cat++) {
+                    const double* wc = w.data() + (size_t) cat * R;
+                    for (int r = 0; r < sn; r++) {
+                        const double* zr = Grow(cat, sb + r);
+                        double* xr = X + ((size_t) cat * sn + r) * R;
+                        for (size_t x = 0; x < R; x++) xr[x] = wc[x] * zr[x];
+                    }
+                }
+                const double* fl = (k < 0) ? nullptr : firstSmall ? f2.data() : f1.data();
+                forSlots(lb, cl + 1, liftFlops + pdotFlops + 2 * L * sn, [&](int lo, int hi, int wk) {
+                    for (int i0 = lo; i0 < hi; i0 += T) {
+                        const int i1 = std::min(i0 + T, hi);
+                        slotPass(cl, i0, i1, wk, sn, X, fl);
+                        const double* xAcc = job.workers[wk].acc.data();
+                        for (int i = i0; i < i1; i++)
+                            for (int r = 0; r < sn; r++) {
+                                const double v = xAcc[(size_t) 4 * (i - i0) + r];
+                                if (firstSmall) A[(size_t) (sb + r) * m + i] += v;
+                                else            A[(size_t) i * m + (sb + r)] += v;
+                            }
+                        if (k >= 0) addCase1(i0, i1, wk, k);
+                    }
+                });
+                if (k >= 0) {
+                    slotPass(-1, sb, cs + 1, 0, 0, nullptr, firstSmall ? f1.data() : f2.data());
+                    addCase1(sb, cs + 1, 0, k);
+                }
+                return BEAGLE_SUCCESS;
+            }
+            // both sides wider: lift both (one split over the n1 - 1 + n2 - 1 slots below c1 and c2), case 2 as GEMMs
+            // of TX weighted slots of the first side against the second, each tile followed by its pdot / case 1,
+            // then the second side's pdot / case 1
+            forSlots(0, n1 - 1 + n2 - 1, liftFlops, [&](int lo, int hi, int wk) {
+                const int split = n1 - 1;
+                for (int i0 = lo; i0 < std::min(hi, split); i0 += T)
+                    slotPass(c1, b1 + i0, b1 + std::min({i0 + T, hi, split}), wk, 0, nullptr, nullptr);
+                for (int i0 = std::max(lo, split); i0 < hi; i0 += T)
+                    slotPass(c2, b2 + i0 - split, b2 + std::min(i0 + T, hi) - split, wk, 0, nullptr, nullptr);
+            });
+            forSlots(b1, c1 + 1, 2 * L * n2 + L + pdotFlops, [&](int lo, int hi, int wk) {
+                double* X = job.workers[wk].X.data();
+                for (int i0 = lo; i0 < hi; i0 += TX) {
+                    const int tx = std::min(TX, hi - i0);
+                    for (int cat = 0; cat < K; cat++) {
+                        const double* wc = w.data() + (size_t) cat * R;
+                        double* Xc = X + (size_t) cat * TX * R;
+                        for (int r = 0; r < tx; r++) {
+                            const double* zi = Grow(cat, i0 + r);
+                            double* xi = Xc + (size_t) r * R;
+                            for (size_t x = 0; x < R; x++) xi[x] = wc[x] * zi[x];
+                        }
+                    }
+                    for (int cat = 0; cat < K; cat++)
+                        adjoint_batched::gemm(false, true, tx, n2, (int) R, 1.0, X + (size_t) cat * TX * R,
+                                              (int) R, Grow(cat, b2), (int) R, 1.0, A + (size_t) i0 * m + b2, m);
+                    if (k >= 0)
+                        for (int j0 = i0; j0 < i0 + tx; j0 += T) {
+                            const int j1 = std::min(j0 + T, i0 + tx);
+                            slotPass(-1, j0, j1, wk, 0, nullptr, f1.data());
+                            addCase1(j0, j1, wk, k);
+                        }
+                }
+            });
+            if (k >= 0)
+                forSlots(b2, c2 + 1, pdotFlops, [&](int lo, int hi, int wk) {
+                    for (int i0 = lo; i0 < hi; i0 += T) {
+                        const int i1 = std::min(i0 + T, hi);
+                        slotPass(-1, i0, i1, wk, 0, nullptr, f2.data());
+                        addCase1(i0, i1, wk, k);
+                    }
+                });
+            return BEAGLE_SUCCESS;
+        };
+
+        for (int k = 0; k < m; k++) {
+            if (t.child1[k] == -1) continue;
+            const int rc = nodeStep(k, t.child1[k], t.child2[k]);
+            if (rc != BEAGLE_SUCCESS) return rc;
+        }
+        const int rc = nodeStep(-1, t.rootChildren[0], t.rootChildren.size() == 2 ? t.rootChildren[1] : -1);
+        if (rc != BEAGLE_SUCCESS) return rc;
+
+        // sum omega g g^T into the lower triangle: one SYRK with sqrt(omega) g, or a loop if some omega < 0
+        if (allNonNegative) {
+            for (int x = 0; x < m; x++)
+                for (int l = 0; l < Bk; l++)
+                    gs[(size_t) x * Bk + l] = std::sqrt(omega[l]) * g[(size_t) x * Bk + l];
+            adjoint_batched::syrkLower(m, Bk, 1.0, gs.data(), Bk, A, m);
+        } else {
+            for (int x = 0; x < m; x++)
+                for (int y = 0; y <= x; y++) {
+                    double v = 0.0;
+                    for (int l = 0; l < Bk; l++) v += omega[l] * g[(size_t) x * Bk + l] * g[(size_t) y * Bk + l];
+                    A[(size_t) x * m + y] += v;
+                }
+        }
+    }
+
+    return BEAGLE_SUCCESS;
+}
+
+// the generic slot kernel: the lift of all lifted slots at once (unrolled in place for S <= 4, else one GEMM through
+// scratch), then each slot's case-2 dot products and pdot / case 1
+BEAGLE_CPU_TEMPLATE
+void BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcHessianSlots(const HessianSlotPass& p) {
+    const int S = kStateCount;
+    const size_t R = (size_t) p.rows * S;
+    if (p.lifted > 0) {
+        const int rows = p.lifted * p.rows;
+        if (S <= 4) {
+            double Mt[16]; // out[a] = sum_b in[b] Mt[b][a], with Mt = P^T
+            for (int b = 0; b < S; b++)
+                for (int a = 0; a < S; a++) Mt[b * S + a] = p.P[a * p.ldP + b];
+            switch (S) {
+                case 1: hessianTimesFixed<1>(rows, p.Z, S, Mt, p.Z); break;
+                case 2: hessianTimesFixed<2>(rows, p.Z, S, Mt, p.Z); break;
+                case 3: hessianTimesFixed<3>(rows, p.Z, S, Mt, p.Z); break;
+                default: hessianTimesFixed<4>(rows, p.Z, S, Mt, p.Z); break;
+            }
+        } else {
+            adjoint_batched::gemm(false, true, rows, S, S, 1.0, p.Z, S, p.P, p.ldP, 0.0, p.scratch, S);
+            std::copy(p.scratch, p.scratch + (size_t) rows * S, p.Z);
+        }
+    }
+    for (int s = 0; s < p.n; s++) {
+        double* z = p.Z + (size_t) s * R;
+        for (int r = 0; r < p.nX; r++)
+            p.xAcc[(size_t) 4 * s + r] += adjoint_batched::dot(p.X + (size_t) r * R, z, R);
+        if (p.f != nullptr)
+            p.c1Acc[s] += hessianScaleDot(z, p.f, p.sv, R);
+    }
+}
+
 BEAGLE_CPU_TEMPLATE
 int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calculateAdjointCrossProducts(const int *postBufferIndices,
                                                                      const int *preBufferIndices,
@@ -4065,12 +4914,15 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcAdjointCrossProducts(const int *postB
             branchMarginalLk);
     } else {
         std::fill(buffer, buffer + kStateCount * kStateCount, REALTYPE(0));
+        // one thread does all the work: its BLAS (the batched adjoint) gets all of the instance's threads
+        const int blasThreading = adjoint_batched::blasThreadsBegin(blasThreadsOfInstance());
         calcAdjointCrossProductsRange(postBufferIndices, preBufferIndices, transitionIndices,
                                       categoryRates, categoryWeights, perSiteLikelihoods,
                                       buffer,
                                       0, count, 0, kPatternCount, 0,
                                       postScaleIndices, preScaleIndices, cumulativeScaleIndex,
                                       branchMarginalLk);
+        adjoint_batched::blasThreadingRestore(blasThreading);
     }
 
     if constexpr (!std::is_same_v<REALTYPE, double>) {
@@ -4115,12 +4967,14 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcAdjointCrossProductsByNodeAsync(
             REALTYPE* partBuffer = (i == 0) ? buffer
                                             : gAdjointPartitionBuffers.data() + i * gradSize;
             if (startNode < endNode) {
+                const int blasThreading = adjoint_batched::blasSingleThreadedBegin(); // the threads fill the cores
                 calcAdjointCrossProductsRange(postBufferIndices, preBufferIndices, branchEigenIndices,
                                               categoryRates, categoryWeights, perSiteLikelihoods,
                                               partBuffer,
                                               startNode, endNode, 0, kPatternCount, i,
                                               postScaleIndices, preScaleIndices, cumulativeScaleIndex,
                                               branchMarginalLk);
+                adjoint_batched::blasThreadingRestore(blasThreading);
             }
         };
         std::packaged_task<void()> threadTask(std::move(b));
@@ -4184,6 +5038,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcAdjointCrossProductsByPartitionAsync(
                   postBufferIndices, preBufferIndices, branchEigenIndices,
                   categoryRates, categoryWeights, perSiteLikelihoods,
                   postScaleIndices, preScaleIndices, cumulativeScaleIndex, branchMarginalLk]() {
+            const int blasThreading = adjoint_batched::blasSingleThreadedBegin(); // the threads fill the cores
             for (int opIdx = 0; opIdx < gThreadOpCounts[i]; ++opIdx) {
                 const int p = gThreadOperations[i][opIdx];
                 const int startPattern = gPatternPartitionsStartPatterns[p];
@@ -4197,6 +5052,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcAdjointCrossProductsByPartitionAsync(
                                               postScaleIndices, preScaleIndices, cumulativeScaleIndex,
                                               branchMarginalLk);
             }
+            adjoint_batched::blasThreadingRestore(blasThreading);
         };
         std::packaged_task<void()> threadTask(std::move(b));
 
@@ -4876,6 +5732,17 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::upPartials(bool byPartition,
         } else if (readScalingIndex >= 0) {
             rescale = 0;
             scalingFactors = gScaleBuffers[readScalingIndex];
+        }
+
+        // The fixed-scaling kernels divide by the stored factor. With BEAGLE_FLAG_SCALERS_LOG the buffer holds
+        // log factors (rescalePartials stores log(max)), so reuse needs the exponentiated factors.
+        std::vector<REALTYPE> expScalingFactors;
+        if (rescale == 0 && (kFlags & BEAGLE_FLAG_SCALERS_LOG)) {
+            expScalingFactors.assign(kPaddedPatternCount, REALTYPE(1.0));
+            for (int k = startPattern; k < endPattern; k++) {
+                expScalingFactors[k] = exp(scalingFactors[k]);
+            }
+            scalingFactors = expScalingFactors.data();
         }
 
         if (DEBUGGING_OUTPUT) {
@@ -5640,9 +6507,15 @@ BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calcEdgeLogDerivativesStates(const int *tipSt
             const int state = tipStates[pattern];
 
             REALTYPE numerator = 0.0;
-            REALTYPE denominator = preOrderPartial[patternIndex * kPartialsPaddedStateCount + (state % kStateCount)];
-            // TODO (state % kStateCount) is not correct; should imply missing character
-            // TODO See calcCrossProductsStates() for possible solution
+            const REALTYPE* pre = preOrderPartial + patternIndex * kPartialsPaddedStateCount;
+            REALTYPE denominator = 0.0;
+            if (state < kStateCount) {
+                denominator = pre[state];
+            } else { // missing character: the tip partial is all ones, so the local likelihood sums the pre-order partial
+                for (int k = 0; k < kStateCount; k++) {
+                    denominator += pre[k];
+                }
+            }
 
             for (int k = 0; k < kStateCount; k++) {
                 numerator += firstDerivMatrix[category * kMatrixSize + k * kTransPaddedStateCount + state] *

@@ -1,3 +1,4 @@
+#ifndef FW_HESSIAN_ONLY // the OpenCL Hessian program (GPUInterface::BuildHessianProgram) has only kernelsAll.cu's Hessian kernels
 /*
  *  kernelsAdjoint4.cu
  *  BEAGLE
@@ -437,3 +438,4 @@ KW_GLOBAL_KERNEL void kernelAdjointScaledSiteLogLk(
 }
 
 #endif /* !FW_OPENCL_CPU || SPECTRAL_FMA */
+#endif // FW_HESSIAN_ONLY

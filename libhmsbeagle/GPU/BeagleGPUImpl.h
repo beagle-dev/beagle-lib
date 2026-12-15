@@ -28,6 +28,7 @@
 #include <cstdint>
 
 #include "libhmsbeagle/BeagleImpl.h"
+#include "libhmsbeagle/HessianTopology.h"
 #include "libhmsbeagle/GPU/GPUImplDefs.h"
 #include "libhmsbeagle/GPU/GPUInterface.h"
 #include "libhmsbeagle/GPU/KernelLauncher.h"
@@ -167,6 +168,8 @@ private:
     GPUPtr dScalingFactorsOrigin; // the pool behind dScalingFactors; 0 with CUDA dynamic scaling (one buffer each)
     int kScalePoolCapacity;          // slots in that pool, with the zero buffer of raw scalers; 0 while there is none
     unsigned int kScaleBufferStride; // elements between consecutive scale buffers in that pool
+    // AUTO scaling's stored exponents: AUTO_SCALE_EXPONENT of the kernels (GPUImplDefs.h), 16 bits in double precision
+    static size_t autoScaleExponentSize() { return sizeof(Real) == sizeof(double) ? sizeof(short) : sizeof(signed char); }
     GPUPtr scalingFactorsOrigin() const { // what kernels offset by scale index
         return dScalingFactorsOrigin != (GPUPtr)NULL ? dScalingFactorsOrigin : dScalingFactors[0];
     }
@@ -803,6 +806,29 @@ private:
 
     bool kPoolLost; // a pool was lost by a failed restore in growPool: every growth returns BEAGLE_ERROR_OUT_OF_MEMORY
 
+    std::vector<char> hWeightsSet; // per category-weights index: written by setCategoryWeights (calculateEdgeHessian)
+    // the edge Hessian's limit: every offset into its m x m accumulator fits in 32 bits (m^2 < 2^31)
+    static const int kHessianMaxBranches = 46340;
+    // the edge Hessian on the device once calculateEdgeHessian's checks pass (kernelsAll.cu): every pattern pass, then
+    // H and the gradient in branch order. BEAGLE_SUCCESS, FLOATING_POINT (outputs written), GENERAL (stale
+    // post-order partials) or OUT_OF_MEMORY (outputs untouched)
+    int calcEdgeHessianDevice(const HessianTopology& t, int weightsIndex, double* outSumDerivatives,
+                              double* outHessian);
+    // the shared topology builder's view of this instance (buildHessianTopology, HessianTopology.h). Internal buffers and
+    // matrices always count as set on the GPU; compact tips are tested first, as updatePartials does. Under MANUAL
+    // transpose at padded S > 4, pre-order operations name transposed copies of P, so P comes from the sibling's
+    // operation
+    struct HessianInstanceView : public HessianTopologyPolicy {
+        const BeagleGPUImpl* impl;
+        explicit HessianInstanceView(const BeagleGPUImpl* i) : impl(i) {}
+        int bufferCount() const override { return impl->kBufferCount; }
+        int matrixCount() const override { return impl->kMatrixCount; }
+        bool isCompact(int b) const override { return impl->dStates[b] != 0; }
+        bool hasPartials(int b) const override { return impl->dPartials[b] != 0; }
+        bool matrixSet(int) const override { return true; }
+        bool pFromSibling() const override { return impl->kPaddedStateCount > 4 && !impl->kUsingAutoTranspose; }
+    };
+
 #ifdef BEAGLE_DEBUG_MEMORY
     std::vector<int> hDebugFailAllocations; // BEAGLE_DEBUG_MEMORY_FAIL during one ensureBufferCounts call, else empty
     int kDebugAllocationCount;              // tryAllocate calls so far in that call
@@ -1101,6 +1127,21 @@ public:
 								int count,
 								double *outFirstDerivative,
 								double *outDiagonalSecondDerivative);
+
+    // beagleCalculateEdgeHessian: double-precision GPU instances only. Checks, in order: the loss check; instance-level
+    // NO_IMPLEMENTATION (dense matrices on demand, single precision, no Hessian support on the device); NULL
+    // arguments (GENERAL); counts and the weights index
+    // (OUT_OF_RANGE); the shared topology checks (OUT_OF_RANGE); degree-2 nodes (NO_IMPLEMENTATION); more than
+    // kHessianMaxBranches branches (OUT_OF_MEMORY); then calcEdgeHessianDevice.
+    int calculateEdgeHessian(const int* postBufferIndices,
+                             const int* preBufferIndices,
+                             const int* derivativeMatrixIndices,
+                             const int* categoryWeightsIndices,
+                             int count,
+                             const BeagleOperation* preOrderOperations,
+                             int operationCount,
+                             double* outSumDerivatives,
+                             double* outHessian);
 
     int calculateEdgeDerivatives(const int *postBufferIndices,
                                  const int *preBufferIndices,

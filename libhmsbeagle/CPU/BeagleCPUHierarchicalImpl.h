@@ -548,6 +548,17 @@ namespace beagle {
                                          double* outSumDerivatives,
                                          double* outSumSquaredDerivatives) override;
 
+            // not implemented for hierarchical bundles, as calculateEdgeDerivatives
+            int calculateEdgeHessian(const int* postBufferIndices,
+                                     const int* preBufferIndices,
+                                     const int* derivativeMatrixIndices,
+                                     const int* categoryWeightsIndices,
+                                     int count,
+                                     const BeagleOperation* preOrderOperations,
+                                     int operationCount,
+                                     double* outSumDerivatives,
+                                     double* outHessian) override;
+
             int calculateCrossProducts(const int* postBufferIndices,
                                        const int* preBufferIndices,
                                        const int* categoryRatesIndices,

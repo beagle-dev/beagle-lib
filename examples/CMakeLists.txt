@@ -128,6 +128,22 @@ target_link_libraries(prepartialstest
 		${CMAKE_DL_LIBS})
 add_test(prepartialstest prepartialstest)
 
+# oracle references for the branch-length Hessian on the CPU classes (host brute force, finite differences, exact
+# diagonal, and the Hessian algorithm run on the stored buffers); exit 77 = skipped (no CPU instance)
+add_executable(hessiantest hessiantest/hessiantest.cpp)
+target_link_libraries(hessiantest hmsbeagle hmsbeagle-cpu ${CMAKE_DL_LIBS})
+if(BUILD_SSE)
+	target_link_libraries(hessiantest hmsbeagle-cpu-sse)
+	target_compile_definitions(hessiantest PRIVATE HESSIANTEST_HAVE_SSE)
+endif(BUILD_SSE)
+add_test(hessiantest hessiantest)
+set_tests_properties(hessiantest PROPERTIES SKIP_RETURN_CODE 77)
+if(BUILD_OPENCL OR BUILD_CUDA)
+	# the GPU entry point's contract on resource 1 (GPU_HESSIAN_PROPOSAL P0); skipped without a double-precision GPU
+	add_test(hessiantest-gpu hessiantest --gpu 1)
+	set_tests_properties(hessiantest-gpu PROPERTIES SKIP_RETURN_CODE 77)
+endif(BUILD_OPENCL OR BUILD_CUDA)
+
 # the 9-integer BASTA _v5 functions and the population-size buffers against the 8-integer BASTA functions on the CPU
 # (and with --gpu, below, on a GPU); written in C, so that it also compiles BastaOperation_v5 as C
 add_executable(bastav5test
@@ -279,7 +295,8 @@ if(BUILD_HIERARCHICAL)
     add_test(hratetest-highstates hratetest --highstates)
     add_test(hratetest-kappa hratetest --kappa 2 --double)
     add_executable(hratelayouttest
-            hratetest/hratelayouttest.cpp)
+            hratetest/hratelayouttest.cpp
+            ../libhmsbeagle/HessianTopology.cpp) # the test instantiates BeagleCPUImpl, whose calculateEdgeHessian uses it
     target_link_libraries(hratelayouttest
             hmsbeagle
             hmsbeagle-cpu
@@ -287,7 +304,8 @@ if(BUILD_HIERARCHICAL)
             ${CMAKE_DL_LIBS})
     add_test(hratelayouttest hratelayouttest)
     add_executable(hrateaggregationtest
-            hratetest/hrateaggregationtest.cpp)
+            hratetest/hrateaggregationtest.cpp
+            ../libhmsbeagle/HessianTopology.cpp) # the test instantiates BeagleCPUImpl, whose calculateEdgeHessian uses it
     target_link_libraries(hrateaggregationtest
             hmsbeagle
             hmsbeagle-cpu
@@ -525,7 +543,7 @@ foreach(GPU_PLUGIN hmsbeagle-opencl hmsbeagle-opencl-spectral hmsbeagle-cuda hms
 endforeach()
 if(ALL_GPU_PLUGIN_DIRS)
 	string(REPLACE ";" ":" ALL_GPU_PLUGIN_DIRS "${ALL_GPU_PLUGIN_DIRS}")
-	foreach(GPU_TEST buffergrowthtest-gpu partitionscaletest-gpu gpuspectraltest gpudensetest gpudensetest-fused gpuspectraldensetest shortbranchtest adjointtest4-gpu bastav5test-gpu)
+	foreach(GPU_TEST buffergrowthtest-gpu partitionscaletest-gpu gpuspectraltest gpudensetest gpudensetest-fused gpuspectraldensetest shortbranchtest adjointtest4-gpu bastav5test-gpu hessiantest-gpu)
 		if(TEST ${GPU_TEST})
 			set_property(TEST ${GPU_TEST} APPEND PROPERTY ENVIRONMENT
 				"DYLD_LIBRARY_PATH=${ALL_GPU_PLUGIN_DIRS}" "LD_LIBRARY_PATH=${ALL_GPU_PLUGIN_DIRS}")

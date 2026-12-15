@@ -359,7 +359,7 @@
 
 /* Auto-scaling: detect overflow/underflow per pattern, rescale if needed, and
  * write the per-pattern exponent to scalingFactors[matrix*totalPatterns+pattern]
- * as a signed char.  Reuses sQ1[patIdx][*] (free after the last product) as
+ * as AUTO_SCALE_EXPONENT (16 bits in double precision).  Reuses sQ1[patIdx][*] (free after the last product) as
  * scratch for the per-pattern max-exponent reduction.
  * XOR-based tree reduction: at each stride _s, thread k merges with its XOR
  * partner k^_s when the partner has a higher index and is in-bounds.  After
@@ -387,7 +387,7 @@
                 ? ldexp(sigTmp, expTmp - maxExp) \
                 : tmpPartial; \
         if (state == 0 && pattern < totalPatterns) \
-            scalingFactors[matrix * totalPatterns + pattern] = (signed char)maxExp; \
+            scalingFactors[matrix * totalPatterns + pattern] = (AUTO_SCALE_EXPONENT)maxExp; \
     }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -674,7 +674,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsAutoScaleSpectral(
         KW_GLOBAL_VAR REAL* KW_RESTRICT evec2,
         KW_GLOBAL_VAR REAL* KW_RESTRICT eigenValues2,
         KW_GLOBAL_VAR REAL* KW_RESTRICT distances2,
-        KW_GLOBAL_VAR signed char* KW_RESTRICT scalingFactors,
+        KW_GLOBAL_VAR AUTO_SCALE_EXPONENT* KW_RESTRICT scalingFactors,
         int totalPatterns) {
     SPECTRAL_INDICES_GPU()
     SPECTRAL_COMMON_SMEM_GPU()

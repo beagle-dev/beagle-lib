@@ -23,11 +23,14 @@
 #endif
 
 #include "libhmsbeagle/BeagleImpl.h"
+#include "libhmsbeagle/HessianTopology.h"
 #include "libhmsbeagle/CPU/Precision.h"
 #include "libhmsbeagle/CPU/EigenDecomposition.h"
 #include "libhmsbeagle/CPU/AdjointMethods.h"
 #include "libhmsbeagle/MtbdDefinitions.h"
 
+#include <algorithm>
+#include <memory>
 #include <vector>
 #include <thread>
 #include <future>
@@ -64,6 +67,44 @@ struct Partials {};
 struct None {};
 
 struct WithRotation {};
+
+// One pass over n consecutive slots of one rate category (calcHessianSlots), in place: each slot is rows x S doubles
+// (S = states, row stride S) and the slots are back to back from Z. Per slot s, in this order:
+//   - s < lifted: the lift z <- P z, with P = P_c of this category as doubles (row stride ldP);
+//   - case 2: xAcc[4 s + r] += <X_r, z> for r < nX (at most 4), with X_r at X + r rows S;
+//   - f set: pdot z <- z o f, then case 1: c1Acc[s] += <z, sv>.
+// f, sv and every X_r are rows x S, the same for every slot. scratch has room for max(n, 4) slots (a lift temporary)
+struct HessianSlotPass {
+    int states = 0, rows = 0, n = 0, lifted = 0, ldP = 0, nX = 0;
+    double* Z = nullptr;
+    const double* P = nullptr;
+    const double* X = nullptr;
+    const double* f = nullptr;
+    const double* sv = nullptr;
+    double* xAcc = nullptr;
+    double* c1Acc = nullptr;
+    double* scratch = nullptr;
+};
+
+// One job of a beagleCalculateEdgeHessian call: a contiguous range of the patterns, with its own
+// accumulators and scratch (all allocated before any job starts) and its outcome
+struct HessianWorker {                  // one slot worker's scratch: the X tile, the lift temporary, P_c as doubles,
+    std::vector<double> X, Lt, Pd, acc; // and the per-slot sums of a pass (4 case-2 sums, then case 1, T each)
+};
+
+struct HessianJob {
+    int first = 0, count = 0;           // the patterns [first, first + count)
+    int B = 1, TX = 1, T = 1;           // pattern block size; X tile and cache pass, in slots
+    std::unique_ptr<double[]> A;        // m x m (cases above the diagonal, sum omega g g^T on and below), zeroed
+                                        // by the job itself (calcEdgeHessianRange), so the jobs zero in parallel
+    std::vector<double> D, grad;        // m, m
+    std::vector<double> G, z1, z2, u, pz, sv, w, f1, f2, Pd, Qd, pb, qb, g, gs, lPrime, lk, rho, omega;  // scratch
+    std::vector<HessianWorker> workers; // slot workers: [0] runs on the job's thread, [w] on pool thread helperBase + w - 1
+    int helperBase = 0;
+    size_t slotFlops = 0;               // the least work per worker that a split of a node's slots must give
+    int returnCode = 0;
+    bool floatingPoint = false;
+};
 
 struct MtbdKernelRates {
     int d;
@@ -346,6 +387,12 @@ protected:
     double* gAutoPartitionOutSumLogLikelihoods;
     std::shared_future<void>* gFutures;
 
+    // beagleCalculateEdgeHessian's own pool: the threads asked for by setCPUThreadCount (THREADING_CPP), whatever the
+    // pattern count, since the Hessian's work grows with the square of the branch count. Started by the first
+    // threaded Hessian call, stopped with the instance or when the thread count changes
+    int kRequestedThreadCount = 1;
+    threadData* gHessianThreads = nullptr;
+    int kHessianThreadCount = 0;
     static const int kMtbdRouteNone = 0;
     static const int kMtbdRouteEigen = 1;
     static const int kMtbdRouteEigenComplex = 2;
@@ -953,6 +1000,16 @@ public:
                                  double *outDerivatives,
                                  double *outSumDerivatives,
                                  double *outSumSquaredDerivatives);
+
+    int calculateEdgeHessian(const int* postBufferIndices,
+                             const int* preBufferIndices,
+                             const int* derivativeMatrixIndices,
+                             const int* categoryWeightsIndices,
+                             int count,
+                             const BeagleOperation* preOrderOperations,
+                             int operationCount,
+                             double* outSumDerivatives,
+                             double* outHessian);
 
     int calculateCrossProducts(const int *postBufferIndices,
                                const int *preBufferIndices,
@@ -1753,6 +1810,10 @@ protected:
     // stops and joins the threads of the pool, if there is one, and frees their operation buffers
     void stopThreads();
 
+    // the Hessian pool with `threads` threads (started if needed); stopHessianThreads stops and joins it
+    threadData* hessianThreads(int threads);
+    void stopHessianThreads();
+
     // OPS: the integers per operation (BEAGLE_BASTA_OP_COUNT, or 9 for the _v5 functions)
     template <int OPS = BEAGLE_BASTA_OP_COUNT>
     void updateInnerBastaPartials(const int* operations, // TODO make protected
@@ -1806,6 +1867,28 @@ protected:
                             int matrixAdjointBufferBase,
                             REALTYPE* popSizeGradOut);
 
+    // beagleCalculateEdgeHessian (BeagleCPUImpl.hpp): the tree from the pre-order operations through the shared
+    // builder (buildHessianTopology, HessianTopology.h) with this view, then the Hessian itself
+    struct HessianInstanceView : public HessianTopologyPolicy {
+        const BeagleCPUImpl* impl;
+        explicit HessianInstanceView(const BeagleCPUImpl* i) : impl(i) {}
+        int bufferCount() const override { return impl->kBufferCount; }
+        int matrixCount() const override { return impl->kMatrixCount; }
+        bool isCompact(int b) const override { return impl->gTipStates[b] != NULL; }
+        bool hasPartials(int b) const override { return impl->gPartials[b] != NULL; }
+        bool matrixSet(int x) const override { return impl->gTransitionMatrices[x] != NULL; }
+        bool pFromSibling() const override { return false; }
+    };
+    int calcEdgeHessian(const HessianTopology& t, const double* categoryWeights,
+                        double* outSumDerivatives, double* outHessian);
+    int calcEdgeHessianRange(const HessianTopology& t, const double* categoryWeights, HessianJob& job);
+    // the per-slot work of the Hessian's passes (HessianSlotPass); the 4-state and SSE classes override it
+    virtual void calcHessianSlots(const HessianSlotPass& p);
+    // the BLAS threads of work that one thread of this instance does alone (blasThreadsBegin,
+    // BeagleCPUAdjointBatched.hpp): the instance's threads (setCPUThreadCount's, or its pool's), or 1
+    int blasThreadsOfInstance() const {
+        return std::max(std::max(1, kRequestedThreadCount), kThreadingEnabled ? kNumThreads : 1);
+    }
     int eigenBasisBlocks(const REALTYPE* evals, int hasComplexEigenvalues, int* blockStarts, int* blockDims);
 
     void addEigenBasisTerms(const REALTYPE* evec, const REALTYPE* ievc, const REALTYPE* evals,

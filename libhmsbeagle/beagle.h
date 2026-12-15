@@ -1116,29 +1116,41 @@ BEAGLE_DLLEXPORT int beagleSetTransitionMatrices(int instance,
  * transition matrix along *that child's own branch*.
  *
  * For beagleUpdatePrePartials_v5() (pre-order), the same six fields are
- * reused with different roles: "child1" names this node's *parent* buffer
- * and the transition matrix to reach it, "child2" names this node's
- * *sibling* buffer and the transition matrix along the *sibling's own
- * branch*. Concretely: child1Partials = index of the parent's own pre-order
- * ("TOP") buffer; child1TransitionMatrix = the transition matrix along the
- * *parent's own branch* (NOT this node's branch) — pass BEAGLE_OP_NONE here
- * ONLY if child1Partials is the literal tree-root prior buffer (no branch
- * above it to propagate through). For every other (deeper) parent, passing
- * BEAGLE_OP_NONE is a silent correctness bug: the library skips propagating
- * the parent's TOP partial through the parent's own branch before combining
- * it with the sibling, producing a plausible-looking but wrong partial (no
- * crash, no NaN) that corrupts any downstream gradient computed from it.
- * child2Partials/child2TransitionMatrix are always the sibling's own buffer
- * and its own branch's transition matrix, with no such special case.
+ * reused with different roles: child1Partials is this node's *parent*
+ * pre-order buffer (or the root prior buffer when the parent is the root),
+ * and child2Partials / child2TransitionMatrix are this node's *sibling*
+ * post-order buffer and the transition matrix along the *sibling's own
+ * branch* (child2Partials = BEAGLE_OP_NONE when there is no sibling).
+ * child1TransitionMatrix depends on partialsType:
  *
- * Example: for a rooted tree ((A,B):C, D) with root R, pre-order buffers
- * built via BEAGLE_PARTIALS_TOP need, among others:
+ * - BEAGLE_PARTIALS_BOTTOM (also beagleUpdatePrePartials() and
+ *   beagleUpdatePrePartialsByPartition(), which take no partialsType): the
+ *   pre-order partial sits at the bottom of this node's branch, so
+ *   child1TransitionMatrix is the transition matrix along *this node's own
+ *   branch*. It is never BEAGLE_OP_NONE, also when the parent is the root.
+ * - BEAGLE_PARTIALS_TOP: the pre-order partial sits at the top of this
+ *   node's branch, so child1TransitionMatrix is the transition matrix along
+ *   the *parent's own branch*. Pass BEAGLE_OP_NONE ONLY when child1Partials
+ *   is the root prior buffer (the parent is the root and has no branch).
+ *   For any deeper parent, BEAGLE_OP_NONE is a silent correctness bug: the
+ *   parent's partial is not propagated through the parent's branch, giving a
+ *   plausible-looking but wrong partial (no crash, no NaN) that corrupts any
+ *   gradient computed from it.
+ *
+ * Example: for a rooted tree ((A,B):C, D) with root R, the pre-order
+ * operations include, with BEAGLE_PARTIALS_BOTTOM:
+ *   { C, ..., R, matrix(C), D, matrix(D) }   // this node's own branch, also below the root
+ *   { A, ..., C, matrix(A), B, matrix(B) }
+ *   { B, ..., C, matrix(B), A, matrix(A) }
+ * and with BEAGLE_PARTIALS_TOP:
  *   { C, ..., R, BEAGLE_OP_NONE, D, matrix(D) }   // C's parent R IS the root
  *   { A, ..., C, matrix(C),      B, matrix(B) }   // A's parent C is NOT the root
- *   { B, ..., C, matrix(C),      A, matrix(A) }   // B's parent C is NOT the root
+ *   { B, ..., C, matrix(C),      A, matrix(A) }
  * (destinationPartials/destinationScaleWrite/destinationScaleRead omitted
- * above for brevity.) See beagleUpdatePrePartials_v5() and, for a worked
- * multi-level example, `examples/hmctest/adjointtest4.cpp`.
+ * above for brevity; "R" is the root prior buffer and C, A, B in the first
+ * two slots are pre-order buffers, D, B, A in the fifth slot post-order
+ * buffers.) See beagleUpdatePrePartials_v5() and, for a worked multi-level
+ * example, `examples/hmctest/adjointtest4.cpp`.
  *
  * Degree-2 (single-child) nodes, e.g. at epoch transition times along a
  * branch: set child2Partials to BEAGLE_OP_NONE (child2TransitionMatrix is
@@ -1159,7 +1171,7 @@ typedef struct {
     int destinationScaleWrite;  /**< index of scaling buffer to write to (if set to BEAGLE_OP_NONE then calculation of new scalers is disabled)  */
     int destinationScaleRead;   /**< index of scaling buffer to read from (if set to BEAGLE_OP_NONE then use of existing scale factors is disabled)  */
     int child1Partials;         /**< index of first child partials buffer (post-order) or parent partials buffer (pre-order) */
-    int child1TransitionMatrix; /**< index of transition matrix of first partials child buffer (post-order) or of the PARENT's own branch (pre-order; BEAGLE_OP_NONE only if child1Partials is the literal root prior — see struct-level doc) */
+    int child1TransitionMatrix; /**< index of transition matrix of first partials child buffer (post-order); pre-order: this node's own branch with BEAGLE_PARTIALS_BOTTOM (never BEAGLE_OP_NONE), the PARENT's own branch with BEAGLE_PARTIALS_TOP (BEAGLE_OP_NONE only if child1Partials is the root prior) — see struct-level doc */
     int child2Partials;         /**< index of second child partials buffer (post-order) or sibling partials buffer (pre-order) */
     int child2TransitionMatrix; /**< index of transition matrix of second partials child buffer (post-order) or of the sibling's own branch (pre-order) */
 } BeagleOperation;
@@ -1198,15 +1210,15 @@ BEAGLE_DLLEXPORT int beagleUpdatePartials(const int instance,
  * ///TODO: consider > 3 degree nodes?
  *
  * IMPORTANT — see the BeagleOperation doc for the full field-reuse contract.
- * Each operation's child1TransitionMatrix (reused here as "the transition
- * matrix to the parent") must be BEAGLE_OP_NONE ONLY when child1Partials is
- * the literal tree-root prior buffer. For any deeper parent (itself a
- * previously-computed pre-order buffer from an earlier operation, in this
- * call or an earlier one), child1TransitionMatrix must be that parent
- * node's own transition-matrix index. Passing BEAGLE_OP_NONE for a
- * non-root parent silently skips propagating the parent's partial through
- * its own branch and produces an incorrect (but not obviously invalid)
- * result with no error return — this is not caught by the implementation.
+ * Each operation's child1TransitionMatrix depends on partialsType. With
+ * BEAGLE_PARTIALS_BOTTOM (and with beagleUpdatePrePartials(), which takes no
+ * partialsType) it is this node's own transition-matrix index, never
+ * BEAGLE_OP_NONE. With BEAGLE_PARTIALS_TOP it is the parent node's own
+ * transition-matrix index, and BEAGLE_OP_NONE ONLY when child1Partials is
+ * the root prior buffer. Passing BEAGLE_OP_NONE for a non-root parent under
+ * TOP silently skips propagating the parent's partial through its own branch
+ * and produces an incorrect (but not obviously invalid) result with no error
+ * return — this is not caught by the implementation.
  *
  * Scaling (instances with BEAGLE_FLAG_PREORDER_SCALE_READ): an operation divides its destination by the scale factors in
  * destinationScaleRead, unless that is BEAGLE_OP_NONE or (BEAGLE_PARTIALS_BOTTOM on the CPU) destinationScaleWrite is given;
@@ -1649,6 +1661,73 @@ BEAGLE_DLLEXPORT int beagleCalculateAdjointDerivative(
         const int operationCount,
         double *outSumDerivatives,
         double *outSumSquaredDerivatives);
+
+/**
+ * @brief Calculate the Hessian (and gradient) of the log likelihood with respect to every branch
+ *
+ * Computes H[i][j] = d^2 log L / (d tau_i d tau_j) for all branches of one rooted tree, and optionally the gradient,
+ * where for every rate category c P_b^(c) = exp(tau_b A_b^(c)) and derivativeMatrixIndices[b] holds A_b^(c) (for
+ * branch lengths r_c Q; category rates are not applied separately), as written by beagleSetDifferentialMatrix.
+ *
+ * Requires: current post-order partials of every node (any scaling mode); BEAGLE_PARTIALS_BOTTOM pre-order partials
+ * of every non-root node computed with preOrderOperations (pre-order rescaling allowed, and needed on deep trees);
+ * the root prior in the parent buffer of the root's children; category weights at categoryWeightsIndices[0];
+ * pattern weights set. preOrderOperations must be the complete BOTTOM list: one operation per non-root node, in any
+ * order, naming the transition matrices that produced both the post-order and the pre-order partials. Scale buffers
+ * and the operations' scale fields are not read: each node's rescaling is recovered from the stored partials. TOP
+ * operation lists are rejected. Degree-2 nodes (child2Partials = BEAGLE_OP_NONE) are allowed. If a degree-2 node's
+ * two segments share A, or the model is reversible with stationary root frequencies, H is singular. Synchronous;
+ * must not run concurrently with another call on the same instance. Dense CPU implementations compute it. With CPU
+ * threads (BEAGLE_FLAG_THREADING_CPP and beagleSetCPUThreadCount, at any pattern count) the patterns, and the
+ * descendant branches of each node when there are threads left, are split over that many threads.
+ *
+ * GPU: dense double-precision instances on CUDA, OpenCL and TinyGPU GPUs compute it, with the same codes as the CPU
+ * and results bitwise reproducible on a given device; on OpenCL the first call builds the Hessian's kernels. They
+ * refuse first, before any argument check, with BEAGLE_ERROR_NO_IMPLEMENTATION in single precision, on OpenCL CPU
+ * devices, on spectral instances, and when the device cannot build or run the kernels; degree-2 nodes (the root
+ * included) give BEAGLE_ERROR_NO_IMPLEMENTATION after the topology checks, and more than 46,340 branches, or scratch
+ * the device cannot allocate, give BEAGLE_ERROR_OUT_OF_MEMORY. A device error during the call returns
+ * BEAGLE_ERROR_OUT_OF_MEMORY or BEAGLE_ERROR_GENERAL on OpenCL and TinyGPU; on CUDA it exits, as in other calls. The GPU rescales pre-order partials only through
+ * destinationScaleRead (BEAGLE_FLAG_PREORDER_SCALE_READ, above); without it a deep tree's pre-order partials
+ * underflow and the call returns BEAGLE_ERROR_FLOATING_POINT. Differences from the CPU: internal buffers and matrices
+ * always count as set; categoryWeightsIndices[0] must have been written by beagleSetCategoryWeights. Under
+ * BEAGLE_FLAG_PREORDER_TRANSPOSE_MANUAL (the GPU default) with more than 4 padded states, each pre-order operation
+ * names the transposed copy of its own branch's matrix (as for beagleUpdatePrePartials), so the branch's
+ * untransposed P is taken from its sibling's child2TransitionMatrix and only the sibling's post buffer is checked.
+ *
+ * @param instance                 Instance number (input)
+ * @param postBufferIndices        Post-order partials or compact tip-state buffer of each branch's child node (input)
+ * @param preBufferIndices         BOTTOM pre-order partials buffer of each branch's child node (input)
+ * @param derivativeMatrixIndices  Differential matrix A_b of each branch (input)
+ * @param categoryWeightsIndices   Category weights (input; only [0] is used)
+ * @param count                    Number of branches = number of non-root nodes (input)
+ * @param preOrderOperations       The BOTTOM pre-order operations (input, operationCount)
+ * @param operationCount           Number of valid operations; must equal count (input)
+ * @param outSumDerivatives        Gradient d log L / d tau_b, count values in branch order (output, may be NULL)
+ * @param outHessian               count*count values, row-major, symmetric, in branch (input-array) order (output)
+ *
+ * @return BEAGLE_SUCCESS
+ *         BEAGLE_ERROR_GENERAL               NULL argument, or inconsistent inputs (post-order partials not built
+ *                                            from the named matrices)
+ *         BEAGLE_ERROR_OUT_OF_RANGE          count, operationCount, an index, a buffer that is not set, or operations
+ *                                            that do not form one rooted tree
+ *         BEAGLE_ERROR_NO_IMPLEMENTATION     spectral instances; GPU instances (see above)
+ *         BEAGLE_ERROR_OUT_OF_MEMORY
+ *         BEAGLE_ERROR_FLOATING_POINT        a local likelihood underflowed or an output is not finite (outputs written)
+ *         Outputs are written only on BEAGLE_SUCCESS or BEAGLE_ERROR_FLOATING_POINT. Exception: an OpenCL or TinyGPU
+ *         device error while H is copied out may leave outHessian partly written (the call then returns
+ *         BEAGLE_ERROR_OUT_OF_MEMORY or BEAGLE_ERROR_GENERAL).
+ */
+BEAGLE_DLLEXPORT int beagleCalculateEdgeHessian(int instance,
+                                                const int* postBufferIndices,
+                                                const int* preBufferIndices,
+                                                const int* derivativeMatrixIndices,
+                                                const int* categoryWeightsIndices,
+                                                int count,
+                                                const BeagleOperation* preOrderOperations,
+                                                int operationCount,
+                                                double* outSumDerivatives,
+                                                double* outHessian);
 
 /**
  * @brief Calculate site log likelihoods and derivatives along an edge

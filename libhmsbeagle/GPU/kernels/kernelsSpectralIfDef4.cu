@@ -358,7 +358,7 @@
 
 /* Auto-scaling: detect overflow/underflow per pattern, rescale if needed, and
  * write the per-pattern exponent to scalingFactors[matrix*totalPatterns+pattern]
- * as a signed char.  Reuses sQ1[patIdx][*] as scratch for the per-pattern
+ * as AUTO_SCALE_EXPONENT (16 bits in double precision).  Reuses sQ1[patIdx][*] as scratch for the per-pattern
  * max-exponent reduction, after a fence: SPECTRAL_FROM_EIGEN_BOTH_GPU has none,
  * and the threads of a pattern row need not run in lockstep (CUDA since Volta).
  * Thread 0 of each pattern row does a linear scan so correctness does not
@@ -386,7 +386,7 @@
                 ? ldexp(sigTmp, expTmp - maxExp) \
                 : tmpPartial; \
         if (state == 0 && pattern < totalPatterns) \
-            scalingFactors[matrix * totalPatterns + pattern] = (signed char)maxExp; \
+            scalingFactors[matrix * totalPatterns + pattern] = (AUTO_SCALE_EXPONENT)maxExp; \
     }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -673,7 +673,7 @@ KW_GLOBAL_KERNEL void kernelPartialsPartialsAutoScaleSpectral(
         KW_GLOBAL_VAR REAL* KW_RESTRICT evec2,
         KW_GLOBAL_VAR REAL* KW_RESTRICT eigenValues2,
         KW_GLOBAL_VAR REAL* KW_RESTRICT distances2,
-        KW_GLOBAL_VAR signed char* KW_RESTRICT scalingFactors,
+        KW_GLOBAL_VAR AUTO_SCALE_EXPONENT* KW_RESTRICT scalingFactors,
         int totalPatterns) {
     SPECTRAL_INDICES_GPU()
     SPECTRAL_COMMON_SMEM_GPU()
