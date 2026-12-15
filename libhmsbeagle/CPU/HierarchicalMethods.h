@@ -37,11 +37,10 @@ inline bool hierarchicalShapeCompiled(int stateCount) {
 }
 const int kHierarchicalGroupLanes = 128;
 const int kHierarchicalGroupMaxLanes = 256;
-const int kHierarchicalGroupMaxStates = 128;
-const int kHierarchicalColumnMaxStates = 128;
 const int kHierarchicalFusedDefaultMinStates = 5;
 const size_t kHierarchicalTableBudget = 64 * 1024 * 1024;
 const int kHierarchicalAggregateMinStates = 9;
+const int kHierarchicalAggregateFusedMinStates = 129;
 const int kHierarchicalAggregateGroupMin = 4;
 const size_t kHierarchicalTopologyCacheSize = 8;
 const int kHierarchicalRaggedAlign = 8;

@@ -139,11 +139,11 @@ int BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::createInstance(int tipCount,
         kKernel = kHierarchicalKernelDense;
     else if (kernel != NULL && std::strcmp(kernel, "fused") == 0)
         kKernel = kHierarchicalKernelFused;
-    kGroupLanes = kStateCount <= kHierarchicalGroupMaxStates ? kHierarchicalGroupLanes : 0;
+    kGroupLanes = kHierarchicalGroupLanes;
     if (const char* groupEnv = getenv("BEAGLE_HRATE_GROUP")) {
         const int g = atoi(groupEnv);
         const int line = (int) (128 / sizeof(REALTYPE));
-        if (kGroupLanes > 0 && g >= line && g <= kHierarchicalGroupMaxLanes && g % line == 0)
+        if (g >= line && g <= kHierarchicalGroupMaxLanes && g % line == 0)
             kGroupLanes = g;
     }
     kGroupOrder = kHierarchicalOrderCategory;
@@ -151,10 +151,9 @@ int BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::createInstance(int tipCount,
         if (std::strcmp(orderEnv, "group") == 0)
             kGroupOrder = kHierarchicalOrderGroup;
     const bool fusedDefault = kKernel == kHierarchicalKernelShape && kStateCount >= kHierarchicalFusedDefaultMinStates;
-    kFusedBand = (kKernel == kHierarchicalKernelFused || fusedDefault) && kGroupLanes > 0;
+    kFusedBand = kKernel == kHierarchicalKernelFused || fusedDefault;
     const char* gatherEnv = getenv("BEAGLE_HRATE_GATHER");
-    kColumnGather = kFusedBand && kStateCount <= kHierarchicalColumnMaxStates &&
-                    !(gatherEnv != NULL && std::strcmp(gatherEnv, "off") == 0);
+    kColumnGather = kFusedBand && !(gatherEnv != NULL && std::strcmp(gatherEnv, "off") == 0);
     kTableBudget = kHierarchicalTableBudget;
     if (const char* budgetEnv = getenv("BEAGLE_HRATE_TABLE_BUDGET"))
         kTableBudget = (size_t) std::strtoull(budgetEnv, NULL, 10);
@@ -196,7 +195,7 @@ int BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::createInstance(int tipCount,
         kFlags |= BEAGLE_FLAG_HIERARCHICAL_AGGREGATE_OFF;
     kMayAggregate = kAggregateMode == kHierarchicalAggregateOn ||
                     (kAggregateMode == kHierarchicalAggregateAuto && kStateCount >= kHierarchicalAggregateMinStates &&
-                     !kSmallBand && !kFusedBand);
+                     !kSmallBand && (!kFusedBand || kStateCount >= kHierarchicalAggregateFusedMinStates));
     kAggregateGroupMin = kHierarchicalAggregateGroupMin;
     if (const char* groupMinEnv = getenv("BEAGLE_HRATE_AGGREGATE_GROUP_MIN"))
         kAggregateGroupMin = std::max(2, atoi(groupMinEnv));
