@@ -7751,8 +7751,11 @@ void BeagleCPUImpl<BEAGLE_CPU_GENERIC>::autoRescalePartials(REALTYPE* destP,
         if (expMax != 0) {
             for (int l = 0; l < kCategoryCount; l++) {
                 int offset = l * kPaddedPatternCount * kPartialsPaddedStateCount + patternOffset;
-                for (int i = 0; i < kStateCount; i++)
-                    destP[offset++] *= static_cast<REALTYPE>(pow(2.0, -expMax));
+                for (int i = 0; i < kStateCount; i++) {
+                    // multiply in double: in single precision 2^-expMax overflows to infinity for a subnormal max
+                    destP[offset] = static_cast<REALTYPE>(destP[offset] * pow(2.0, -expMax));
+                    offset++;
+                }
             }
         }
     }
