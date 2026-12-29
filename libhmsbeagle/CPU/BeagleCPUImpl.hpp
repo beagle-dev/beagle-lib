@@ -190,7 +190,6 @@ BeagleCPUImpl<BEAGLE_CPU_GENERIC>::~BeagleCPUImpl() {
         }
         if (gAutoScaleBuffers)
             free(gAutoScaleBuffers);
-        free(gActiveScalingFactors);
         if (gScaleBuffers[0] != NULL)
             free(gScaleBuffers[0]);
     } else {
@@ -469,11 +468,10 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::createInstance(int tipCount,
         if (gAutoScaleBuffers == NULL)
             throw std::bad_alloc();
         for (int i = 0; i < kScaleBufferCount; i++) {
-            gAutoScaleBuffers[i] = (signed short*) malloc(sizeof(signed short) * scaleBufferSize);
+            gAutoScaleBuffers[i] = (signed short*) calloc(scaleBufferSize, sizeof(signed short));
             if (gAutoScaleBuffers[i] == 0L)
                 throw std::bad_alloc();
         }
-        gActiveScalingFactors = (int*) malloc(sizeof(int) * kInternalPartialsBufferCount);
         gScaleBuffers = (REALTYPE**) malloc(sizeof(REALTYPE*));
         gScaleBuffers[0] = (REALTYPE*) malloc(sizeof(REALTYPE) * scaleBufferSize);
     } else {
@@ -775,7 +773,6 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::growBufferCounts(int partialsBufferCount,
     int** newTipStates = NULL;
     REALTYPE** newScaleBuffers = NULL;
     signed short** newAutoScaleBuffers = NULL;
-    int* newActiveScalingFactors = NULL;
     REALTYPE** newTransitionMatrices = NULL;
     int** newThreadOperations = NULL;  // one replacement array per thread
     int* newAutoPartitionOperations = NULL;
@@ -798,17 +795,13 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::growBufferCounts(int partialsBufferCount,
     if (ok && growScale) {
         if (autoScaling) {
             newAutoScaleBuffers = (signed short**) calloc(newScale, sizeof(signed short*));
-            newActiveScalingFactors = (int*) malloc(sizeof(int) * newInternal);
-            ok = (newAutoScaleBuffers != NULL && newActiveScalingFactors != NULL);
+            ok = (newAutoScaleBuffers != NULL);
             if (ok) {
                 memcpy(newAutoScaleBuffers, gAutoScaleBuffers, sizeof(signed short*) * kScaleBufferCount);
                 for (int i = kScaleBufferCount; ok && i < newScale; i++) {
-                    newAutoScaleBuffers[i] = (signed short*) malloc(sizeof(signed short) * scaleBufferSize);
+                    newAutoScaleBuffers[i] = (signed short*) calloc(scaleBufferSize, sizeof(signed short));
                     ok = (newAutoScaleBuffers[i] != NULL);
                 }
-                memcpy(newActiveScalingFactors, gActiveScalingFactors, sizeof(int) * kInternalPartialsBufferCount);
-                for (int i = kInternalPartialsBufferCount; i < newInternal; i++)
-                    newActiveScalingFactors[i] = 0;
             }
         } else {
             newScaleBuffers = (REALTYPE**) calloc(newScale, sizeof(REALTYPE*));
@@ -876,7 +869,6 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::growBufferCounts(int partialsBufferCount,
                 free(newAutoScaleBuffers[i]);
         }
         free(newAutoScaleBuffers);
-        free(newActiveScalingFactors);
         if (newScaleBuffers != NULL) {
             for (int i = kScaleBufferCount; i < newScale; i++)
                 free(newScaleBuffers[i]);
@@ -908,9 +900,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::growBufferCounts(int partialsBufferCount,
     if (growScale) {
         if (autoScaling) {
             free(gAutoScaleBuffers);
-            free(gActiveScalingFactors);
             gAutoScaleBuffers = newAutoScaleBuffers;
-            gActiveScalingFactors = newActiveScalingFactors;
         } else {
             free(gScaleBuffers);
             gScaleBuffers = newScaleBuffers;
@@ -4857,7 +4847,9 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::upPartials(bool byPartition,
         REALTYPE* scalingFactors = NULL;
 
         if (kFlags & BEAGLE_FLAG_SCALING_AUTO) {
-            gActiveScalingFactors[parIndex - kTipCount] = 0;
+            // Each partition owns its exponents. Zero denotes an unscaled pattern.
+            signed short* exponents = gAutoScaleBuffers[parIndex - kTipCount];
+            std::fill(exponents + startPattern, exponents + endPattern, 0);
             if (tipStates1 == 0 && tipStates2 == 0)
                 rescale = 2;
         } else if (kFlags & BEAGLE_FLAG_SCALING_ALWAYS) {
@@ -4949,10 +4941,29 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::upPartials(bool byPartition,
             } else {
                 if (rescale == 2) {
                     int sIndex = parIndex - kTipCount;
-                    calcPartialsPartialsAutoScaling(destPartials,partials1,matrices1,partials2,matrices2,
-                                                     &gActiveScalingFactors[sIndex]);
-                    if (gActiveScalingFactors[sIndex])
-                        autoRescalePartials(destPartials, gAutoScaleBuffers[sIndex]);
+                    int active = 0;
+                    if (byPartition) {
+                        calcPartialsPartials(destPartials, partials1, matrices1, partials2, matrices2,
+                                             startPattern, endPattern);
+                        for (int l = 0; l < kCategoryCount && !active; ++l) {
+                            for (int k = startPattern; k < endPattern && !active; ++k) {
+                                const int offset = (l * kPaddedPatternCount + k) * kPartialsPaddedStateCount;
+                                for (int i = 0; i < kStateCount; ++i) {
+                                    int exponent;
+                                    frexp(destPartials[offset + i], &exponent);
+                                    if (abs(exponent) > scalingExponentThreshold) {
+                                        active = 1;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        calcPartialsPartialsAutoScaling(destPartials, partials1, matrices1, partials2,
+                                                       matrices2, &active);
+                    }
+                    if (active)
+                        autoRescalePartials(destPartials, gAutoScaleBuffers[sIndex], startPattern, endPattern);
 
                 } else if (rescale == 0) {
                     calcPartialsPartialsFixedScaling(destPartials,partials1,matrices1,partials2,
@@ -5090,7 +5101,9 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::upPrePartialsBottom(bool byPartition,
         REALTYPE *scalingFactors = NULL;
 
         if (kFlags & BEAGLE_FLAG_SCALING_AUTO) {
-            gActiveScalingFactors[parIndex - kTipCount] = 0;
+            // Each partition owns its exponents. Zero denotes an unscaled pattern.
+            signed short* exponents = gAutoScaleBuffers[parIndex - kTipCount];
+            std::fill(exponents + startPattern, exponents + endPattern, 0);
 //            if (siblingStates == 0)
                 rescale = 2;
         } else if (kFlags & BEAGLE_FLAG_SCALING_ALWAYS) {
@@ -5152,8 +5165,6 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::upPrePartialsBottom(bool byPartition,
 //            if (rescale == 2) {
 //                //                    int sIndex = parIndex - kTipCount;
 //                //                    calcPartialsPartialsAutoScaling(destPartials,partials1,matrices1,partials2,matrices2,
-//                //                                                    &gActiveScalingFactors[sIndex]);
-//                //                    if (gActiveScalingFactors[sIndex])
 //                //                        autoRescalePartials(destPartials, gAutoScaleBuffers[sIndex]);
 //
 //            } else if (rescale == 0) {
@@ -6324,12 +6335,9 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::accumulateScaleFactors(const int* scaling
             cumulativeScaleBuffer[j] =  0;
         for(int i=0; i<count; i++) {
             int sIndex = scalingIndices[i] - kTipCount;
-            if (gActiveScalingFactors[sIndex]) {
-                const signed short* scaleBuffer = gAutoScaleBuffers[sIndex];
-                for(int j=0; j<kPatternCount; j++) {
-                    cumulativeScaleBuffer[j] += M_LN2 * scaleBuffer[j];
-                }
-            }
+            const signed short* scaleBuffer = gAutoScaleBuffers[sIndex];
+            for (int j = 0; j < kPatternCount; j++)
+                cumulativeScaleBuffer[j] += M_LN2 * scaleBuffer[j];
         }
 
     } else {
@@ -7728,10 +7736,8 @@ void BeagleCPUImpl<BEAGLE_CPU_GENERIC>::rescalePartialsByPartition(REALTYPE* des
 
 BEAGLE_CPU_TEMPLATE
 void BeagleCPUImpl<BEAGLE_CPU_GENERIC>::autoRescalePartials(REALTYPE* destP,
-                                              signed short* scaleFactors) {
-
-
-    for (int k = 0; k < kPatternCount; k++) {
+                                              signed short* scaleFactors, int startPattern, int endPattern) {
+    for (int k = startPattern; k < endPattern; k++) {
         REALTYPE max = 0;
         const int patternOffset = k * kPartialsPaddedStateCount;
         for (int l = 0; l < kCategoryCount; l++) {

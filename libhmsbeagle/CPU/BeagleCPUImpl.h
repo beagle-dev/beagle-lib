@@ -162,8 +162,6 @@ protected:
 
     signed short** gAutoScaleBuffers;
 
-    int* gActiveScalingFactors;
-
     // There will be kMatrixCount transitionMatrices.
     // Each kStateCount x (kStateCount+1) matrix that is flattened
     //  into a single array
@@ -1706,7 +1704,7 @@ protected:
                                             const int partitionIndex);
 
     virtual void autoRescalePartials(REALTYPE *destP,
-    		                     signed short *scaleFactors);
+                                     signed short *scaleFactors, int startPattern, int endPattern);
 
     virtual int getPaddedPatternsModulus();
 

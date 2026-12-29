@@ -79,10 +79,8 @@ namespace beagle {
             using BeagleCPUImpl<BEAGLE_CPU_GENERIC>::accumulateScaleFactorsByPartition;
             using BeagleCPUImpl<BEAGLE_CPU_GENERIC>::rescalePartials;
             using BeagleCPUImpl<BEAGLE_CPU_GENERIC>::rescalePartialsByPartition;
-            using BeagleCPUImpl<BEAGLE_CPU_GENERIC>::autoRescalePartials;
             using BeagleCPUImpl<BEAGLE_CPU_GENERIC>::removeScaleFactors;
 
-            using BeagleCPUImpl<BEAGLE_CPU_GENERIC>::gActiveScalingFactors;
             using BeagleCPUImpl<BEAGLE_CPU_GENERIC>::gAutoScaleBuffers;
 
             using BeagleCPUImpl<BEAGLE_CPU_GENERIC>::kThreadingEnabled;

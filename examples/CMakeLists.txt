@@ -118,6 +118,10 @@ endif(BUILD_SSE)
 
 add_test(hmctest hmctest)
 
+add_executable(autoscalingtest partitionscaletest/autoscalingtest.cpp)
+target_link_libraries(autoscalingtest hmsbeagle hmsbeagle-cpu ${CMAKE_DL_LIBS})
+add_test(autoscalingtest autoscalingtest)
+
 # beagleUpdatePrePartialsByPartition (3 arguments, BOTTOM) and its _v5 against the whole-pattern pre-order updates on
 # the CPU; written in C, so that it also compiles beagle.h as C
 add_executable(prepartialstest

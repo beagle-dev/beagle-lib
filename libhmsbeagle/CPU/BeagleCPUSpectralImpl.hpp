@@ -553,7 +553,8 @@ int BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::upPartials(bool byPartition,
         REALTYPE* scalingFactors = NULL;
 
         if (kFlags & BEAGLE_FLAG_SCALING_AUTO) {
-            gActiveScalingFactors[parIndex - kTipCount] = 0;
+            signed short* exponents = gAutoScaleBuffers[parIndex - kTipCount];
+            std::fill(exponents + startPattern, exponents + endPattern, 0);
             if (tipStates1 == 0 && tipStates2 == 0)
                 rescale = 2;
         } else if (kFlags & BEAGLE_FLAG_SCALING_ALWAYS) {
@@ -655,15 +656,8 @@ int BeagleCPUSpectralImpl<BEAGLE_CPU_GENERIC>::upPartials(bool byPartition,
                 }
             } else {
                 if (rescale == 2) {
-                    int sIndex = parIndex - kTipCount;
-                    // calcPartialsPartialsAutoScaling(destPartials,partials1,matrices1,partials2,matrices2,
-                    //                                  &gActiveScalingFactors[sIndex]);
                     fprintf(stderr, "calcPartialsPartialsAutoScaling is not yet implemented for spectral representation\n");
                     exit(-1);
-                    if (gActiveScalingFactors[sIndex]) {
-                        autoRescalePartials(destPartials, gAutoScaleBuffers[sIndex]);
-                    }
-
                 } else if (rescale == 0) {
                     spectralPartialsPartials(destPartials, partials1, branchEigenIndex1, partials2, branchEigenIndex2,
                                              scalingFactors, startPattern, endPattern, currentPartition);
