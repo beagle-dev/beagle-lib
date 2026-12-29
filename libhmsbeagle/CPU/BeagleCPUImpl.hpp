@@ -5852,7 +5852,7 @@ BEAGLE_CPU_TEMPLATE
             calcRootLogLikelihoodsByAutoPartitionAsync(bufferIndices,
                                                        categoryWeightsIndices,
                                                        stateFrequenciesIndices,
-                                                       cumulativeScaleIndices,
+                                                       &cumulativeScalingFactorIndex,
                                                        gAutoPartitionIndices,
                                                        gAutoPartitionOutSumLogLikelihoods);
 
@@ -6546,7 +6546,7 @@ BEAGLE_CPU_TEMPLATE
                                                            probabilityIndices,
                                                            categoryWeightsIndices,
                                                            stateFrequenciesIndices,
-                                                           cumulativeScaleIndices,
+                                                           &cumulativeScalingFactorIndex,
                                                            gAutoPartitionIndices,
                                                            gAutoPartitionOutSumLogLikelihoods);
 
