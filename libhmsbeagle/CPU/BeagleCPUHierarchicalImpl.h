@@ -79,6 +79,8 @@ namespace beagle {
             bool kRescaleRows;
             bool kFusedBand;
             bool kColumnGather;
+            int kFusedAggregate = 0;
+            std::vector<std::vector<int>> gAggregateTipStates;
             size_t kTableBudget;
             size_t gTableBytes;
             int kGroupLanes;
@@ -388,6 +390,9 @@ namespace beagle {
                                REALTYPE* cumulativeScaleFactors,
                                int k);
 
+            void buildAggregateTipStates();
+            void prepareAggregateTables(const int* operations, int count, int numOps);
+            bool aggregateTableReady(const HierarchicalSlot<REALTYPE>& slot);
             void aggregatedPartials(int parIndex,
                                     int child1Index,
                                     const int* states1,

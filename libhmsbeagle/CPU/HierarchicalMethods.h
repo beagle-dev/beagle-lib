@@ -133,6 +133,10 @@ struct HierarchicalSlot {
     unsigned long tableFrequencyStamp = 0;
     bool tableSet = false;
     std::vector<REALTYPE> columnTable;
+    std::vector<REALTYPE> aggregateTable;
+    unsigned long aggregateTableStamp = 0;
+    unsigned long aggregateTableFrequencyStamp = 0;
+    bool aggregateTableSet = false;
     int topologyId = -1;
     std::vector<REALTYPE> prZ0Internal;
     unsigned long prZ0Stamp = 0;
