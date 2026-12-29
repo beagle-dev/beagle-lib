@@ -4866,7 +4866,10 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::upPartials(bool byPartition,
         } else if (kFlags & BEAGLE_FLAG_SCALING_DYNAMIC) { // TODO: this is a quick and dirty implementation just so it returns correct results
             if (tipStates1 == 0 && tipStates2 == 0) {
                 rescale = 1;
-                removeScaleFactors(&readScalingIndex, 1, cumulativeScaleIndex);
+                if (byPartition)
+                    removeScaleFactorsByPartition(&readScalingIndex, 1, cumulativeScaleIndex, currentPartition);
+                else
+                    removeScaleFactors(&readScalingIndex, 1, cumulativeScaleIndex);
                 scalingFactors = gScaleBuffers[writeScalingIndex];
             }
         } else if (writeScalingIndex >= 0) {
