@@ -5100,7 +5100,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::upPrePartialsBottom(bool byPartition,
                    BEAGLE_FLAG_SCALING_DYNAMIC) { // TODO: this is a quick and dirty implementation just so it returns correct results
 //            if (siblingStates == 0) {
                 rescale = 1;
-                removeScaleFactors(&readScalingIndex, 1, cumulativeScaleIndex);
+                // Pre-order normalization writes a local scaler only. Preserve the post-order total.
                 scalingFactors = gScaleBuffers[writeScalingIndex];
 //            }
         } else if (writeScalingIndex >= 0) {
