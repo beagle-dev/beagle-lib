@@ -128,6 +128,11 @@ target_link_libraries(prepartialstest
 		${CMAKE_DL_LIBS})
 add_test(prepartialstest prepartialstest)
 
+add_executable(scaleindextest partitionscaletest/scaleindextest.cpp)
+target_link_libraries(scaleindextest hmsbeagle hmsbeagle-cpu ${CMAKE_DL_LIBS})
+add_test(scaleindextest scaleindextest)
+set_tests_properties(scaleindextest PROPERTIES SKIP_RETURN_CODE 77)
+
 # the 9-integer BASTA _v5 functions and the population-size buffers against the 8-integer BASTA functions on the CPU
 # (and with --gpu, below, on a GPU); written in C, so that it also compiles BastaOperation_v5 as C
 add_executable(bastav5test
