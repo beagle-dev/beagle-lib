@@ -639,9 +639,8 @@ private:
             check(same(readMatrix(r.instance, index), readMatrix(g.instance, index)),
                   "matrix " + std::to_string(index) + " differs");
         for (double l : r.logL) check(std::isfinite(l), "root log likelihood is not finite");
-        // after growth, the old buffers and scale factors still give the first root log likelihood (DYNAMIC's
-        // cumulative scale buffer also takes the pre-order rescaling)
-        if (c.scaling != DYNAMIC) check(g.logL.size() > 1 && g.logL[1] == g.logL[0], "old buffers changed by growth");
+        // Pre-order normalization leaves the post-order cumulative scale intact.
+        check(g.logL.size() > 1 && g.logL[1] == g.logL[0], "old buffers changed by growth");
     }
 };
 
