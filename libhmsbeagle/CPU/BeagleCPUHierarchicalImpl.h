@@ -81,7 +81,10 @@ namespace beagle {
             bool kColumnGather;
             int kFusedAggregate = 0;
             std::vector<std::vector<int>> gAggregateTipStates;
+            std::vector<std::vector<int>> gAggregateTipColumns;
+            unsigned long gAggregateTipGeneration = 0;
             size_t kTableBudget;
+            double kAggregateTableMin;
             size_t gTableBytes;
             int kGroupLanes;
             int kGroupOrder;
@@ -392,7 +395,8 @@ namespace beagle {
 
             void buildAggregateTipStates();
             void prepareAggregateTables(const int* operations, int count, int numOps);
-            bool aggregateTableReady(const HierarchicalSlot<REALTYPE>& slot);
+            bool aggregateTableCurrent(const HierarchicalSlot<REALTYPE>& slot);
+            bool aggregateTableReady(const HierarchicalSlot<REALTYPE>& slot, int child);
             void aggregatedPartials(int parIndex,
                                     int child1Index,
                                     const int* states1,

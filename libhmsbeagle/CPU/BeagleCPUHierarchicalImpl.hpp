@@ -155,10 +155,13 @@ int BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::createInstance(int tipCount,
     const char* gatherEnv = getenv("BEAGLE_HRATE_GATHER");
     kColumnGather = kFusedBand && !(gatherEnv != NULL && std::strcmp(gatherEnv, "off") == 0);
     const char* fusedAggregateEnv = getenv("BEAGLE_HRATE_FUSED_AGGREGATE");
-    kFusedAggregate = !kColumnGather || kStateCount > 128 ? 0 : (fusedAggregateEnv == NULL ? 2 : atoi(fusedAggregateEnv));
+    kFusedAggregate = !kColumnGather ? 0 : (fusedAggregateEnv == NULL ? 2 : atoi(fusedAggregateEnv));
     kTableBudget = kHierarchicalTableBudget;
     if (const char* budgetEnv = getenv("BEAGLE_HRATE_TABLE_BUDGET"))
         kTableBudget = (size_t) std::strtoull(budgetEnv, NULL, 10);
+    kAggregateTableMin = kCategoryCount == 1 ? kHierarchicalAggregateTableMin : kHierarchicalAggregateTableMinCategories;
+    if (const char* tableEnv = getenv("BEAGLE_HRATE_AGGREGATE_TABLE_MIN"))
+        kAggregateTableMin = atof(tableEnv);
     gTableBytes = 0;
     kShapeMaxStates = kHierarchicalShapeMaxStates;
     if (const char* shapeEnv = getenv("BEAGLE_HRATE_SHAPE_MAX"))
@@ -323,27 +326,43 @@ void BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::buildAggregateTipStates() {
     if (kFusedAggregate == 0)
         return;
     gAggregateTipStates.assign(kTipCount, std::vector<int>());
+    gAggregateTipColumns.assign(kTipCount, std::vector<int>());
+    gAggregateTipGeneration++;
+    std::vector<char> seen(kStateCount + 1);
     for (int t = 0; t < kTipCount; t++) {
         const int* states = gTipStates[t];
         if (states == NULL)
             continue;
         std::vector<int>& ordered = gAggregateTipStates[t];
         ordered.resize(kPatternCount);
+        std::fill(seen.begin(), seen.end(), 0);
         for (int j = 0; j < kPatternCount; j++) {
             const int state = states[gAggregateOrder[j]];
             if (state < 0) {
                 ordered.clear();
                 break;
             }
-            ordered[j] = std::min(state, kStateCount);
+            const int column = std::min(state, kStateCount);
+            ordered[j] = column * kStateCount;
+            seen[column] = 1;
         }
+        for (int x = 0; x <= kStateCount; x++)
+            if (seen[x])
+                gAggregateTipColumns[t].push_back(x);
     }
 }
 
 BEAGLE_CPU_TEMPLATE
-bool BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::aggregateTableReady(const HierarchicalSlot<REALTYPE>& slot) {
+bool BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::aggregateTableCurrent(const HierarchicalSlot<REALTYPE>& slot) {
     return slot.aggregateTableSet && slot.aggregateTableStamp == slot.stamp &&
+           slot.aggregateTableGeneration == gAggregateTipGeneration &&
            slot.aggregateTableFrequencyStamp == gFrequencyStamp;
+}
+
+BEAGLE_CPU_TEMPLATE
+bool BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::aggregateTableReady(const HierarchicalSlot<REALTYPE>& slot,
+                                                                        int child) {
+    return aggregateTableCurrent(slot) && (slot.aggregateTableTip == child || slot.aggregateTableTip < 0);
 }
 
 BEAGLE_CPU_TEMPLATE
@@ -353,17 +372,54 @@ void BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::prepareAggregateTables(const
     if (!gAggregated || kFusedAggregate == 0)
         return;
     std::vector<REALTYPE> sumH(2 * kStateCount - 1);
+    int workLive = -1;
+    double work = 0.0;
     for (int op = 0; op < count; op++) {
         const int* operation = operations + op * numOps;
         const int last = operation[5] == BEAGLE_OP_NONE ? 3 : 5;
+        int needed[2];
+        int neededCount = 0;
+        double cells = 0.0;
         for (int m = 3; m <= last; m += 2) {
             const int child = operation[m];
             if (child >= kTipCount || gAggregateTipStates[child].empty())
                 continue;
-            HierarchicalSlot<REALTYPE>& slot = gSlots[operation[m + 1]];
-            if (aggregateTableReady(slot) || slot.ops->mrca.empty())
+            const HierarchicalSlot<REALTYPE>& slot = gSlots[operation[m + 1]];
+            if (aggregateTableReady(slot, child) || slot.ops->mrca.empty())
                 continue;
-            hierarchicalAggregateTable(slot, gStateFrequencies[0], kStateCount, kCategoryCount, sumH.data());
+            needed[neededCount++] = m;
+            cells += (double) kStateCount * gAggregateTipColumns[child].size();
+        }
+        if (neededCount == 0)
+            continue;
+        const int live = liveSlotOf(gSlots[operation[4]].topologyId);
+        if (live != workLive) {
+            work = 0.0;
+            for (size_t b = 0; b < gAggregateBlocks.size(); b++) {
+                const HierarchicalAggregateBlock& block = gAggregateBlocks[b];
+                const int k = gAggregateOrder[block.first];
+                work += (double) block.count * gClasses[gClassOfPattern[k]].reduced[live].stateCount;
+            }
+            workLive = live;
+        }
+        if (neededCount * work < kAggregateTableMin * cells)
+            continue;
+        for (int i = 0; i < neededCount; i++) {
+            const int child = operation[needed[i]];
+            HierarchicalSlot<REALTYPE>& slot = gSlots[operation[needed[i] + 1]];
+            if (aggregateTableReady(slot, child))
+                continue;
+            const bool extend = aggregateTableCurrent(slot);
+            if (!slot.aggregateTableSet) {
+                const size_t bytes = (size_t) kCategoryCount * kStateCount * (kStateCount + 1) * sizeof(REALTYPE);
+                if (gTableBytes + bytes > kTableBudget)
+                    continue;
+                gTableBytes += bytes;
+            }
+            hierarchicalAggregateTable(slot, gStateFrequencies[0], kStateCount, kCategoryCount,
+                                       extend ? NULL : &gAggregateTipColumns[child], sumH.data());
+            slot.aggregateTableTip = extend ? -1 : child;
+            slot.aggregateTableGeneration = gAggregateTipGeneration;
             slot.aggregateTableStamp = slot.stamp;
             slot.aggregateTableFrequencyStamp = gFrequencyStamp;
             slot.aggregateTableSet = true;
@@ -401,8 +457,8 @@ void BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::aggregatedPartials(int parIn
                           ? gAggregateTipStates[child1Index].data() : NULL;
     const int* ordered2 = kFusedAggregate > 0 && !singleChild && states2 && !gAggregateTipStates[child2Index].empty()
                           ? gAggregateTipStates[child2Index].data() : NULL;
-    const bool column1 = ordered1 != NULL && aggregateTableReady(slot1);
-    const bool column2 = ordered2 != NULL && aggregateTableReady(*slot2);
+    const bool column1 = ordered1 != NULL && aggregateTableReady(slot1, child1Index);
+    const bool column2 = ordered2 != NULL && aggregateTableReady(*slot2, child2Index);
     const bool fusedBlocks = kFusedAggregate > 0 && (column1 || ragged1) && (singleChild || column2 || ragged2) &&
                              (column1 || column2 || (kFusedAggregate >= 2 && !singleChild));
 
@@ -438,12 +494,18 @@ void BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::aggregatedPartials(int parIn
         } else if (kFusedAggregate >= 2 && rows1 && rows2) {
             if (C == 1)
                 hierarchicalAggregateLane<true, 1>(slot1, *slot2, red, S, C, rows1, rows2, 0, dest, U);
+            else if (C == 4 && kHierarchicalFixedPair)
+                hierarchicalAggregateLane<true, 4>(slot1, *slot2, red, S, C, rows1, rows2, 0, dest, U);
             else
                 hierarchicalAggregateLane<true, 0>(slot1, *slot2, red, S, C, rows1, rows2, 0, dest, U);
         } else if (C == 1) {
             hierarchicalLaneChild<false, 1>(slot1, red, S, 1, s1, row1, rows1, dest, U);
             if (!singleChild)
                 hierarchicalLaneChild<true, 1>(*slot2, red, S, 1, s2, row2, rows2, dest, U);
+        } else if (C == 4) {
+            hierarchicalLaneChild<false, 4>(slot1, red, S, C, s1, row1, rows1, dest, U);
+            if (!singleChild)
+                hierarchicalLaneChild<true, 4>(*slot2, red, S, C, s2, row2, rows2, dest, U);
         } else {
             hierarchicalLaneChild<false, 0>(slot1, red, S, C, s1, row1, rows1, dest, U);
             if (!singleChild)
@@ -527,24 +589,24 @@ void BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::aggregatedPartials(int parIn
                     hierarchicalAggregateCoef(*slot2, red, S, l, h2);
                 if (singleChild) {
                     if (scaled)
-                        hierarchicalAggregateBlockColumns<true, false>(red, S, c1, t1, c2, t2, d, stride, mx, n);
+                        hierarchicalAggregateBlockColumns<true, false>(red, c1, t1, c2, t2, d, stride, mx, n);
                     else
-                        hierarchicalAggregateBlockColumns<false, false>(red, S, c1, t1, c2, t2, d, stride, mx, n);
+                        hierarchicalAggregateBlockColumns<false, false>(red, c1, t1, c2, t2, d, stride, mx, n);
                 } else if (column1 && column2) {
                     if (scaled)
-                        hierarchicalAggregateBlockColumns<true, true>(red, S, c1, t1, c2, t2, d, stride, mx, n);
+                        hierarchicalAggregateBlockColumns<true, true>(red, c1, t1, c2, t2, d, stride, mx, n);
                     else
-                        hierarchicalAggregateBlockColumns<false, true>(red, S, c1, t1, c2, t2, d, stride, mx, n);
+                        hierarchicalAggregateBlockColumns<false, true>(red, c1, t1, c2, t2, d, stride, mx, n);
                 } else if (column2) {
                     if (scaled)
-                        hierarchicalAggregateBlockColumn<true>(red, S, h1, in1, c2, t2, d, stride, mx, U, n);
+                        hierarchicalAggregateBlockColumn<true>(red, h1, in1, c2, t2, d, stride, mx, U, n);
                     else
-                        hierarchicalAggregateBlockColumn<false>(red, S, h1, in1, c2, t2, d, stride, mx, U, n);
+                        hierarchicalAggregateBlockColumn<false>(red, h1, in1, c2, t2, d, stride, mx, U, n);
                 } else if (column1) {
                     if (scaled)
-                        hierarchicalAggregateBlockColumn<true>(red, S, h2, in2, c1, t1, d, stride, mx, U, n);
+                        hierarchicalAggregateBlockColumn<true>(red, h2, in2, c1, t1, d, stride, mx, U, n);
                     else
-                        hierarchicalAggregateBlockColumn<false>(red, S, h2, in2, c1, t1, d, stride, mx, U, n);
+                        hierarchicalAggregateBlockColumn<false>(red, h2, in2, c1, t1, d, stride, mx, U, n);
                 } else {
                     if (scaled)
                         hierarchicalAggregateBlockPair<true>(red, h1, h2, in1, in2, d, stride, mx, U, n);

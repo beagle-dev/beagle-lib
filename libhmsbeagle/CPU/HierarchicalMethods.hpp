@@ -1369,14 +1369,15 @@ void hierarchicalAggregateTable(HierarchicalSlot<REALTYPE>& slot,
                                 const REALTYPE* pi,
                                 int stateCount,
                                 int categoryCount,
+                                const std::vector<int>* states,
                                 REALTYPE* __restrict__ sumH) {
     const int S = stateCount;
     const int n = S - 1;
-    const int width = S + 1;
+    const int columns = states != NULL ? (int) states->size() : S + 1;
     const int* pre = slot.ops->preOps.data();
     const int* parentOf = slot.ops->parentOf.data();
     const int* mrca = slot.ops->mrca.data();
-    slot.aggregateTable.resize((size_t) categoryCount * S * width);
+    slot.aggregateTable.resize((size_t) categoryCount * S * (S + 1));
     for (int l = 0; l < categoryCount; l++) {
         const REALTYPE* H = slot.values.data() + (size_t) l * hierarchicalBlockLength(S);
         const REALTYPE* prZ0 = H + n;
@@ -1387,16 +1388,21 @@ void hierarchicalAggregateTable(HierarchicalSlot<REALTYPE>& slot,
                 if (child >= S)
                     sumH[child] = H[child - S] + sumH[pre[3 * t]];
             }
-        REALTYPE* T = slot.aggregateTable.data() + (size_t) l * S * width;
-        for (int x = 0; x < S; x++) {
-            REALTYPE* __restrict__ row = T + (size_t) x * width;
-            const int* __restrict__ m = mrca + (size_t) x * S;
-            for (int y = 0; y < x; y++)
-                row[y] = pi[y] * sumH[m[y]];
-            row[x] = prZ0[x] + pi[x] * sumH[parentOf[x]];
-            for (int y = x + 1; y < S; y++)
-                row[y] = pi[y] * sumH[m[y]];
-            row[S] = REALTYPE(1);
+        REALTYPE* T = slot.aggregateTable.data() + (size_t) l * S * (S + 1);
+        for (int j = 0; j < columns; j++) {
+            const int y = states != NULL ? (*states)[j] : j;
+            REALTYPE* __restrict__ column = T + (size_t) y * S;
+            if (y == S) {
+                std::fill(column, column + S, REALTYPE(1));
+                continue;
+            }
+            const int* __restrict__ m = mrca + (size_t) y * S;
+            const REALTYPE p = pi[y];
+            for (int x = 0; x < y; x++)
+                column[x] = p * sumH[m[x]];
+            column[y] = prZ0[y] + p * sumH[parentOf[y]];
+            for (int x = y + 1; x < S; x++)
+                column[x] = p * sumH[m[x]];
         }
     }
 }
@@ -1450,7 +1456,6 @@ void hierarchicalAggregateBlockPair(const HierarchicalReduced<REALTYPE>& red,
 
 template <bool Scaled, typename REALTYPE>
 void hierarchicalAggregateBlockColumn(const HierarchicalReduced<REALTYPE>& red,
-                                      int S,
                                       const REALTYPE* h,
                                       const REALTYPE* in,
                                       const int* __restrict__ states,
@@ -1471,7 +1476,7 @@ void hierarchicalAggregateBlockColumn(const HierarchicalReduced<REALTYPE>& red,
         REALTYPE* __restrict__ out = dest + (size_t) x * stride;
         const REALTYPE* __restrict__ v = V + (size_t) (parent[x] - Sc) * n;
         const REALTYPE* __restrict__ tip = in + (size_t) x * stride;
-        const REALTYPE* __restrict__ row = table + (size_t) rep[x] * (S + 1);
+        const REALTYPE* __restrict__ row = table + rep[x];
         const REALTYPE a = h[Sc - 1 + x];
         for (int j = 0; j < n; j++) {
             const REALTYPE d = (v[j] + a * tip[j]) * row[states[j]];
@@ -1482,7 +1487,6 @@ void hierarchicalAggregateBlockColumn(const HierarchicalReduced<REALTYPE>& red,
 
 template <bool Scaled, bool Pair, typename REALTYPE>
 void hierarchicalAggregateBlockColumns(const HierarchicalReduced<REALTYPE>& red,
-                                       int S,
                                        const int* __restrict__ states1,
                                        const REALTYPE* table1,
                                        const int* __restrict__ states2,
@@ -1494,8 +1498,8 @@ void hierarchicalAggregateBlockColumns(const HierarchicalReduced<REALTYPE>& red,
     const int* rep = red.repOfRow.data();
     for (int x = 0; x < red.stateCount; x++) {
         REALTYPE* __restrict__ out = dest + (size_t) x * stride;
-        const REALTYPE* __restrict__ row1 = table1 + (size_t) rep[x] * (S + 1);
-        const REALTYPE* __restrict__ row2 = Pair ? table2 + (size_t) rep[x] * (S + 1) : NULL;
+        const REALTYPE* __restrict__ row1 = table1 + rep[x];
+        const REALTYPE* __restrict__ row2 = Pair ? table2 + rep[x] : NULL;
         for (int j = 0; j < n; j++) {
             const REALTYPE d = Pair ? row1[states1[j]] * row2[states2[j]] : row1[states1[j]];
             out[j] = Scaled ? d * inv[j] : d;
@@ -1521,7 +1525,7 @@ void hierarchicalAggregateLane(const HierarchicalSlot<REALTYPE>& slot1,
     const REALTYPE* __restrict__ H2 = slot2.values.data();
     const REALTYPE* __restrict__ z1 = slot1.prZ0Internal.data();
     const REALTYPE* __restrict__ z2 = slot2.prZ0Internal.data();
-    const REALTYPE* __restrict__ table = slot2.aggregateTable.data();
+    const REALTYPE* __restrict__ table = Pair ? NULL : slot2.aggregateTable.data() + (size_t) state2 * S;
     const REALTYPE* __restrict__ pi = red.piRed.data();
     const int* __restrict__ rep = red.repOfRow.data();
     REALTYPE* __restrict__ X = U + (size_t) (2 * Sc - 1) * C;
@@ -1563,7 +1567,7 @@ void hierarchicalAggregateLane(const HierarchicalSlot<REALTYPE>& slot1,
         for (int j = 0, end = (int) list.size(); j < end; j += 3) {
             const size_t c = (size_t) o[j] * C, p = (size_t) o[j + 1] * C;
             const int f = o[j + 2];
-            const REALTYPE* __restrict__ row = Pair ? NULL : table + (size_t) rep[o[j]] * (S + 1) + state2;
+            const REALTYPE* __restrict__ row = Pair ? NULL : table + rep[o[j]];
             for (int l = 0; l < C; l++) {
                 const REALTYPE d = U[p + l] + A1[l * step + f] * in1[c + l];
                 dest[c + l] = d * (Pair ? X[p + l] + A2[l * step + f] * in2[c + l] : row[l * tableBlock]);
@@ -1587,10 +1591,10 @@ void hierarchicalAggregateColumns(const REALTYPE* __restrict__ table1,
     const size_t tableBlock = (size_t) S * (S + 1);
     const int* __restrict__ rep = red.repOfRow.data();
     for (int x = 0; x < red.stateCount; x++) {
-        const size_t row = (size_t) rep[x] * (S + 1);
+        const size_t row1 = (size_t) state1 * S + rep[x], row2 = (size_t) state2 * S + rep[x];
         for (int l = 0; l < C; l++) {
-            const REALTYPE d = table1[l * tableBlock + row + state1];
-            dest[(size_t) x * C + l] = Pair ? d * table2[l * tableBlock + row + state2] : d;
+            const REALTYPE d = table1[l * tableBlock + row1];
+            dest[(size_t) x * C + l] = Pair ? d * table2[l * tableBlock + row2] : d;
         }
     }
 }

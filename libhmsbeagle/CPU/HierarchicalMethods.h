@@ -39,6 +39,13 @@ const int kHierarchicalGroupLanes = 128;
 const int kHierarchicalGroupMaxLanes = 256;
 const int kHierarchicalFusedDefaultMinStates = 5;
 const size_t kHierarchicalTableBudget = 64 * 1024 * 1024;
+const double kHierarchicalAggregateTableMin = 0.8;
+const double kHierarchicalAggregateTableMinCategories = 1.6;
+#if defined(__GNUC__) && !defined(__clang__)
+const bool kHierarchicalFixedPair = true;
+#else
+const bool kHierarchicalFixedPair = false;
+#endif
 const int kHierarchicalAggregateMinStates = 9;
 const int kHierarchicalAggregateFusedMinStates = 129;
 const int kHierarchicalAggregateGroupMin = 4;
@@ -137,6 +144,8 @@ struct HierarchicalSlot {
     unsigned long aggregateTableStamp = 0;
     unsigned long aggregateTableFrequencyStamp = 0;
     bool aggregateTableSet = false;
+    int aggregateTableTip = -1;
+    unsigned long aggregateTableGeneration = 0;
     int topologyId = -1;
     std::vector<REALTYPE> prZ0Internal;
     unsigned long prZ0Stamp = 0;
