@@ -14,6 +14,7 @@
 #ifndef HIERARCHICALMETHODS_HPP_
 #define HIERARCHICALMETHODS_HPP_
 
+#include <limits>
 #include <algorithm>
 #include <cmath>
 #include <string>
@@ -115,9 +116,8 @@ inline int decodeHierarchicalModel(const double* eigenVectors,
     const int n = stateCount - 1;
     int header;
     if (eigenVectors == NULL || eigenValues == NULL ||
-        !hierarchicalIndex(eigenValues[0], 0, 1 << 30, header) ||
-        header / kHierarchicalBundleVersionShift != kHierarchicalModelVersion ||
-        header % kHierarchicalBundleVersionShift != n)
+        !hierarchicalIndex(eigenValues[0], 0, std::numeric_limits<int>::max(), header) ||
+        header - kHierarchicalModelVersion * kHierarchicalBundleVersionShift != n)
         return BEAGLE_ERROR_OUT_OF_RANGE;
     HierarchicalOps ops;
     if (!hierarchicalTriples(eigenVectors, stateCount, ops.postOps))
@@ -335,9 +335,8 @@ int unpackHierarchicalBundle(const double* bundle,
     const int blockLength = hierarchicalBlockLength(stateCount);
 
     int header;
-    if (!hierarchicalIndex(bundle[0], 0, 1 << 30, header) ||
-        header / kHierarchicalBundleVersionShift != kHierarchicalBundleVersion ||
-        header % kHierarchicalBundleVersionShift != internalCount)
+    if (!hierarchicalIndex(bundle[0], 0, std::numeric_limits<int>::max(), header) ||
+        header - kHierarchicalBundleVersion * kHierarchicalBundleVersionShift != internalCount)
         return BEAGLE_ERROR_OUT_OF_RANGE;
 
     std::shared_ptr<HierarchicalOps> ops = std::make_shared<HierarchicalOps>();
@@ -882,12 +881,13 @@ void hierarchicalTransitionMatrices(const HierarchicalSlot<REALTYPE>& slot,
         depth[pre[3 * t + 2]] = depth[p] + 1;
     }
 
-    std::vector<int> mrca(stateCount * stateCount);
+    const size_t width = stateCount;
+    std::vector<int> mrca(width * width);
     for (int x = 0; x < stateCount; x++) {
         for (int y = 0; y < stateCount; y++) {
             int a = x, b = y;
             if (a == b) {
-                mrca[x * stateCount + y] = a;
+                mrca[x * width + y] = a;
                 continue;
             }
             while (depth[a] > depth[b]) a = parentOf[a];
@@ -896,7 +896,7 @@ void hierarchicalTransitionMatrices(const HierarchicalSlot<REALTYPE>& slot,
                 a = parentOf[a];
                 b = parentOf[b];
             }
-            mrca[x * stateCount + y] = a;
+            mrca[x * width + y] = a;
         }
     }
 
@@ -916,13 +916,13 @@ void hierarchicalTransitionMatrices(const HierarchicalSlot<REALTYPE>& slot,
             }
         }
 
-        double* out = outMatrices + l * stateCount * stateCount;
+        double* out = outMatrices + l * width * width;
         for (int x = 0; x < stateCount; x++) {
             for (int y = 0; y < stateCount; y++) {
                 if (x == y)
-                    out[x * stateCount + y] = (double) prZ0[x] + (double) pi[x] * sumH[parentOf[x]];
+                    out[x * width + y] = (double) prZ0[x] + (double) pi[x] * sumH[parentOf[x]];
                 else
-                    out[x * stateCount + y] = (double) pi[y] * sumH[mrca[x * stateCount + y]];
+                    out[x * width + y] = (double) pi[y] * sumH[mrca[x * width + y]];
             }
         }
     }
@@ -1011,7 +1011,7 @@ void hierarchicalColumnTable(HierarchicalSlot<REALTYPE>& slot,
     const int S = stateCount;
     const int n = S - 1;
     const int blockLength = hierarchicalBlockLength(S);
-    const int width = S + 1;
+    const size_t width = S + 1;
     const int* pre = slot.ops->preOps.data();
     const int* parentOf = slot.ops->parentOf.data();
     const int* mrca = slot.ops->mrca.data();
@@ -1037,7 +1037,7 @@ void hierarchicalColumnTable(HierarchicalSlot<REALTYPE>& slot,
                 if (x == y)
                     v = (double) prZ0[x] + (double) pi[x] * sumH[parentOf[x]];
                 else
-                    v = (double) pi[y] * sumH[mrca[x * S + y]];
+                    v = (double) pi[y] * sumH[mrca[(size_t) x * S + y]];
                 T[x * width + y] = (REALTYPE) v;
                 rowSum += v;
             }

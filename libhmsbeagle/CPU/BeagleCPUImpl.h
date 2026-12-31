@@ -1773,6 +1773,7 @@ protected:
 
     // true when gTransitionMatrices[i] is allocated only once index i is first written densely (spectral)
     virtual bool denseMatricesOnDemand() const { return false; }
+    virtual size_t adjointPartitionLength() const { return (size_t) kStateCount * kStateCount; }
 
     // the dense matrix of index i, allocated if needed; NULL if out of memory
     REALTYPE* writableMatrix(int matrixIndex);

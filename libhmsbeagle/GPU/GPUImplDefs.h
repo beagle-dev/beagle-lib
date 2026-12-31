@@ -776,7 +776,7 @@ enum BeagleDeviceImplementationCodes {
 #define BASTA_HEIG_OPS_PER_BLOCK_DP_256             4
 #define BASTA_COAL_EVENTS_PER_BLOCK_DP_256          4
 #ifdef STATE_COUNT
-#if (STATE_COUNT == 4 || STATE_COUNT == 16 || STATE_COUNT == 32 || STATE_COUNT == 48 || STATE_COUNT == 64 || STATE_COUNT == 80 || STATE_COUNT == 128 || STATE_COUNT == 192 || STATE_COUNT == 256 || STATE_COUNT == 384)
+#if (STATE_COUNT == 4 || STATE_COUNT == 16 || STATE_COUNT == 32 || STATE_COUNT == 48 || STATE_COUNT == 64 || STATE_COUNT == 80 || STATE_COUNT == 128 || STATE_COUNT == 192 || STATE_COUNT == 256)
 	#define PADDED_STATE_COUNT	STATE_COUNT
 #else
 	#error *** Precompiler directive state count not defined ***

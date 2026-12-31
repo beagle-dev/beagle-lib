@@ -877,6 +877,7 @@ protected:
     // True when the matrix pool exists only once a matrix is written densely (spectral: matrices hold eigen-systems).
     // Then a dense read of an index that was never written densely returns BEAGLE_ERROR_OUT_OF_RANGE.
     virtual bool denseMatricesOnDemand() const { return false; }
+    virtual int denseMatrixLength() const { return kPaddedStateCount * kPaddedStateCount; }
 
     // ensureBufferCounts' steps for the structures of a derived class sized by the matrix count, called while the
     // counts are still the old ones when the matrix count grows to newMatrixCount. Each returns BEAGLE_SUCCESS, or an

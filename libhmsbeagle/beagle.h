@@ -283,7 +283,8 @@ enum BeagleFlags {
  *   eigenValues[0]               version * 65536 + N (version 1)
  *   eigenValues[1 .. S-1]        lambda for the internal nodes S .. 2S-2, finite and non-negative; 0 marks a
  *                                node that only resolves a multifurcation
- *   eigenVectors[0 .. 3N)        post-order triples, as in the bundle; the pre-order is the reverse list
+ *   eigenVectors[0 .. 3N)        post-order triples, as in the bundle; the pre-order is the reverse list. Nothing
+ *                                after them is read, so the array need not hold S * S values
  *   inverseEigenVectors          ignored
  *
  * A genuine eigen-decomposition fails on the version word; an invalid model is rejected with
@@ -313,7 +314,8 @@ enum BeagleFlags {
  * override (ON, OFF, or neither for automatic). BEAGLE_HRATE_VERBOSE=1 prints the decision to stderr.
  *
  * On GPU there is a CUDA implementation (plugin hmsbeagle-cuda-hierarchical, build option BUILD_CUDA_HIERARCHICAL)
- * for 2 to 384 states; with up to 64 states it takes at most 8 categories. It is used only if
+ * for 2 or more states, as many as the memory of the card holds; with up to 64 states it takes at most 8 categories.
+ * More than 384 states take slower kernels. It is used only if
  * BEAGLE_FLAG_PROCESSOR_GPU or BEAGLE_FLAG_FRAMEWORK_CUDA is asked for, runs in double precision unless BEAGLE_FLAG_PRECISION_SINGLE is asked for, takes manual or no
  * scaling, and never aggregates unobserved states. Pre-order partials, pattern partitions and derivatives return
  * BEAGLE_ERROR_NO_IMPLEMENTATION. Branch values are computed on the card; the environment variable

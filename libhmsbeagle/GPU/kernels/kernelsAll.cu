@@ -3001,8 +3001,6 @@ KW_GLOBAL_KERNEL void kernelBastaReduceAcrossInterval_v5(KW_GLOBAL_VAR REAL* KW_
 // and under CUDA's 48 KB of static shared memory at DP 192 and 256
 #if PADDED_STATE_COUNT < 32
     #define BASTA_MATVEC_K_TILE PADDED_STATE_COUNT
-#elif PADDED_STATE_COUNT >= 384
-    #define BASTA_MATVEC_K_TILE 8
 #elif PADDED_STATE_COUNT >= 192
     #define BASTA_MATVEC_K_TILE 16
 #else

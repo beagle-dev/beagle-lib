@@ -102,6 +102,12 @@ int BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::createInstance(int tipCount,
         fprintf(stderr, "BEAGLE_FLAG_SCALING_AUTO is not yet implemented for hierarchical representation\n");
         return BEAGLE_ERROR_NO_IMPLEMENTATION;
     }
+    if ((double) stateCount * categoryCount * (patternCount + getPaddedPatternsModulus()) >
+        std::numeric_limits<int>::max()) {
+        fprintf(stderr, "BEAGLE: %d states, %d patterns and %d categories are too large for one partials buffer\n",
+                stateCount, patternCount, categoryCount);
+        return BEAGLE_ERROR_OUT_OF_MEMORY;
+    }
     const long long aggregateFlags = (preferenceFlags | requirementFlags) &
                                 (BEAGLE_FLAG_HIERARCHICAL_AGGREGATE_ON | BEAGLE_FLAG_HIERARCHICAL_AGGREGATE_OFF);
     int returnCode = BeagleCPUImpl<BEAGLE_CPU_GENERIC>::createInstance(tipCount, partialsBufferCount,
@@ -164,7 +170,7 @@ int BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::createInstance(int tipCount,
     kSmallBand = (kKernel == kHierarchicalKernelShape || kKernel == kHierarchicalKernelDense) &&
                  kStateCount <= kShapeMaxStates && hierarchicalShapeCompiled(kStateCount);
     const char* rescale = getenv("BEAGLE_HRATE_RESCALE");
-    kRescaleRows = kStateCount * kCategoryCount <= kHierarchicalRescaleMaxRows &&
+    kRescaleRows = (size_t) kStateCount * kCategoryCount <= kHierarchicalRescaleMaxRows &&
                    !(rescale != NULL && std::strcmp(rescale, "legacy") == 0);
     gW.assign((size_t) (kStateCount - 1) * kPaddedPatternCount, REALTYPE(0));
     gV.assign((size_t) (kStateCount - 1) * kPaddedPatternCount, REALTYPE(0));
@@ -807,7 +813,7 @@ int BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::setEigenDecomposition(int eig
         gModels[eigenIndex].ops.topologyId = topologyIdOf(gModels[eigenIndex].ops);
     if (returnCode == BEAGLE_SUCCESS && kSmallBand)
         hierarchicalDetectShape(gModels[eigenIndex].ops, kStateCount);
-    else if (returnCode == BEAGLE_SUCCESS && kColumnGather)
+    else if (returnCode == BEAGLE_SUCCESS && kColumnGather && tableBytes() <= kTableBudget)
         hierarchicalComputeMrca(gModels[eigenIndex].ops, kStateCount);
     return returnCode;
 }
@@ -933,7 +939,7 @@ int BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::setTransitionMatrix(int matri
     }
     if (returnCode == BEAGLE_SUCCESS && kSmallBand)
         hierarchicalDetectShape(*gSlots[matrixIndex].owned, kStateCount);
-    else if (returnCode == BEAGLE_SUCCESS && kColumnGather)
+    else if (returnCode == BEAGLE_SUCCESS && kColumnGather && tableBytes() <= kTableBudget)
         hierarchicalComputeMrca(*gSlots[matrixIndex].owned, kStateCount);
     return returnCode;
 }
@@ -945,7 +951,7 @@ int BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::setTransitionMatrices(const i
                                                                          int count) {
     const int bundleLength = hierarchicalBundleLength(kStateCount, kCategoryCount);
     for (int k = 0; k < count; k++) {
-        int returnCode = setTransitionMatrix(matrixIndices[k], inMatrices + k * bundleLength, 0.0);
+        int returnCode = setTransitionMatrix(matrixIndices[k], inMatrices + (size_t) k * bundleLength, 0.0);
         if (returnCode != BEAGLE_SUCCESS)
             return returnCode;
     }
@@ -2014,11 +2020,16 @@ void BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::prepareClasses(const int* op
 }
 
 BEAGLE_CPU_TEMPLATE
+size_t BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::tableBytes() const {
+    return (size_t) kCategoryCount * kStateCount * ((size_t) kStateCount + 1) * sizeof(REALTYPE);
+}
+
+BEAGLE_CPU_TEMPLATE
 void BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::buildTable(HierarchicalSlot<REALTYPE>& slot) {
     if (tableReady(slot))
         return;
     if (!slot.tableSet) {
-        const size_t bytes = (size_t) kCategoryCount * kStateCount * (kStateCount + 1) * sizeof(REALTYPE);
+        const size_t bytes = tableBytes();
         if (!kSmallBand && gTableBytes + bytes > kTableBudget)
             return;
         gTableBytes += bytes;

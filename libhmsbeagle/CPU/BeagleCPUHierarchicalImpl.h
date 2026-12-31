@@ -277,6 +277,7 @@ namespace beagle {
 
             void prepareTables(const int* operations, int count, int numOps);
 
+            size_t tableBytes() const;
             void buildTable(HierarchicalSlot<REALTYPE>& slot);
 
             bool fusedColumnPartials(REALTYPE* destP,
@@ -598,6 +599,7 @@ namespace beagle {
 
         protected:
             bool denseMatricesOnDemand() const override { return true; }
+            size_t adjointPartitionLength() const override { return 0; }
 
             int getPaddedPatternsModulus() override;
 

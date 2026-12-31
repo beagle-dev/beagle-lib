@@ -3,7 +3,7 @@
 NVCC="$1"
 NVCCFLAGS="$2"
 INCLUDE_DIRS="$3"
-STATE_COUNTS="4 16 32 48 64 80 128 192 256 384"
+STATE_COUNTS="4 16 32 48 64 80 128 192 256"
 
 srcdir="$(cd "$(dirname "$0")" && pwd)"
 outheader="${srcdir}/BeagleCUDAHierarchical_kernels.h"

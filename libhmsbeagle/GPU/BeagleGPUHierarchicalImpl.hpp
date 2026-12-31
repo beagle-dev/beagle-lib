@@ -6,7 +6,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <string>
 
 namespace beagle {
 namespace gpu {
@@ -16,12 +18,15 @@ BEAGLE_GPU_TEMPLATE
 BeagleGPUHierarchicalImpl<BEAGLE_GPU_GENERIC>::BeagleGPUHierarchicalImpl() :
         kModelCount(0), kScalarPatternCount(0), kLeafCount(0), kTreeLength(0), kSlotLength(0), kSlotCapacity(0),
         kTreeCapacity(0), kOperationCapacity(0), kBranchCapacity(0), kBranchValueCapacity(0),
+        kRootCapacity(0), kScratchBlocks(0),
         kDeviceBranches(false), kUploadPending(false), dSlots((GPUPtr) 0), dTrees((GPUPtr) 0), dModelFrequencies((GPUPtr) 0), dOperations((GPUPtr) 0), dBranchValues((GPUPtr) 0),
-        dBranchSlots((GPUPtr) 0), fPartials(0), fPartialsMixedTrees(0), fRescale(0), fBranches(0) {}
+        dBranchSlots((GPUPtr) 0), dScratch((GPUPtr) 0), dRoots((GPUPtr) 0), dRootSums((GPUPtr) 0), fPartials(0),
+        fPartialsMixedTrees(0), fRescale(0), fBranches(0), fRoot(0) {}
 
 BEAGLE_GPU_TEMPLATE
 BeagleGPUHierarchicalImpl<BEAGLE_GPU_GENERIC>::~BeagleGPUHierarchicalImpl() {
-    for (GPUPtr buffer : { dSlots, dTrees, dModelFrequencies, dOperations, dBranchValues, dBranchSlots })
+    for (GPUPtr buffer : { dSlots, dTrees, dModelFrequencies, dOperations, dBranchValues, dBranchSlots,
+                           dScratch, dRoots, dRootSums })
         if (buffer)
             this->gpu->FreeMemory(buffer);
 }
@@ -84,31 +89,43 @@ int BeagleGPUHierarchicalImpl<BEAGLE_GPU_GENERIC>::createInstance(
         return BEAGLE_ERROR_NO_IMPLEMENTATION;
     if (matrixCount < 1)
         return BEAGLE_ERROR_NO_IMPLEMENTATION;
-    if (stateCount < 2 || stateCount > HIERARCHICAL_MAX_STATE_COUNT) {
-        fprintf(stderr, "BEAGLE: the hierarchical CUDA plugin takes 2 to %d states, not %d\n",
-                HIERARCHICAL_MAX_STATE_COUNT, stateCount);
+    if (stateCount < 2)
         return BEAGLE_ERROR_NO_IMPLEMENTATION;
-    }
     if (stateCount <= 4)
         preferenceFlags = (preferenceFlags & ~BEAGLE_FLAG_PARALLELOPS_GRID) | BEAGLE_FLAG_PARALLELOPS_STREAMS;
 
     const int buckets[] = { 4, 16, 32, 48, 64, 80, 128, 192, 256, 384 };
-    const size_t padded = *std::lower_bound(buckets, buckets + 10, stateCount);
+    const size_t padded = stateCount > HIERARCHICAL_LARGEST_SHARED ? ((size_t) stateCount + 15) / 16 * 16 :
+                          *std::lower_bound(buckets, buckets + 10, stateCount);
+    const bool shared = padded <= HIERARCHICAL_LARGEST_SHARED;
     const int tipPartials = tipCount - compactBufferCount;
     const size_t partials = std::max(partialsBufferCount, 2 * tipPartials) + 1;
     const size_t lanes = (size_t) (patternCount + 3) * categoryCount;
     const size_t slotValues = (size_t) categoryCount * (2 * stateCount - 1);
     int rounds = 0;
-    kLeafCount = 1;
-    while (kLeafCount < stateCount) {
-        kLeafCount *= 2;
+    size_t leaves = 1;
+    while (leaves < (size_t) stateCount) {
+        leaves *= 2;
         rounds++;
     }
+    const size_t largestInt = std::numeric_limits<int>::max();
+    if (lanes * padded > largestInt || 4 * leaves > largestInt || (size_t) (4 + rounds) * stateCount > largestInt ||
+        slotValues > largestInt) {
+        fprintf(stderr, "BEAGLE: %d states, %d patterns and %d categories are too large for one buffer on the card\n",
+                stateCount, patternCount, categoryCount);
+        return BEAGLE_ERROR_OUT_OF_MEMORY;
+    }
+    kLeafCount = (int) leaves;
     kTreeLength = (4 + rounds) * stateCount;
+    const size_t scratchValues = 4 * (leaves + stateCount);
+    const size_t allBlocks = (size_t) patternCount * categoryCount * (partialsBufferCount + 1);
+    const size_t blocksInBudget = HIERARCHICAL_SCRATCH_BYTES / (sizeof(double) * scratchValues);
+    kScratchBlocks = shared ? 0 : (int) std::max((size_t) categoryCount, std::min(allBlocks, blocksInBudget));
+    const size_t denseLength = padded <= HIERARCHICAL_LARGEST_PROGRAM ? padded * padded : padded;
     kSlotLength = (int) slotValues;
-    const size_t bytes = sizeof(Real) * (partials * lanes * padded + 2 * padded * padded * eigenDecompositionCount +
+    const size_t bytes = sizeof(Real) * (partials * lanes * padded + 2 * denseLength * eigenDecompositionCount +
                                          (size_t) (scaleBufferCount + 9) * (patternCount + 128)) +
-                         sizeof(double) * slotValues * matrixCount +
+                         sizeof(double) * (slotValues * matrixCount + scratchValues * kScratchBlocks) +
                          sizeof(int) * ((size_t) compactBufferCount * (patternCount + 3) +
                                         (size_t) kTreeLength * eigenDecompositionCount +
                                         (size_t) 9 * matrixCount * categoryCount) + (64 << 20);
@@ -119,11 +136,13 @@ int BeagleGPUHierarchicalImpl<BEAGLE_GPU_GENERIC>::createInstance(
         return BEAGLE_ERROR_OUT_OF_MEMORY;
     }
 
-    int rc = Base::createInstance(tipCount, partialsBufferCount, compactBufferCount, stateCount, patternCount,
+    int rc = Base::createInstance(tipCount, partialsBufferCount, compactBufferCount,
+                                  padded > HIERARCHICAL_LARGEST_PROGRAM ? (int) padded : stateCount, patternCount,
                                   eigenDecompositionCount, matrixCount, categoryCount, scaleBufferCount,
                                   resourceNumber, pluginResourceNumber, preferenceFlags, requirementFlags);
     if (rc != BEAGLE_SUCCESS)
         return rc;
+    this->kStateCount = stateCount;
 
     this->kFlags &= ~(BEAGLE_FLAG_EIGEN_REAL | BEAGLE_FLAG_EIGEN_COMPLEX | BEAGLE_FLAG_INVEVEC_STANDARD |
                       BEAGLE_FLAG_INVEVEC_TRANSPOSED);
@@ -145,9 +164,12 @@ int BeagleGPUHierarchicalImpl<BEAGLE_GPU_GENERIC>::createInstance(
     hRatesAbove.assign(2 * stateCount - 1, 0.0);
     kDeviceBranches = branchesOnDevice();
 
-    fPartials = this->gpu->GetFunction("kernelHierarchicalPartials");
-    fPartialsMixedTrees = this->gpu->GetFunction("kernelHierarchicalPartialsMixedTrees");
-    fRescale = this->gpu->GetFunction("kernelHierarchicalRescale");
+    const std::string kind = padded <= HIERARCHICAL_LARGEST_PROGRAM ? "" : shared ? "Shared" : "Wide";
+    fPartials = this->gpu->GetFunction(("kernelHierarchicalPartials" + kind).c_str());
+    fPartialsMixedTrees = this->gpu->GetFunction(("kernelHierarchicalPartialsMixedTrees" + kind).c_str());
+    fRescale = this->gpu->GetFunction(("kernelHierarchicalRescale" + kind).c_str());
+    if (padded > HIERARCHICAL_LARGEST_PROGRAM)
+        fRoot = this->gpu->GetFunction("kernelHierarchicalRoot");
     fBranches = this->gpu->GetFunction("kernelHierarchicalBranches");
     this->gpu->ResizeStreamCount(1);
 
@@ -156,6 +178,17 @@ int BeagleGPUHierarchicalImpl<BEAGLE_GPU_GENERIC>::createInstance(
     dSlots = this->gpu->TryAllocateMemory(sizeof(double) * slotValues * matrixCount);
     dTrees = this->gpu->TryAllocateMemory(sizeof(unsigned int) * kTreeLength * kTreeCapacity);
     dModelFrequencies = this->gpu->TryAllocateMemory(sizeof(double) * stateCount);
+    if (fRoot) {
+        hRootSums.resize((patternCount + SUM_SITES_BLOCK_SIZE_DP - 1) / SUM_SITES_BLOCK_SIZE_DP);
+        dRootSums = this->gpu->TryAllocateMemory(sizeof(Real) * hRootSums.size());
+        if (!dRootSums)
+            return BEAGLE_ERROR_OUT_OF_MEMORY;
+    }
+    if (kScratchBlocks > 0) {
+        dScratch = this->gpu->TryAllocateMemory(sizeof(double) * scratchValues * kScratchBlocks);
+        if (!dScratch)
+            return BEAGLE_ERROR_OUT_OF_MEMORY;
+    }
     if (!dSlots || !dTrees || !dModelFrequencies ||
         !reserve(dOperations, kOperationCapacity, this->getBufferCount(), sizeof(Operation)))
         return BEAGLE_ERROR_OUT_OF_MEMORY;
@@ -569,6 +602,7 @@ int BeagleGPUHierarchicalImpl<BEAGLE_GPU_GENERIC>::updatePartials(const int* ope
     hLevelOf.resize(operationCount);
     hLevelStart.assign(1, 0);
     std::vector<int> written;
+    const int treeRows = kTreeLength / this->kStateCount;
     bool inLevels = true, mixedTrees = false;
     int rounds = 0;
     for (int op = 0; op < operationCount; op++) {
@@ -604,8 +638,8 @@ int BeagleGPUHierarchicalImpl<BEAGLE_GPU_GENERIC>::updatePartials(const int* ope
         const int tree1 = hBranches[o[4]].tree, tree2 = two ? hBranches[o[6]].tree : tree1;
         operation.slot1 = o[4];
         operation.slot2 = two ? o[6] : o[4];
-        operation.tree1 = tree1 * kTreeLength;
-        operation.tree2 = tree2 * kTreeLength;
+        operation.tree1 = tree1 * treeRows;
+        operation.tree2 = tree2 * treeRows;
         mixedTrees = mixedTrees || tree1 != tree2;
         rounds = std::max(rounds, std::max(hRounds[tree1], hRounds[tree2]));
         operation.write = o[1] >= 0 ? o[1] : -1;
@@ -640,32 +674,15 @@ int BeagleGPUHierarchicalImpl<BEAGLE_GPU_GENERIC>::updatePartials(const int* ope
         return BEAGLE_ERROR_OUT_OF_MEMORY;
     this->gpu->MemcpyHostToDevice(dOperations, hOperations.data(), sizeof(Operation) * operationCount);
 
-    const int S = this->kStateCount, K = kScalarPatternCount, C = this->kCategoryCount;
-    const int perBlock = HIERARCHICAL_PATTERNS_PER_BLOCK(this->kPaddedStateCount);
-    const int blocks = (K + perBlock - 1) / perBlock;
-    const Dim3Int block(this->kPaddedStateCount, std::min(perBlock, K));
-    const int logScalers = (this->kFlags & BEAGLE_FLAG_SCALERS_LOG) ? 1 : 0;
-    const GPUPtr partials = this->getPartialsOrigin();
-    const GPUPtr states = this->getStatesOrigin() ? this->getStatesOrigin() : partials;
-    const GPUPtr scale = this->getScalingFactorsOriginRaw() ? this->getScalingFactorsOriginRaw() : partials;
     for (int level = 0; level < levelCount; level++) {
         for (int first = hLevelStart[level]; first < hLevelStart[level + 1]; first += 65535) {
             const int count = std::min(65535, hLevelStart[level + 1] - first);
-            this->gpu->LaunchKernel(mixedTrees ? fPartialsMixedTrees : fPartials, block, Dim3Int(blocks, C, count), 7, 18,
-                                    dOperations, dTrees, dModelFrequencies, dSlots, partials, states, scale,
-                                    first, S, C, K, this->kPaddedPatternCount,
-                                    this->getPartialsStrideElements(),
-                                    this->getStatesStrideElements(), this->getScaleBufferSizeElements(), logScalers,
-                                    kLeafCount, rounds);
+            launchPartials(first, count, mixedTrees, rounds);
             bool rescale = false;
             for (int i = first; i < first + count; i++)
                 rescale = rescale || hOperations[i].write >= 0;
             if (rescale)
-                this->gpu->LaunchKernel(fRescale, block, Dim3Int(blocks, 1, count), 3, 11,
-                                        dOperations, partials, scale,
-                                        first, S, C, K, this->kPaddedPatternCount,
-                                        this->getPartialsStrideElements(),
-                                        this->getScaleBufferSizeElements(), logScalers);
+                launchRescale(first, count);
         }
         if (!inLevels && cumulativeScalingIndex != BEAGLE_OP_NONE && hOperations[level].write >= 0) {
             const int rc = this->accumulateScaleFactors(&hOperations[level].write, 1, cumulativeScalingIndex);
@@ -676,6 +693,104 @@ int BeagleGPUHierarchicalImpl<BEAGLE_GPU_GENERIC>::updatePartials(const int* ope
     if (inLevels && cumulativeScalingIndex != BEAGLE_OP_NONE && !written.empty())
         return this->accumulateScaleFactors(written.data(), (int) written.size(), cumulativeScalingIndex);
     return BEAGLE_SUCCESS;
+}
+
+BEAGLE_GPU_TEMPLATE
+int BeagleGPUHierarchicalImpl<BEAGLE_GPU_GENERIC>::denseMatrixLength() const {
+    return this->kPaddedStateCount <= HIERARCHICAL_LARGEST_PROGRAM ? Base::denseMatrixLength() :
+                                                                     this->kPaddedStateCount;
+}
+
+BEAGLE_GPU_TEMPLATE
+void BeagleGPUHierarchicalImpl<BEAGLE_GPU_GENERIC>::launchPartials(int first, int count, bool mixedTrees, int rounds) {
+    const int S = this->kStateCount, K = kScalarPatternCount, C = this->kCategoryCount;
+    const int logScalers = (this->kFlags & BEAGLE_FLAG_SCALERS_LOG) ? 1 : 0;
+    const GPUFunction function = mixedTrees ? fPartialsMixedTrees : fPartials;
+    const GPUPtr partials = this->getPartialsOrigin();
+    const GPUPtr states = this->getStatesOrigin() ? this->getStatesOrigin() : partials;
+    const GPUPtr scale = this->getScalingFactorsOriginRaw() ? this->getScalingFactorsOriginRaw() : partials;
+    if (kScratchBlocks == 0) {
+        const int perBlock = HIERARCHICAL_PATTERNS_PER_BLOCK(this->kPaddedStateCount);
+        this->gpu->LaunchKernel(function, Dim3Int(this->kPaddedStateCount, std::min(perBlock, K)),
+                                Dim3Int((K + perBlock - 1) / perBlock, C, count), 7, 18,
+                                dOperations, dTrees, dModelFrequencies, dSlots, partials, states, scale,
+                                first, S, C, K, this->kPaddedPatternCount,
+                                this->getPartialsStrideElements(),
+                                this->getStatesStrideElements(), this->getScaleBufferSizeElements(), logScalers,
+                                kLeafCount, rounds);
+        return;
+    }
+    const int patterns = std::min(K, kScratchBlocks / C);
+    const int together = std::max(1, kScratchBlocks / C / patterns);
+    for (int i = 0; i < count; i += together)
+        for (int k = 0; k < K; k += patterns)
+            this->gpu->LaunchKernel(function, Dim3Int(HIERARCHICAL_WIDE_BLOCK_SIZE),
+                                    Dim3Int(std::min(patterns, K - k), C, std::min(together, count - i)), 8, 21,
+                                    dScratch, dOperations, dTrees, dModelFrequencies, dSlots, partials, states, scale,
+                                    first + i, S, C, K, this->kPaddedPatternCount,
+                                    this->getPartialsStrideElements(),
+                                    this->getStatesStrideElements(), this->getScaleBufferSizeElements(), logScalers,
+                                    kLeafCount, rounds, this->kPaddedStateCount, k);
+}
+
+BEAGLE_GPU_TEMPLATE
+void BeagleGPUHierarchicalImpl<BEAGLE_GPU_GENERIC>::launchRescale(int first, int count) {
+    const int S = this->kStateCount, K = kScalarPatternCount, C = this->kCategoryCount;
+    const bool wide = kScratchBlocks > 0;
+    const int perBlock = wide ? 1 : HIERARCHICAL_PATTERNS_PER_BLOCK(this->kPaddedStateCount);
+    this->gpu->LaunchKernel(fRescale,
+                            Dim3Int(wide ? HIERARCHICAL_WIDE_BLOCK_SIZE : this->kPaddedStateCount,
+                                    std::min(perBlock, K)),
+                            Dim3Int((K + perBlock - 1) / perBlock, 1, count), 3, wide ? 12 : 11,
+                            dOperations, this->getPartialsOrigin(), this->getScalingFactorsOriginRaw(),
+                            first, S, C, K, this->kPaddedPatternCount,
+                            this->getPartialsStrideElements(), this->getScaleBufferSizeElements(),
+                            (this->kFlags & BEAGLE_FLAG_SCALERS_LOG) ? 1 : 0, this->kPaddedStateCount);
+}
+
+BEAGLE_GPU_TEMPLATE
+int BeagleGPUHierarchicalImpl<BEAGLE_GPU_GENERIC>::calculateRootLogLikelihoods(const int* bufferIndices,
+                                                                               const int* categoryWeightsIndices,
+                                                                               const int* stateFrequenciesIndices,
+                                                                               const int* cumulativeScaleIndices,
+                                                                               int count,
+                                                                               double* outSumLogLikelihood) {
+    if (!fRoot)
+        return Base::calculateRootLogLikelihoods(bufferIndices, categoryWeightsIndices, stateFrequenciesIndices,
+                                                 cumulativeScaleIndices, count, outSumLogLikelihood);
+    if (count < 1)
+        return BEAGLE_ERROR_OUT_OF_RANGE;
+    hRoots.resize((size_t) 4 * count);
+    for (int n = 0; n < count; n++) {
+        const int buffer = bufferIndices[n], weights = categoryWeightsIndices[n];
+        const int frequencies = stateFrequenciesIndices[n];
+        const int scale = cumulativeScaleIndices ? cumulativeScaleIndices[n] : BEAGLE_OP_NONE;
+        if (buffer < 0 || buffer >= this->getBufferCount() || !this->dPartials[buffer] || weights < 0 ||
+            weights >= kModelCount || frequencies < 0 || frequencies >= kModelCount ||
+            scale >= this->getScaleBufferCount())
+            return BEAGLE_ERROR_OUT_OF_RANGE;
+        hRoots[4 * n] = this->getPartialsSlot(buffer);
+        hRoots[4 * n + 1] = (int) ((this->dWeights[weights] - this->dWeightsOrigin) / sizeof(Real));
+        hRoots[4 * n + 2] = (int) ((this->dFrequencies[frequencies] - this->dFrequenciesOrigin) / sizeof(Real));
+        hRoots[4 * n + 3] = scale < 0 ? -1 : scale;
+    }
+    if (!reserve(dRoots, kRootCapacity, count, 4 * sizeof(int)))
+        return BEAGLE_ERROR_OUT_OF_MEMORY;
+    this->gpu->MemcpyHostToDevice(dRoots, hRoots.data(), sizeof(int) * hRoots.size());
+    const GPUPtr partials = this->getPartialsOrigin();
+    const GPUPtr scale = this->getScalingFactorsOriginRaw() ? this->getScalingFactorsOriginRaw() : partials;
+    this->gpu->LaunchKernel(fRoot, Dim3Int(HIERARCHICAL_ROOT_BLOCK_SIZE), Dim3Int(kScalarPatternCount), 6, 13,
+                            this->dIntegrationTmp, partials, this->dWeightsOrigin, this->dFrequenciesOrigin, scale,
+                            dRoots, count, this->kStateCount, this->kCategoryCount, this->kPaddedPatternCount,
+                            this->kPaddedStateCount, this->getPartialsStrideElements(),
+                            this->getScaleBufferSizeElements());
+    this->kernels->SumSites1(this->dIntegrationTmp, dRootSums, this->dPatternWeights, kScalarPatternCount);
+    this->gpu->MemcpyDeviceToHost(hRootSums.data(), dRootSums, sizeof(Real) * hRootSums.size());
+    double sum = 0.0;
+    for (Real part : hRootSums)
+        sum += part;
+    *outSumLogLikelihood = sum;
+    return sum != sum ? BEAGLE_ERROR_FLOATING_POINT : BEAGLE_SUCCESS;
 }
 
 BEAGLE_GPU_TEMPLATE

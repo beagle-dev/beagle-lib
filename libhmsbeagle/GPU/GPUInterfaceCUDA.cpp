@@ -33,6 +33,11 @@
 
 #include <cmath>
 
+#ifdef BEAGLE_HIERARCHICAL_KERNELS
+#include <algorithm>
+#include "libhmsbeagle/GPU/HierarchicalGPUDefs.h"
+#endif
+
 #ifdef CUDA_TENSOR_CORES
 #define LOAD_PATTERN_BLOCK_SIZE(state, prec) TENSOR_CORE_PATTERN_BLOCK_SIZE_##prec##_##state
 #else
@@ -252,6 +257,9 @@ void GPUInterface::InitializeKernelResource(int paddedStateCount,
     fprintf(stderr,"\t\t\tLoading kernel information for CUDA!\n");
 #endif
 
+#ifdef BEAGLE_HIERARCHICAL_KERNELS
+    paddedStateCount = std::min(paddedStateCount, HIERARCHICAL_LARGEST_PROGRAM);
+#endif
     if (doublePrecision)
         paddedStateCount *= -1;
 
@@ -265,10 +273,6 @@ void GPUInterface::InitializeKernelResource(int paddedStateCount,
         case -128: LOAD_KERNEL_INTO_RESOURCE(128, DP, 128); break;
         case -192: LOAD_KERNEL_INTO_RESOURCE(192, DP, 192); break;
         case -256: LOAD_KERNEL_INTO_RESOURCE(256, DP, 256); break;
-#ifdef BEAGLE_HIERARCHICAL_KERNELS
-        case -384: LOAD_KERNEL_INTO_RESOURCE(384, DP, 384); break;
-        case  384: LOAD_KERNEL_INTO_RESOURCE(384, SP, 384); break;
-#endif
 #ifndef CUDA_TENSOR_CORES
         case    4: LOAD_KERNEL_INTO_RESOURCE(  4, SP,   4); break;
         case   16: LOAD_KERNEL_INTO_RESOURCE( 16, SP,  16); break;

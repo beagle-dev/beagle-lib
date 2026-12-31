@@ -303,6 +303,11 @@ if(BUILD_HIERARCHICAL)
             hmsbeagle-cpu-hierarchical
             ${CMAKE_DL_LIBS})
     add_test(hratelayouttest hratelayouttest)
+    add_executable(hratelargetest
+            hratetest/hratelargetest.cpp)
+    target_link_libraries(hratelargetest
+            hmsbeagle)
+    add_test(hratelargetest hratelargetest)
     add_executable(hrateaggregationtest
             hratetest/hrateaggregationtest.cpp
             ../libhmsbeagle/HessianTopology.cpp) # the test instantiates BeagleCPUImpl, whose calculateEdgeHessian uses it
@@ -402,6 +407,8 @@ if(BUILD_HIERARCHICAL)
         add_test(hratebundletest-gpu hratebundletest --gpu 1)
         set(HRATE_GPU_TESTS hratetest-gpu hratetest-gpu-double hratetest-gpu-states hratetest-gpu-scaling
             hratelayouttest-gpu hratebundletest-gpu)
+        add_test(hratelargetest-gpu hratelargetest --gpu 1)
+        list(APPEND HRATE_GPU_TESTS hratelargetest-gpu)
         foreach(PART RANGE 5)
             add_test(hrategputest-${PART} hrategputest --gpu 1 --part ${PART}/6)
             list(APPEND HRATE_GPU_TESTS hrategputest-${PART})

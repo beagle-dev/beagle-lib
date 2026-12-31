@@ -48,6 +48,8 @@ private:
     int kOperationCapacity;
     int kBranchCapacity;
     int kBranchValueCapacity;
+    int kRootCapacity;
+    int kScratchBlocks;
     bool kDeviceBranches;
     bool kUploadPending;
 
@@ -65,9 +67,11 @@ private:
     std::vector<Operation> hOperations, hUnsorted;
     std::vector<Buffer> hBuffers;
     std::vector<int> hLevelOf, hLevelStart, hLevelNext;
+    std::vector<int> hRoots;
+    std::vector<Real> hRootSums;
 
-    GPUPtr dSlots, dTrees, dModelFrequencies, dOperations, dBranchValues, dBranchSlots;
-    GPUFunction fPartials, fPartialsMixedTrees, fRescale, fBranches;
+    GPUPtr dSlots, dTrees, dModelFrequencies, dOperations, dBranchValues, dBranchSlots, dScratch, dRoots, dRootSums;
+    GPUFunction fPartials, fPartialsMixedTrees, fRescale, fBranches, fRoot;
 
     bool reserve(GPUPtr& buffer, int& capacity, int needed, size_t elementSize);
     int setTree(int treeIndex, const beagle::cpu::HierarchicalOps& ops);
@@ -79,6 +83,8 @@ private:
                        const int* probabilityIndices, const double* edgeLengths, int count);
     void computeHostValues(int matrixIndex);
     void uploadSlots();
+    void launchPartials(int first, int count, bool mixedTrees, int rounds);
+    void launchRescale(int first, int count);
     void zeroPartials(int firstBuffer, int lastBuffer);
 
 public:
@@ -109,6 +115,10 @@ public:
     int setRootPrePartials(const int* bufferIndices, const int* stateFrequenciesIndices, int count) override;
     int updatePartials(const int* operations, int operationCount, int cumulativeScalingIndex,
                        BeaglePartialsType partialsType) override;
+
+    int calculateRootLogLikelihoods(const int* bufferIndices, const int* categoryWeightsIndices,
+                                    const int* stateFrequenciesIndices, const int* cumulativeScaleIndices, int count,
+                                    double* outSumLogLikelihood) override;
 
     int setPatternPartitions(int, const int*) override { return BEAGLE_ERROR_NO_IMPLEMENTATION; }
     int accumulateScaleFactorsByPartition(const int*, int, int, int) override {
@@ -181,6 +191,7 @@ public:
 
 protected:
     bool denseMatricesOnDemand() const override { return true; }
+    int denseMatrixLength() const override;
     int growDerivedPools(int newMatrixCount) override;
     int growDerivedHostArrays(int newMatrixCount) override;
     int checkSingleChild(const int*, int, int) override { return BEAGLE_SUCCESS; }

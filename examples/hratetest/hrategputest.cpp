@@ -249,11 +249,11 @@ static void sequence(const Case& c, std::mt19937_64& rng) {
 }
 
 static void limits() {
-    for (int S : { 1, 2, 384, 385 }) {
+    for (int S : { 1, 2, 384, 385, 50000 }) {
         BeagleInstanceDetails details;
         const int instance = beagleCreateInstance(2, 3, 0, S, 1, 1, 2, 1, 0, nullptr, 0, 0,
                                                   BEAGLE_FLAG_HIERARCHICAL_REPRESENTATION, &details);
-        const bool allowed = S == 2 || S == 384;
+        const bool allowed = S >= 2;
         report(std::to_string(S) + " states are " + (allowed ? "accepted" : "refused"), (instance >= 0) == allowed,
                "code " + std::to_string(instance));
         if (instance >= 0)
@@ -322,6 +322,55 @@ static void unusualCalls(std::mt19937_64& rng) {
     beagleFinalizeInstance(instance);
 }
 
+static void severalRoots(int S, std::mt19937_64& rng) {
+    const Case c = { S, 3, 200, 6, true, true, true, false, false };
+    const Data d = makeData(c, rng);
+    std::vector<double> frequencies(d.pi.rbegin(), d.pi.rend()), weights[2] = { { 0.1, 0.2, 0.3 }, { 0.2, 0.1, 0.1 } };
+    std::vector<std::vector<double> > got[2];
+    for (bool gpu : { false, true }) {
+        Run run(d, gpu, true);
+        std::vector<int> all;
+        for (int n = 0; n < 2 * c.tips - 2; ++n)
+            all.push_back(n);
+        run.matrices(0, all, d.lengths);
+        run.sites(true);
+        require(beagleSetStateFrequencies(run.instance, 1, frequencies.data()), "beagleSetStateFrequencies");
+        for (int i = 0; i < 2; ++i)
+            require(beagleSetCategoryWeights(run.instance, i, weights[i].data()), "beagleSetCategoryWeights");
+        const int last = 2 * c.tips - 2;
+        const int roots[2] = { last, last - 1 }, index[2] = { 0, 1 };
+        const int scales[2][2] = { { c.tips - 1, 0 }, { 1, c.tips - 1 } };
+        for (int i = 0; i < 2; ++i) {
+            double lnL = 0.0;
+            std::vector<double> sites(c.K, 0.0);
+            if (gpu) {
+                require(beagleCalculateRootLogLikelihoods(run.instance, roots, index, index, scales[i], 2, &lnL),
+                        "beagleCalculateRootLogLikelihoods");
+                require(beagleGetSiteLogLikelihoods(run.instance, sites.data()), "beagleGetSiteLogLikelihoods");
+            } else {
+                std::vector<double> one[2] = { sites, sites };
+                for (int r = 0; r < 2; ++r) {
+                    require(beagleCalculateRootLogLikelihoods(run.instance, roots + r, index + r, index + r,
+                                                              scales[i] + r, 1, &lnL),
+                            "beagleCalculateRootLogLikelihoods");
+                    require(beagleGetSiteLogLikelihoods(run.instance, one[r].data()), "beagleGetSiteLogLikelihoods");
+                }
+                lnL = 0.0;
+                for (int k = 0; k < c.K; ++k) {
+                    const double top = std::max(one[0][k], one[1][k]);
+                    sites[k] = top + std::log(std::exp(one[0][k] - top) + std::exp(one[1][k] - top));
+                    lnL += d.patternWeights[k] * sites[k];
+                }
+            }
+            sites.push_back(lnL);
+            got[gpu].push_back(sites);
+        }
+    }
+    for (int i = 0; i < 2; ++i)
+        compare("two roots, " + std::to_string(S) + " states, scale buffers " + std::to_string(i), got[1][i], got[0][i],
+                1e-10);
+}
+
 int main(int argc, char** argv) {
     if (const int code = hrateGpuOptions(argc, argv))
         return code;
@@ -341,7 +390,10 @@ int main(int argc, char** argv) {
         { 193, 2, 2, 30, true, false, false, false, false },  { 257, 1, 2, 30, true, false, true, true, true },
         { 382, 1, 1, 300, true, false, true, false, false },  { 384, 2, 2, 20, false, false, true, false, false },
         { 384, 1, 3, 20, true, true, false, false, true },    { 61, 8, 5, 20, true, false, true, false, false },
-        { 65, 9, 5, 20, true, true, true, true, false }
+        { 65, 9, 5, 20, true, true, true, true, false },      { 385, 2, 3, 20, true, true, true, false, false },
+        { 400, 1, 5, 200, false, true, true, true, false },   { 512, 3, 2, 12, true, false, true, true, true },
+        { 513, 9, 2, 8, true, true, false, false, false },    { 1000, 2, 4, 15, true, true, true, false, true },
+        { 1025, 1, 1, 60, false, false, true, false, false }, { 2050, 2, 3, 6, true, false, true, false, false }
     };
     int seed = 20261230;
     for (const Case& c : cases) {
@@ -354,6 +406,11 @@ int main(int argc, char** argv) {
     if (!hrateGpuOtherPart()) {
         std::mt19937_64 rng(seed + 1);
         unusualCalls(rng);
+    }
+    for (int S : { 20, 300, 700 }) {
+        std::mt19937_64 rng(seed + 1 + S);
+        if (!hrateGpuOtherPart())
+            severalRoots(S, rng);
     }
     printf("%d of %d checks passed\n", checks - failures, checks);
     return failures == 0 ? 0 : 1;
