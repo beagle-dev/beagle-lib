@@ -464,8 +464,9 @@ static void ruleCase(const char* label, int S, int K, const char* env, const cha
         setenv("BEAGLE_HRATE_AGGREGATE", env, 1);
     if (kernel)
         setenv("BEAGLE_HRATE_KERNEL", kernel, 1);
+    const int tips = 32;
     Probe<Hier, Real> h;
-    int rc = h.createInstance(4, 8, 4, S, K, 1, 4, 1, 0, 0, 0, 0, 0);
+    int rc = h.createInstance(tips, 2 * tips, tips, S, K, 1, 4, 1, 0, 0, 0, 0, 0);
     unsetenv("BEAGLE_HRATE_AGGREGATE");
     unsetenv("BEAGLE_HRATE_KERNEL");
     report(name, rc == 0 && h.mayAggregate() == expectMay, expectMay ? "expected may" : "expected off");
@@ -481,16 +482,16 @@ static void ruleCase(const char* label, int S, int K, const char* env, const cha
     const double lengths[2] = { 0.2, 0.3 };
     h.updateTransitionMatrices(0, matrices, NULL, NULL, lengths, 2);
     std::vector<int> sparse(K, 0), dense(K);
-    for (int t = 0; t < 4; ++t) {
+    for (int t = 0; t < tips; ++t) {
         for (int k = 0; k < K; ++k)
             dense[k] = (int) (rng() % S);
         h.setTipStates(t, dense.data());
     }
-    const int ops[7] = { 5, BEAGLE_OP_NONE, BEAGLE_OP_NONE, 0, 0, 1, 1 };
+    const int ops[7] = { tips + 1, BEAGLE_OP_NONE, BEAGLE_OP_NONE, 0, 0, 1, 1 };
     h.classes(ops, 1);
     const bool forced = env && std::string(env) == "1";
     const bool denseDecision = h.aggregated();
-    for (int t = 0; t < 4; ++t)
+    for (int t = 0; t < tips; ++t)
         h.setTipStates(t, sparse.data());
     h.classes(ops, 1);
     const bool sparseDecision = h.aggregated();
@@ -500,7 +501,7 @@ static void ruleCase(const char* label, int S, int K, const char* env, const cha
     else if (forced)
         report(name + " forced on for dense and sparse data", denseDecision && sparseDecision, "");
     else if (S >= 256)
-        report(name + " decision follows r", !denseDecision && sparseDecision, "");
+        report(name + " decision follows r", denseDecision == (K <= 2) && sparseDecision, "");
     else
         report(name + " r above the threshold at C = 1 keeps it off", !denseDecision && !sparseDecision, "");
 }
@@ -1376,6 +1377,19 @@ int main() {
     ruleCase<double, BeagleCPUHierarchicalImpl<double, 1, 0>>("double", 64, 200, NULL, "fused", false, rng);
     ruleCase<double, BeagleCPUHierarchicalImpl<double, 1, 0>>("double", 256, 1200, NULL, NULL, true, rng);
     ruleCase<float, BeagleCPUHierarchicalImpl<float, 1, 0>>("single", 256, 200, NULL, NULL, true, rng);
+    ruleCase<double, BeagleCPUHierarchicalImpl<double, 1, 0>>("double", 256, 1, NULL, NULL, true, rng);
+    ruleCase<double, BeagleCPUHierarchicalImpl<double, 1, 0>>("double", 256, 2, NULL, NULL, true, rng);
+    ruleCase<double, BeagleCPUHierarchicalImpl<double, 1, 0>>("double", 256, 1, "0", NULL, false, rng);
+    ruleCase<double, BeagleCPUHierarchicalImpl<double, 1, 0>>("double", 128, 1, NULL, NULL, false, rng);
+    const double limits[][4] = {
+        { 129, 1, 1, 1.0 }, { 300, 2, 4, 1.0 }, { 300, 3, 1, 0.50 }, { 300, 8, 3, 0.50 }, { 300, 9, 3, 0.25 },
+        { 300, 5000, 1, 0.25 }, { 300, 3, 4, 0.90 }, { 300, 8, 4, 0.90 }, { 300, 9, 4, 0.55 }, { 300, 1000, 4, 0.55 },
+        { 300, 1001, 4, 0.40 }, { 128, 1, 1, 0.08 }, { 128, 1, 2, 0.15 }, { 128, 1, 4, 0.25 } };
+    bool limitsMatch = true;
+    for (const double* limit : limits)
+        limitsMatch = limitsMatch &&
+                      beagle::cpu::hierarchicalAggregateThreshold((int) limit[0], (int) limit[1], (int) limit[2]) == limit[3];
+    report("limits of the automatic rule", limitsMatch, "");
     for (bool inPreference : { false, true }) {
         flagCase<double, BeagleCPUHierarchicalImpl<double, 1, 0>>(8, 0, inPreference, NULL, 0, false);
         flagCase<double, BeagleCPUHierarchicalImpl<double, 1, 0>>(64, 0, inPreference, NULL, 0, false);

@@ -1933,8 +1933,8 @@ bool BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::buildClasses(const Hierarchi
         maxSc = std::max(maxSc, Sc);
     }
     const double r = (double) sumSc / ((double) kPatternCount * kStateCount);
-    const double threshold = hierarchicalAggregateThreshold(kCategoryCount);
-    gAggregateOn = kAggregateMode == kHierarchicalAggregateOn || r < threshold;
+    const double threshold = hierarchicalAggregateThreshold(kStateCount, kPatternCount, kCategoryCount);
+    gAggregateOn = kAggregateMode == kHierarchicalAggregateOn || r <= threshold;
     gClassesValid = true;
     gClassTipStamp = gTipStamp;
     const size_t classCount = gClasses.size();

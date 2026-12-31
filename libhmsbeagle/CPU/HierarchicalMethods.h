@@ -55,8 +55,14 @@ const int kHierarchicalLiveTopologies = 3;
 const int kHierarchicalLaneStateMax = 16;
 const int kHierarchicalMixedTopology = -2;
 
-inline double hierarchicalAggregateThreshold(int categoryCount) {
-    return categoryCount <= 1 ? 0.08 : (categoryCount <= 3 ? 0.15 : 0.25);
+inline double hierarchicalAggregateThreshold(int stateCount, int patternCount, int categoryCount) {
+    if (stateCount < kHierarchicalAggregateFusedMinStates)
+        return categoryCount <= 1 ? 0.08 : (categoryCount <= 3 ? 0.15 : 0.25);
+    if (patternCount <= 2)
+        return 1.0;
+    if (categoryCount <= 3)
+        return patternCount <= 8 ? 0.50 : 0.25;
+    return patternCount <= 8 ? 0.90 : (patternCount <= 1000 ? 0.55 : 0.40);
 }
 
 inline int hierarchicalAggregateLanes(int categoryCount) {
