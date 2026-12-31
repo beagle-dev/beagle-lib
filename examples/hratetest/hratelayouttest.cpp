@@ -7,6 +7,7 @@
 
 #include "libhmsbeagle/beagle.h"
 #include "libhmsbeagle/CPU/BeagleCPUHierarchicalImpl.h"
+#include "hrategpu.h"
 
 using beagle::cpu::BeagleCPUImpl;
 using beagle::cpu::BeagleCPUHierarchicalImpl;
@@ -113,6 +114,11 @@ static void apiCase(bool dp, int S, int C, int P, std::mt19937_64& rng) {
     report(name + " batch vs CPU", brc == 0 && countMismatches(batchH, batchP) == 0,
            mismatchDetail(countMismatches(batchH, batchP), 3 * n));
 
+    if (hrateGpuLeaveOut("pattern partitions")) {
+        beagleFinalizeInstance(h);
+        beagleFinalizeInstance(p);
+        return;
+    }
     std::vector<int> partitions(P);
     for (int k = 0; k < P; ++k)
         partitions[k] = (k * 7 + 3) % 3;
@@ -238,7 +244,9 @@ static void scalingCase(const char* label, int S, int C, int P, bool logScalers,
     report(name + " rescalePartialsByPartition", partitionBad == 0, mismatchDetail(partitionBad, n + 2 * (size_t) P));
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (const int code = hrateGpuOptions(argc, argv))
+        return code;
     std::mt19937_64 rng(20261013);
 
     const int stateCounts[3] = { 4, 17, 61 };
@@ -255,6 +263,8 @@ int main() {
         for (int C : categoryCounts)
             for (int P : patternCounts)
                 for (bool logScalers : { true, false }) {
+                    if (hrateGpuLeaveOut("functions of the CPU class"))
+                        continue;
                     scalingCase<double, BeagleCPUHierarchicalImpl<double, 1, 0>, BeagleCPUImpl<double, 1, 0>>(
                             "double", S, C, P, logScalers, rng);
                     scalingCase<float, BeagleCPUHierarchicalImpl<float, 1, 0>, BeagleCPUImpl<float, 1, 0>>(
@@ -263,6 +273,7 @@ int main() {
                             "double P_PAD=1", S, C, P, logScalers, rng);
                 }
 
+    hrateGpuSummary();
     printf("%d of %d checks passed\n", checks - failures, checks);
     return failures == 0 ? 0 : 1;
 }

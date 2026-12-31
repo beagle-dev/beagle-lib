@@ -37,7 +37,7 @@ jobs:
       run: |
         mkdir build
         cd build
-        cmake .. -DBUILD_BIT=ON -DBUILD_CUDA=ON -DBUILD_OPENCL=ON
+        cmake .. -DBUILD_BIT=ON -DBUILD_CUDA=ON -DBUILD_CUDA_HIERARCHICAL=ON -DBUILD_OPENCL=ON
         make -j
         file libhmsbeagle/libhmsbeagle.so.* | grep x86-64
         

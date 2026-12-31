@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "libhmsbeagle/beagle.h"
+#include "hrategpu.h"
 #include "hratereference.h"
 
 static const char* kHuman =
@@ -296,6 +297,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if      (a == "--cpu")        forceCPU = true;
+        else if (a == "--gpu" && i + 1 < argc)      { hrateGpu = atoi(argv[++i]); forceCPU = true; }
         else if (a == "--plain")      forcePlain = true;
         else if (a == "--double")     opts.doublePrecision = true;
         else if (a == "--highstates") opts.stateCount = 17;
@@ -320,6 +322,8 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (const int code = hrateGpuCheck())
+        return code;
     BeagleResourceList* rList = beagleGetResourceList();
     printf("BEAGLE %s  available resources:\n", beagleGetVersion());
     for (int i = 0; i < rList->length; ++i) {

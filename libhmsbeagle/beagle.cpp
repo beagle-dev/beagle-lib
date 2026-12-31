@@ -216,6 +216,18 @@ void beagleLoadPlugins(void) {
 
     try{
 #ifdef BEAGLE_DEBUG_LOAD
+        std::cerr << "Loading hmsbeagle-cuda-hierarchical" << std::endl;
+#endif
+        beagle::plugin::Plugin* cudaplug = pm.findPlugin("hmsbeagle-cuda-hierarchical");
+        plugins->push_back(cudaplug);
+    }catch(beagle::plugin::SharedLibraryException sle) {
+#ifdef BEAGLE_DEBUG_LOAD
+        std::cerr << "Unable to load hmsbeagle-cuda-hierarchical: " << sle.getError() << std::endl;
+#endif
+    }
+
+    try{
+#ifdef BEAGLE_DEBUG_LOAD
         std::cerr << "Loading hmsbeagle-tensor-cores" << std::endl;
 #endif
         beagle::plugin::Plugin* tensorCoresPlug = pm.findPlugin("hmsbeagle-tensor-cores");

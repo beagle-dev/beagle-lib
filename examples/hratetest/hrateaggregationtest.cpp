@@ -509,6 +509,8 @@ static double maxRel(const std::vector<double>& a, const std::vector<double>& b)
     double worst = a.size() == b.size() ? 0.0 : 1.0;
     for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
         const double scale = std::max(std::fabs(b[i]), 1e-300);
+        if (std::isnan(a[i]) || std::isnan(b[i]))
+            return std::numeric_limits<double>::infinity();
         if (a[i] != b[i])
             worst = std::max(worst, std::fabs(a[i] - b[i]) / scale);
     }

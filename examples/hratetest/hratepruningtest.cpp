@@ -5,9 +5,11 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <map>
 #include <vector>
 
 #include "libhmsbeagle/beagle.h"
+#include "hrategpu.h"
 #include "hratereference.h"
 
 static int checks = 0;
@@ -29,7 +31,8 @@ static double maxRelDiff(const std::vector<double>& a, const std::vector<double>
         if (a[i] == b[i])
             continue;
         double denom = std::max(std::fabs(b[i]), 1e-300);
-        d = std::max(d, std::fabs(a[i] - b[i]) / denom);
+        const double e = std::fabs(a[i] - b[i]) / denom;
+        d = std::isnan(e) ? INFINITY : std::max(d, e);
     }
     return d;
 }
@@ -267,6 +270,16 @@ static Result run(const Problem& pr, const Variant& v, bool hierarchical, std::m
         return res;
 
     std::vector<BeagleOperation> ops = pr.ops;
+    if (hrateGpu >= 0) {
+        std::map<int, int> depth;
+        for (auto op = ops.rbegin(); op != ops.rend(); ++op)
+            for (int child : { op->child1Partials, op->child2Partials })
+                if (child != BEAGLE_OP_NONE)
+                    depth[child] = depth[op->destinationPartials] + 1;
+        std::stable_sort(ops.begin(), ops.end(), [&](const BeagleOperation& x, const BeagleOperation& y) {
+            return depth[x.destinationPartials] > depth[y.destinationPartials];
+        });
+    }
     if (v.scaling == Scaling::Manual || v.scaling == Scaling::ManualRaw || v.scaling == Scaling::Dynamic)
         for (auto& op : ops)
             op.destinationScaleWrite = op.destinationPartials - kTips;
@@ -367,7 +380,17 @@ static double siteMaxDeviation(const Problem& pr, const std::vector<double>& par
     return worst;
 }
 
+static bool leftOutOnGpu(const Variant& v) {
+    if (v.partitions > 0)
+        return hrateGpuLeaveOut("pattern partitions");
+    if (v.scaling == Scaling::Always || v.scaling == Scaling::Dynamic)
+        return hrateGpuLeaveOut("ALWAYS or DYNAMIC scaling");
+    return false;
+}
+
 static void compare(const Problem& pr, const Variant& v, std::mt19937_64& rng) {
+    if (leftOutOnGpu(v))
+        return;
     char tag[160];
     snprintf(tag, sizeof(tag), "%s S=%d C=%d P=%d%s %s", pr.dp ? "double" : "single", pr.S, pr.C, pr.P,
              pr.label.c_str(), v.name.c_str());
@@ -406,6 +429,9 @@ static void compare(const Problem& pr, const Variant& v, std::mt19937_64& rng) {
 }
 
 static bool exactExpected(const Problem& pr) {
+    const char* device = getenv("BEAGLE_HRATE_DEVICE_BRANCHES");
+    if (hrateGpu >= 0 && (device == NULL || std::string(device) != "0"))
+        return false;
     const char* aggregate = getenv("BEAGLE_HRATE_AGGREGATE");
     return aggregate != NULL ? std::string(aggregate) == "0" : !pr.sparse;
 }
@@ -417,13 +443,15 @@ static void toleranceReport(const std::string& name, const Problem& pr, const Re
     const double dp = maxRelDiff(b.partials, a.partials);
     const double tol = pr.dp ? 1e-12 : 2e-5, tolL = pr.dp ? 1e-13 : 1e-6;
     char detail[160];
-    snprintf(detail, sizeof(detail), "aggregation may be on: partials %.2e, tolerance %.0e; logL %.2e, tolerance %.0e",
-             dp, tol, dl, tolL);
+    snprintf(detail, sizeof(detail), "%spartials %.2e, tolerance %.0e; logL %.2e, tolerance %.0e",
+             hrateGpu < 0 ? "aggregation may be on: " : "", dp, tol, dl, tolL);
     report(name + " (tolerance)", a.code == 0 && b.code == 0 && a.partials.size() == b.partials.size() &&
            dp <= tol && dl <= tolL, detail);
 }
 
 static void modelMatchesBundles(const Problem& pr, const Variant& v, std::mt19937_64& rng) {
+    if (leftOutOnGpu(v))
+        return;
     char tag[160];
     snprintf(tag, sizeof(tag), "%s S=%d C=%d P=%d%s %s: model path == bundle path", pr.dp ? "double" : "single",
              pr.S, pr.C, pr.P, pr.label.c_str(), v.name.c_str());
@@ -448,6 +476,8 @@ static void modelMatchesBundles(const Problem& pr, const Variant& v, std::mt1993
 }
 
 static void rescaleMatchesLegacy(const Problem& pr, const Variant& v, std::mt19937_64& rng) {
+    if (hrateGpuLeaveOut("comparison of two CPU kernels"))
+        return;
     char tag[160];
     snprintf(tag, sizeof(tag), "%s S=%d C=%d P=%d%s %s: rescale == legacy rescale", pr.dp ? "double" : "single",
              pr.S, pr.C, pr.P, pr.label.c_str(), v.name.c_str());
@@ -465,6 +495,8 @@ static void rescaleMatchesLegacy(const Problem& pr, const Variant& v, std::mt199
 }
 
 static void fusedMatchesTiled(const Problem& pr, const Variant& v, std::mt19937_64& rng) {
+    if (hrateGpuLeaveOut("comparison of two CPU kernels"))
+        return;
     char tag[160];
     snprintf(tag, sizeof(tag), "%s S=%d C=%d P=%d%s %s: fused == tiled", pr.dp ? "double" : "single", pr.S, pr.C,
              pr.P, pr.label.c_str(), v.name.c_str());
@@ -550,7 +582,9 @@ static void failsLoudly(std::mt19937_64& rng) {
     beagleFinalizeInstance(inst);
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (const int code = hrateGpuOptions(argc, argv))
+        return code;
     std::mt19937_64 rng(20261013);
     std::vector<Variant> variants(10);
     variants[0].name = "default";
@@ -578,6 +612,8 @@ int main() {
     for (bool dp : { true, false }) {
         for (int S : { 2, 3, 4, 5, 6, 7, 8, 17, 61 })
             for (int C : { 1, 4 }) {
+                if (hrateGpuOtherPart())
+                    continue;
                 Problem pr = makeProblem(dp, S, C, 1003, rng);
                 for (const Variant& v : variants) {
                     compare(pr, v, rng);
@@ -589,6 +625,8 @@ int main() {
                 statesMatchPartials(pr, rng);
             }
         for (int kind = 0; kind < 3; ++kind) {
+            if (hrateGpuOtherPart())
+                continue;
             Problem pr = makeProblem(dp, 4, 4, 1003, rng);
             if (kind == 0) {
                 pr.stateTree = makeShapedTree(4, false, rng, 2.0);
@@ -616,17 +654,22 @@ int main() {
         }
         for (int S : { 4, 8, 17, 20, 61 })
             for (int P : { 5, 32, 33, 64, 95 }) {
+                if (hrateGpuOtherPart())
+                    continue;
                 Problem pr = makeProblem(dp, S, 4, P, rng);
                 for (int i : { 0, 1, 3, 4, 6, 9 })
                     fusedMatchesTiled(pr, variants[i], rng);
             }
     }
-    failsLoudly(rng);
+    if (!hrateGpuOtherPart())
+        failsLoudly(rng);
 
     std::mt19937_64 sparseRng(20261102);
     for (bool dp : { true, false })
         for (int S : { 61, 256 })
             for (int C : { 1, 4 }) {
+                if (hrateGpuOtherPart())
+                    continue;
                 Problem pr = makeSparseProblem(dp, S, C, 300, sparseRng);
                 for (const Variant& v : variants) {
                     compare(pr, v, sparseRng);
@@ -640,6 +683,8 @@ int main() {
     for (bool dp : { true, false })
         for (bool caterpillar : { false, true })
             for (int C : { 1, 4 }) {
+                if (hrateGpuOtherPart())
+                    continue;
                 Problem pr = makeSparseProblem(dp, 4, C, 300, sparse4Rng);
                 pr.stateTree = makeShapedTree(4, caterpillar, sparse4Rng, 2.0);
                 pr.label = caterpillar ? " sparse caterpillar" : " sparse balanced";
@@ -651,6 +696,7 @@ int main() {
                 statesMatchPartials(pr, sparse4Rng);
             }
 
+    hrateGpuSummary();
     printf("%d of %d checks passed\n", checks - failures, checks);
     return failures == 0 ? 0 : 1;
 }

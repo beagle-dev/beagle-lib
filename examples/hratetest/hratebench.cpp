@@ -27,6 +27,7 @@ extern "C" void dsyevr_(const char* jobz, const char* range, const char* uplo, c
 #endif
 
 #include "libhmsbeagle/beagle.h"
+#include "hrategpu.h"
 #include "hratereference.h"
 
 using Clock = std::chrono::steady_clock;
@@ -549,7 +550,7 @@ static void setupBeagle(const Options& o, Problem& pr, bool hierarchical, bool o
     else
         req |= (!oracle && o.vector == "sse") ? BEAGLE_FLAG_VECTOR_SSE : BEAGLE_FLAG_VECTOR_NONE;
     std::string threadmode = oracle ? "none" : o.threadmode;
-    std::string scaling = oracle ? "none" : o.scaling;
+    std::string scaling = oracle && hrateGpu < 0 ? "none" : o.scaling;
     long prefs = prec | scalingFlags(scaling) |
                  (threadmode == "auto" ? BEAGLE_FLAG_THREADING_CPP : BEAGLE_FLAG_THREADING_NONE);
     if (!oracle && o.impl == "eigen")
@@ -901,6 +902,7 @@ int main(int argc, char** argv) {
         else if (a == "--order") o.order = next();
         else if (a == "--tile") o.tile = atoi(next());
         else if (a == "--sparse") o.sparse = atoi(next());
+        else if (a == "--gpu") hrateGpu = atoi(next());
         else if (a == "--refreq") o.refreq = true;
         else if (a == "--partial") o.partial = atoi(next());
         else {
@@ -908,6 +910,8 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    if (const int code = hrateGpuCheck())
+        return code;
     if (o.threadmode.empty())
         o.threadmode = o.threads > 1 ? "auto" : "none";
     const bool blas = o.impl == "blas";
@@ -983,7 +987,7 @@ int main(int argc, char** argv) {
             return 2;
         }
         implName = run.implName;
-        if (hierarchical && implName.rfind("CPU-Hierarchical", 0) != 0) {
+        if (hierarchical && hrateGpu < 0 && implName.rfind("CPU-Hierarchical", 0) != 0) {
             fprintf(stderr, "hratebench: implementation %s is not hierarchical\n", implName.c_str());
             return 2;
         }
@@ -1078,14 +1082,14 @@ int main(int argc, char** argv) {
         oo.vector = "none";
         oo.threads = 1;
         oo.threadmode = "none";
-        oo.scaling = "none";
+        oo.scaling = hrateGpu >= 0 ? o.scaling : "none";
         BeagleRun oracle;
         std::vector<std::vector<double>> op;
         setupBeagle(oo, pr, false, true, oracle, op);
         double s1, u1, c1, r1;
         double d1;
         if (!oracle.failed)
-            evaluateBeagle(oo, pr, oracle, op, "none", s1, u1, c1, r1, checkLnL, d1);
+            evaluateBeagle(oo, pr, oracle, op, oo.scaling, s1, u1, c1, r1, checkLnL, d1);
         std::vector<double> ref = oracle.failed ? std::vector<double>() : beaglePartials(oo, pr, oracle);
         if (oracle.failed) {
             fprintf(stderr, "hratebench: oracle %s failed with %d\n", oracle.failedCall.c_str(), oracle.failed);

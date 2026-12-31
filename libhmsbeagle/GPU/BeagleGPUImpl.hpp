@@ -1034,6 +1034,8 @@ int BeagleGPUImpl<BEAGLE_GPU_GENERIC>::createInstance(int tipCount,
         kPaddedStateCount = 192;
     } else if (kStateCount <= 256) {
         kPaddedStateCount = 256;
+    } else if (kStateCount <= 384) {
+        kPaddedStateCount = 384;
     } else {
         kPaddedStateCount = kStateCount + kStateCount % 16;
     }

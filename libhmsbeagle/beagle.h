@@ -291,7 +291,8 @@ enum BeagleFlags {
  * builds one bundle per probability index from that model, state frequencies buffer 0 and category rates buffer
  * 0, at time edgeLength * rate[l] for category l; beagleUpdateTransitionMatricesWithMultipleModels takes the
  * model and the category rates buffer per index. The bundles are bit-identical to the bundle path's from the same
- * model. The model, the frequencies and the rates must be set before the call; a matrix buffer built from a model
+ * model on the CPU; values the CUDA implementation computes on the card agree with them to a relative difference of
+ * about 1e-12. The model, the frequencies and the rates must be set before the call; a matrix buffer built from a model
  * refers to it, so re-uploading that eigen buffer changes it (double-buffer the model, as with eigen-decompositions).
  * An unset model or rates buffer, frequencies not yet set, or a negative or non-finite edge length returns
  * BEAGLE_ERROR_OUT_OF_RANGE; a batch stops at the first bad index after updating the indices before it. Derivative
@@ -310,6 +311,13 @@ enum BeagleFlags {
  * The environment variable BEAGLE_HRATE_AGGREGATE overrides the flags for comparison runs: 0 is off, 1 is on, and
  * any other value or unset leaves the flags in charge. The instance flags report the setting in effect after the
  * override (ON, OFF, or neither for automatic). BEAGLE_HRATE_VERBOSE=1 prints the decision to stderr.
+ *
+ * On GPU there is a CUDA implementation (plugin hmsbeagle-cuda-hierarchical, build option BUILD_CUDA_HIERARCHICAL)
+ * for 2 to 384 states; with up to 64 states it takes at most 8 categories. It is used only if
+ * BEAGLE_FLAG_PROCESSOR_GPU or BEAGLE_FLAG_FRAMEWORK_CUDA is asked for, runs in double precision unless BEAGLE_FLAG_PRECISION_SINGLE is asked for, takes manual or no
+ * scaling, and never aggregates unobserved states. Pre-order partials, pattern partitions and derivatives return
+ * BEAGLE_ERROR_NO_IMPLEMENTATION. Branch values are computed on the card; the environment variable
+ * BEAGLE_HRATE_DEVICE_BRANCHES=0 computes them on the host, for comparison runs.
  */
 #define BEAGLE_FLAG_HIERARCHICAL_REPRESENTATION (1LL << 56)
 

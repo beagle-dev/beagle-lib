@@ -36,6 +36,9 @@
         #include "libhmsbeagle/GPU/kernels/BeagleCUDA_kernels_xcode.h"
 #   elif defined(BEAGLE_SPECTRAL_KERNELS)
         #include "libhmsbeagle/GPU/kernels/BeagleCUDASpectral_kernels.h"
+#   elif defined(BEAGLE_HIERARCHICAL_KERNELS)
+        #include "libhmsbeagle/GPU/HierarchicalGPUDefs.h"
+        #include "libhmsbeagle/GPU/kernels/BeagleCUDAHierarchical_kernels.h"
 #   else
 #ifdef CUDA_TENSOR_CORES
     #include "libhmsbeagle/GPU/kernels/BeagleTensorCore_kernels.h"

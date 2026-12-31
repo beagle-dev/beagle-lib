@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "libhmsbeagle/beagle.h"
+#include "hrategpu.h"
 #include "hratereference.h"
 
 static int checks = 0;
@@ -340,14 +341,21 @@ static void modelIdentity(bool dp, int S, int C, int variant, std::mt19937_64& r
         referenceBundle(tree, rates, C, lengths[k], bundle, orderPtr, swap);
         rc |= beagleSetTransitionMatrix(instance, L + k, bundle.data(), 0.0);
     }
+    auto matches = [dp](const std::vector<double>& a, const std::vector<double>& b) {
+        bool close = hrateGpu >= 0 && a.size() == b.size();
+        for (size_t i = 0; i < a.size() && close; ++i)
+            close = std::fabs(a[i] - b[i]) <= (dp ? 1e-12 : 1e-6) * std::fabs(b[i]);
+        return close || sameBytes(a, b);
+    };
     bool same = rc == BEAGLE_SUCCESS;
     for (int k = 0; k < L && same; ++k) {
         int c1, c2, c3, c4;
-        same = sameBytes(getP(instance, k, S, C, &c1), getP(instance, L + k, S, C, &c2)) &&
-               sameBytes(getDense(instance, k, S, C, &c3), getDense(instance, L + k, S, C, &c4)) &&
+        same = matches(getP(instance, k, S, C, &c1), getP(instance, L + k, S, C, &c2)) &&
+               matches(getDense(instance, k, S, C, &c3), getDense(instance, L + k, S, C, &c4)) &&
                c1 == 0 && c2 == 0 && c3 == 0 && c4 == 0;
     }
-    report(tag + "byte-identical to the bundle path", same, "code " + std::to_string(rc));
+    report(tag + (hrateGpu < 0 ? "byte-identical to the bundle path" : "within the tolerance of the bundle path"), same,
+           "code " + std::to_string(rc));
     beagleFinalizeInstance(instance);
 }
 
@@ -553,22 +561,30 @@ static void statesColumn(bool dp, int S, std::mt19937_64& rng) {
     beagleFinalizeInstance(instance);
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (const int code = hrateGpuOptions(argc, argv))
+        return code;
     std::mt19937_64 rng(20261013);
     for (bool dp : { true, false }) {
-        workedExample(dp);
+        if (!hrateGpuOtherPart())
+            workedExample(dp);
         for (int S : { 4, 17, 61 })
-            properties(dp, S, rng);
-        tn93(dp, rng);
+            if (!hrateGpuOtherPart())
+                properties(dp, S, rng);
+        if (!hrateGpuOtherPart())
+            tn93(dp, rng);
     }
     for (bool dp : { true, false }) {
         for (int S : { 4, 5, 8, 17, 20, 61, 128 })
             for (int C : { 1, 4 })
                 for (int variant = 0; variant < 3; ++variant)
-                    modelIdentity(dp, S, C, variant, rng);
-        modelErrors(dp, rng);
+                    if (!hrateGpuOtherPart())
+                        modelIdentity(dp, S, C, variant, rng);
+        if (!hrateGpuOtherPart())
+            modelErrors(dp, rng);
         for (int S : { 2, 3, 4, 17 })
-            statesColumn(dp, S, rng);
+            if (!hrateGpuOtherPart())
+                statesColumn(dp, S, rng);
     }
     printf("%d of %d checks passed\n", checks - failures, checks);
     return failures == 0 ? 0 : 1;

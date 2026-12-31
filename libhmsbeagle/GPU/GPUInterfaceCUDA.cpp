@@ -265,6 +265,10 @@ void GPUInterface::InitializeKernelResource(int paddedStateCount,
         case -128: LOAD_KERNEL_INTO_RESOURCE(128, DP, 128); break;
         case -192: LOAD_KERNEL_INTO_RESOURCE(192, DP, 192); break;
         case -256: LOAD_KERNEL_INTO_RESOURCE(256, DP, 256); break;
+#ifdef BEAGLE_HIERARCHICAL_KERNELS
+        case -384: LOAD_KERNEL_INTO_RESOURCE(384, DP, 384); break;
+        case  384: LOAD_KERNEL_INTO_RESOURCE(384, SP, 384); break;
+#endif
 #ifndef CUDA_TENSOR_CORES
         case    4: LOAD_KERNEL_INTO_RESOURCE(  4, SP,   4); break;
         case   16: LOAD_KERNEL_INTO_RESOURCE( 16, SP,  16); break;

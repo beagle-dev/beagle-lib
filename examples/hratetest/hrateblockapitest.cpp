@@ -130,7 +130,7 @@ struct Pair {
             beagleGetPartials(on.instance, buffer, BEAGLE_OP_NONE, pa.data());
             beagleGetPartials(off.instance, buffer, BEAGLE_OP_NONE, pb.data());
             for (size_t i = 0; i < pa.size(); i++)
-                worst = std::max(worst, std::fabs(pa[i] - pb[i]) / std::max(std::fabs(pb[i]), 1e-290));
+                worst = std::isnan(pa[i]) ? INFINITY : std::max(worst, std::fabs(pa[i] - pb[i]) / std::max(std::fabs(pb[i]), 1e-290));
         }
         const double rel = std::fabs(a - b) / std::fabs(b);
         char detail[160];
