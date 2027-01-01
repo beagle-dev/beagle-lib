@@ -534,6 +534,7 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::createInstance(int tipCount,
 
     kThreadingEnabled = false;
     kAutoPartitioningEnabled = false;
+    kAutoRootPartitioningEnabled = false;
     gThreadOperations = NULL;
     gThreadOpCounts = NULL;
     gAutoPartitionOperations = NULL;
@@ -573,10 +574,11 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::createInstance(int tipCount,
                     gAutoPartitionIndices[i] = i;
                 }
                 gAutoPartitionOutSumLogLikelihoods = (double*) malloc(sizeof(double) * partitionCount);
-                kAutoRootPartitioningEnabled = false; //TODO: XJ: need to change this back to true
             }
-            // TODO: XJ: need to change below back to true
-            kAutoPartitioningEnabled = false;
+            // The DYNAMIC and AUTO scaling updates require partition-safe
+            // scale handling before constructor auto-partitioning can use them.
+            kAutoPartitioningEnabled =
+                (kFlags & (BEAGLE_FLAG_SCALING_ALWAYS | BEAGLE_FLAG_SCALING_MANUAL)) != 0;
         }
     }
 
@@ -3710,7 +3712,9 @@ int BeagleCPUImpl<BEAGLE_CPU_GENERIC>::calculateEdgeDerivatives(const int *postB
     if (missingDenseMatrix(derivativeMatrixIndices, count))
         return BEAGLE_ERROR_OUT_OF_RANGE;
 
-    if (kAutoPartitioningEnabled && kPartitionCount > 1) {
+    // A call with fewer edges than partitions leaves some workers with no
+    // operations; the asynchronous worker reads its first operation eagerly.
+    if (kAutoPartitioningEnabled && kPartitionCount > 1 && count >= kPartitionCount) {
 
 
 

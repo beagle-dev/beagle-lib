@@ -128,6 +128,27 @@ target_link_libraries(prepartialstest
 		${CMAKE_DL_LIBS})
 add_test(prepartialstest prepartialstest)
 
+# Constructor C++ threading with ALWAYS/MANUAL scaling, including edge
+# derivative calls smaller than the constructor partition count.
+add_executable(constructorautotest
+        constructorautotest/constructorautotest.cpp)
+target_link_libraries(constructorautotest
+        hmsbeagle
+        hmsbeagle-cpu
+        ${CMAKE_DL_LIBS})
+foreach(states 4 20)
+    foreach(scaled 0 1)
+        add_test(NAME constructorautotest-${states}-${scaled}
+                 COMMAND constructorautotest ${states} ${scaled})
+        if(UNIX AND NOT APPLE)
+            # An installed BEAGLE may otherwise override the build-tree
+            # library through LD_LIBRARY_PATH.
+            set_tests_properties(constructorautotest-${states}-${scaled} PROPERTIES
+                ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/libhmsbeagle:${CMAKE_BINARY_DIR}/libhmsbeagle/CPU")
+        endif()
+    endforeach()
+endforeach()
+
 # the 9-integer BASTA _v5 functions and the population-size buffers against the 8-integer BASTA functions on the CPU
 # (and with --gpu, below, on a GPU); written in C, so that it also compiles BastaOperation_v5 as C
 add_executable(bastav5test
