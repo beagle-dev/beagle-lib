@@ -306,7 +306,10 @@ if(BUILD_HIERARCHICAL)
     add_executable(hratelargetest
             hratetest/hratelargetest.cpp)
     target_link_libraries(hratelargetest
-            hmsbeagle)
+            hmsbeagle
+            hmsbeagle-cpu
+            hmsbeagle-cpu-hierarchical
+            ${CMAKE_DL_LIBS})
     add_test(hratelargetest hratelargetest)
     add_executable(hrateaggregationtest
             hratetest/hrateaggregationtest.cpp
