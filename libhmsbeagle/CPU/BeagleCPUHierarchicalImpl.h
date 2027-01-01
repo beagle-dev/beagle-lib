@@ -192,6 +192,9 @@ namespace beagle {
 
             int ensurePartials(int bufferIndex);
 
+            template <typename Visit>
+            void forEachBufferArray(Visit visit, int bufferCount, int matrixCount);
+
             bool slotsReady(const int* operations, int count, int numOps);
 
             int smallPlan(bool states1,
@@ -439,6 +442,10 @@ namespace beagle {
                                int pluginResourceNumber,
                                long long preferenceFlags,
                                long long requirementFlags) override;
+
+            int ensureBufferCounts(int partialsBufferCount,
+                                   int matrixBufferCount,
+                                   int scaleBufferCount) override;
 
             int setTipStates(int tipIndex,
                              const int* inStates) override;

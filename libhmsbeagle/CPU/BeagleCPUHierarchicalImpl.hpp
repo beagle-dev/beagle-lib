@@ -123,7 +123,8 @@ int BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::createInstance(int tipCount,
     }
     kFlags &= ~(BEAGLE_FLAG_EIGEN_REAL | BEAGLE_FLAG_EIGEN_COMPLEX |
                 BEAGLE_FLAG_INVEVEC_STANDARD | BEAGLE_FLAG_INVEVEC_TRANSPOSED);
-    gSlots.assign(kMatrixCount, HierarchicalSlot<REALTYPE>());
+    forEachBufferArray([](auto& array, int count, const auto& value) { array.assign(count, value); }, kBufferCount,
+                       kMatrixCount);
     gModels.assign(kEigenDecompCount, HierarchicalModel());
     gFrequenciesDouble.assign(kEigenDecompCount, std::vector<double>());
     gPiNodeTmp.assign(2 * kStateCount - 1, 0.0);
@@ -222,10 +223,6 @@ int BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::createInstance(int tipCount,
     const char* checkEnv = getenv("BEAGLE_HRATE_BLOCK_CHECK");
     kBlockCheck = kBlockDispatch && checkEnv != NULL && std::strcmp(checkEnv, "0") != 0;
     kBlockCompact = kBlockDispatch && !kBlockCheck && !(storeEnv != NULL && std::strcmp(storeEnv, "broadcast") == 0);
-    gCompact.assign(kBufferCount, -1);
-    gChildCompact.assign(kBufferCount, { -1, -1 });
-    gLump.assign(kBufferCount, -2);
-    gOpBlockOk.assign(kBufferCount, 0);
     kBlockAlign = getPaddedPatternsModulus();
     if (const char* alignEnv = getenv("BEAGLE_HRATE_BLOCK_ALIGN"))
         kBlockAlign = std::max(1, atoi(alignEnv));
@@ -233,18 +230,54 @@ int BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::createInstance(int tipCount,
         fprintf(stderr, "hrate aggregation: forced on, %d-state: %s\n", kStateCount,
                 kBlockDispatch ? (kBlockCompact ? "blocks, compact rows" : "blocks, broadcast rows") : "shape kernels");
     gTipPlanesEqual.assign(kTipCount, 0);
-    gRagged.assign(kBufferCount, nullptr);
-    gRaggedCapacity.assign(kBufferCount, 0);
-    gRaggedGeneration.assign(kBufferCount, 0);
-    gRaggedPre.assign(kBufferCount, 0);
-    gRaggedTopology.assign(kBufferCount, -1);
-    gBufferTopology.assign(kBufferCount, -1);
     const char* supportEnv = getenv("BEAGLE_HRATE_SUPPORT");
     kSupportBuild = !(supportEnv != NULL && std::strcmp(supportEnv, "0") == 0);
     gModelStamp.assign(kEigenDecompCount, 0);
     gBuildInputs.assign(kEigenDecompCount, nullptr);
     gBuildInputsModelStamp.assign(kEigenDecompCount, 0);
     gBuildInputsFrequencyStamp.assign(kEigenDecompCount, 0);
+    return returnCode;
+}
+
+BEAGLE_CPU_TEMPLATE
+template <typename Visit>
+void BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::forEachBufferArray(Visit visit, int bufferCount, int matrixCount) {
+    visit(gSlots, matrixCount, HierarchicalSlot<REALTYPE>());
+    visit(gCompact, bufferCount, -1);
+    visit(gChildCompact, bufferCount, std::array<int, 2>{ { -1, -1 } });
+    visit(gLump, bufferCount, -2);
+    visit(gOpBlockOk, bufferCount, char(0));
+    visit(gRagged, bufferCount, (REALTYPE*) nullptr);
+    visit(gRaggedCapacity, bufferCount, size_t(0));
+    visit(gRaggedGeneration, bufferCount, 0UL);
+    visit(gRaggedPre, bufferCount, char(0));
+    visit(gRaggedTopology, bufferCount, -1);
+    visit(gBufferTopology, bufferCount, -1);
+}
+
+BEAGLE_CPU_TEMPLATE
+int BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::ensureBufferCounts(int partialsBufferCount,
+                                                                      int matrixBufferCount,
+                                                                      int scaleBufferCount) {
+    BufferCounts counts;
+    int returnCode;
+    if (!ensureBufferCountsRule(partialsBufferCount, matrixBufferCount, scaleBufferCount, kTipCount,
+                                this->kCompactBufferCount, kBufferCount, kMatrixCount, this->kScaleBufferCount, kFlags,
+                                &counts, &returnCode))
+        return returnCode;
+    if ((long long) BEAGLE_PARTITION_OP_COUNT * counts.bufferCount * kPartitionCount > std::numeric_limits<int>::max())
+        return BEAGLE_ERROR_OUT_OF_RANGE;
+    try {
+        forEachBufferArray([](auto& array, int count, const auto&) { array.reserve(count); }, counts.bufferCount,
+                           counts.matrixCount);
+    } catch (std::bad_alloc&) {
+        return BEAGLE_ERROR_OUT_OF_MEMORY;
+    }
+    returnCode = BeagleCPUImpl<BEAGLE_CPU_GENERIC>::ensureBufferCounts(partialsBufferCount, matrixBufferCount,
+                                                                       scaleBufferCount);
+    if (returnCode == BEAGLE_SUCCESS)
+        forEachBufferArray([](auto& array, int count, const auto& value) { array.resize(count, value); }, kBufferCount,
+                           kMatrixCount);
     return returnCode;
 }
 
@@ -1132,8 +1165,6 @@ int BeagleCPUHierarchicalImpl<BEAGLE_CPU_GENERIC>::setTransitionMatrix(int matri
                                                                        double paddedValue) {
     if (matrixIndex < 0 || matrixIndex >= kMatrixCount)
         return BEAGLE_ERROR_OUT_OF_RANGE;
-    if ((int) gSlots.size() < kMatrixCount)
-        gSlots.resize(kMatrixCount);
     int returnCode = unpackHierarchicalBundle(inMatrix, kStateCount, kCategoryCount, gSlots[matrixIndex]);
     if (returnCode == BEAGLE_SUCCESS && kMayAggregate) {
         gSlots[matrixIndex].owned->topologyId = topologyIdOf(*gSlots[matrixIndex].owned);

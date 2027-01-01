@@ -311,6 +311,14 @@ if(BUILD_HIERARCHICAL)
             hmsbeagle-cpu-hierarchical
             ${CMAKE_DL_LIBS})
     add_test(hratelargetest hratelargetest)
+    add_executable(hrategrowthtest
+            hratetest/hrategrowthtest.cpp)
+    target_link_libraries(hrategrowthtest
+            hmsbeagle
+            hmsbeagle-cpu
+            hmsbeagle-cpu-hierarchical
+            ${CMAKE_DL_LIBS})
+    add_test(hrategrowthtest hrategrowthtest)
     add_executable(hrateaggregationtest
             hratetest/hrateaggregationtest.cpp
             ../libhmsbeagle/HessianTopology.cpp) # the test instantiates BeagleCPUImpl, whose calculateEdgeHessian uses it
